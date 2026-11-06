@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1792397969,"nonce":"pLvJxz0/h4MV0aZ/iaSTGapbCSg=","added":["debt","area:lsp"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1793986654,"nonce":"I+RpvUg+fgNuym0/M7cJ6FI6VCA=","message":"2026-11-06: RayDE is the editor client for the demo. Still open for other editors (VS Code, Neovim, Helix, Zed config and docs); not on the demo path.","files":null}]}
