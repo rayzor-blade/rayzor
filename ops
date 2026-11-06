@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1792612175,"nonce":"6GJwmXETSEQaFf8ewYh7Qpz6HKw=","added":["bug","area:lsp"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1793986655,"nonce":"2aMG6ywJ1TPgGSEiSwSu0PIP/Z8=","message":"2026-11-06 LSP readiness audit: not on the Pocket Studio path and not re-verified against 2939c522. Left open as it was.","files":null}]}
