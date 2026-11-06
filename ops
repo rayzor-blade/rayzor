@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1793987415,"nonce":"F1GYrv32QQy6fHHveNLmhYusIN8=","message":"Verified 2026-11-06: reopening BoardApp.hx after a restart answers from the persisted index in 0.2 s with hover working; kill -9 mid-analysis then restart recovers (macOS, Linux).","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1793987416,"nonce":"0XpLc08oPxmsLsOxuJHLGODYQf8=","status":2}]}
