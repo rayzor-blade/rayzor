@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794074030,"nonce":"NkLg/bhfuGWg/MPu4yCN5LR0NY4=","message":"Fixed in a9c6268b (discovery requires the rayzor package). The snapshot-mode failures are fe99600.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794074030,"nonce":"N5lO9K6IXPG+R++tZMQAWfBdsow=","status":2}]}
