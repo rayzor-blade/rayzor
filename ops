@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794070683,"nonce":"1Fv9CrVfreJm3iSFmgP9CuQN0kc=","added":["bug","area:runtime","priority:high"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794074030,"nonce":"ni9cjWEzmDFV1gYiP03SQJ9pEBw=","message":"Fixed in e32a58f6 (chunk table covers the sparse id space; unit test for id 4210000).","files":null}]}
