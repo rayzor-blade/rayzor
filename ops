@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794176415,"nonce":"wxBigoQpYguzQIVgCIgQwwCWpGc=","added":["bug","area:imports","priority:high"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794181957,"nonce":"BKJ9qRq9GwKRMs3UrplMvIqMhvI=","message":"Fixed in e27b484789e4bfc529ee133e9c2fb98a4e064fdd. Gate + 3-mode sweep green (1848 PASS).","files":null}]}
