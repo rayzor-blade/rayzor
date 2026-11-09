@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794259570,"nonce":"zjxCTcBtUf4otBPs8TdFc4X3a10=","message":"Fixed in e29b9598 (e29b95986d6565d155a7140a65b42cc245318cf2): call_param_type_name no longer records an interface-bounded type parameter as its interface. Fixture projects/interface_bounded_imports.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794259570,"nonce":"R04VmjXGhxlDrA48rWPVcPn49mI=","status":2}]}
