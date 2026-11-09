@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794235224,"nonce":"TY2do7lOTmZm0w7Li6GTy0zMZas=","message":"Fixed in d301692f: a compound type in the abstract's header from list that accepts the argument is used as is, before any @:from.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794235224,"nonce":"+E6xZxTUoINC3TBwwPlGKyfWNI0=","status":2}]}
