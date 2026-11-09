@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794260784,"nonce":"MxguVCnyoG46vjCXXGyJsMjLCM4=","added":["bug","area:tast"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794268116,"nonce":"KqkiouhsAaXqOMDWN2HJ8pZUOmw=","message":"Fixed in e58ea0d8 (gated: regressions 1908 PASS / 0 FAIL, AscribedInterfaceUpcast fixture).","files":null}]}
