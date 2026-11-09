@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794235225,"nonce":"RD6TNKH1XzOD4eL6WoLKozofKJE=","status":2}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794251277,"nonce":"5PGXrnzElizRNrbRFGiU26tBj6A=","message":"Follow-up d35316d2: casts to an instantiated generic interface (IG\u003cInt\u003e) and from an abstract over an implementing class now upcast. Fixture regressions/GenericInterfaceCasts.hx.","files":null}]}
