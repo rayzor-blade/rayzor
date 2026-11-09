@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794235224,"nonce":"HBmldEATgx00lFeI1xGgjJ2t8yE=","message":"Fixed in 9562b321: Single is stored in erased slots as its f64 bits on interpreter, Cranelift and LLVM. Fixture: regressions/SingleErasedSlots.hx.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794235225,"nonce":"5zejhtXxfxYUWrYf6gaPrCOtERE=","status":2}]}
