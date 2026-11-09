@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794251276,"nonce":"doV/vQ/KZAYBiQkoncHnTjhxYtA=","message":"Fixed in d35316d2: try_inline_static_abstract_method keeps the call's abstract type when the inlined value has the abstract's declared underlying type. Check added to regressions/AbstractAliasConversions.hx.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794251276,"nonce":"DFT9mmrMztl8NRI0vp6wU5i2hB8=","status":2}]}
