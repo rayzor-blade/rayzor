@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794235225,"nonce":"xFaOb4ecoeC2FVO4N+Fsp5bDD4w=","message":"Fixed in 9562b321: a cast to an interface the class implements is lowered as an upcast.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794235225,"nonce":"RD6TNKH1XzOD4eL6WoLKozofKJE=","status":2}]}
