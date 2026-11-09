@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794193008,"nonce":"3QsGRT9g25abGBJDAtAUQi+10YM=","message":"Fixed in 89bf4372: the bare-name fallback in unique_bare_match no longer matches a qualified candidate, so a bare extern call keeps calling the native. ashui Computeds: all 20 checks pass.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794193008,"nonce":"QHt8Cbx+ZbJM9sBzj5z8I0M58iE=","status":2}]}
