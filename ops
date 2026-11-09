@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794251276,"nonce":"8Pz793+qPknwEDsSRfpUMnmgA1E=","message":"Fixed in d46bbbc3: interface-bounded T holds raw objects and dispatches by name; typer types the call from the interface. Fixture regressions/InterfaceBoundedParams.hx.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794251277,"nonce":"F0NYU08EKIFMjKweVWC/uTkcdHQ=","status":2}]}
