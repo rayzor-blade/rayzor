@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794235225,"nonce":"Al8MLNJqpnWPVXtWztnEAdyIF/k=","message":"Fixed in 9562b321: cross-module call arguments coerce Int/Float to Single. Fixture: regressions/projects/single_cross_module.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794235225,"nonce":"wrxXc1WyqHmMtkQGeJ/mpSTZ+CM=","status":2}]}
