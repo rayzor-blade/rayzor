@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794351845,"nonce":"5RHWtTJocyY6U34IjVCLkPNEWjA=","added":["bug","area:mir","priority:high"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794353785,"nonce":"gCalUyG/bqcURdjKU6YSxFixLCc=","message":"Cause: a class sharing the constructor's name (see the issue for the class/constructor clash). Fixed with it; CanvasPainter compiles.","files":null}]}
