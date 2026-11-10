@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":2,"timestamp":1794308479,"nonce":"15Os9ZWeOKxHvmcttnkcRk7spFE=","title":"Same-named sub-types of two modules in one package collide (b.Gen.IR and b.Cst.IR are both b.IR)","was":"A Single or Float payload of an abstract over a generic enum prints as its raw bits"}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794308479,"nonce":"NYWiOQJXxPer62NOwDUWFgsjdyE=","added":["area:imports"],"removed":null}]}
