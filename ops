@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794330413,"nonce":"fscGePpVcard5FpQZ+Mq13IDlYM=","message":"Fixed in ea0c01f0 for reads (fixture projects/macro_property_getters). A (default, set) write through a setter is not covered.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794330413,"nonce":"xwcCn8yvsunhUz2JbvzJ8S4WicY=","status":2}]}
