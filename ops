@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794330411,"nonce":"cHTyC/WfuxK3d8Q345srIDmgO20=","message":"Fixed in 26380378: cross-module constructor args are coerced against the class's constructor signature, binding the class's type parameters. Fixture projects/dynamic_ctor_args; rz-bugs cell-ctor passes.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794330411,"nonce":"09rX80MdTJS4tPwJXuhSrGvsQPk=","status":2}]}
