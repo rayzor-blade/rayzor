@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794284590,"nonce":"Leasp6Q3+x4Msje+O6iaI7SY9EY=","added":["bug","area:mir"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794291685,"nonce":"rKGOkY0Oyp32MeaurRFyMs9Q8I0=","message":"Fixed in 318e1a93. Gated: regressions 1920 PASS / 0 FAIL, InterfaceFloatArgs fixture; ashui lit-* cases print what Haxe prints.","files":null}]}
