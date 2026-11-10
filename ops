@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794339263,"nonce":"KGR/2z733xxciPGOi1qAcyPQHt8=","message":"Fixed in 2a5d5f6c. Fixture regressions/ArrayGrowFromEmpty.hx.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794339263,"nonce":"uTSTEqW/BLDf36HS+tmFH2TvyhA=","status":2}]}
