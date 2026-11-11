@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794340242,"nonce":"t8aStktyR5sH0B05xdCilo20qYc=","added":["bug","area:macro","priority:high"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794362357,"nonce":"xHLFvIc/8c+admkOY0isPFRe46Y=","message":"Fixed in 5039fab2. Fixture projects/macro_typed_macro_enum.","files":null}]}
