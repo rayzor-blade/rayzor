@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794426683,"nonce":"5FWCLnjugVURnpa4493VIze/Zno=","message":"Fix pending: an arrow's expression body takes the expected return type as expected_new_type_hint. Fixture LambdaNewMapFromExpected.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794433387,"nonce":"kwC/xJa33kXJky8IGPtEqPRD50o=","message":"Fixed in c2180d5d0e230c739cbb4d81f8e05a831cda3c63.","files":null}]}
