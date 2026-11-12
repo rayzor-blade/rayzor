@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794434301,"nonce":"mtt727y5JX2d3x1hZ8JUgvzsHqg=","added":["bug","area:tast","area:imports"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794451115,"nonce":"l+D9PzOm4vavoGw72r979SSLK78=","message":"Fixed in 8adc7085 (index records @:using) and 6783a7c4 (extension lookup reads it).","files":null}]}
