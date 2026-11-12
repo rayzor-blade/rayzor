@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794464197,"nonce":"75aK26b6y3TmBRZNnn0S13odzLg=","message":"Fixture is regressions/projects/recursive_local_int64 (children in another module, as in the repro; a same-class version passes on the old binary).","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794471384,"nonce":"qfTI1sG55k3oJ59yJD5RuOW23Ns=","message":"Fixed in 55c3d253.","files":null}]}
