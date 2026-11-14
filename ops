@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794673596,"nonce":"bdx6vv4krT+1xL57tD4+w4h6OA0=","message":"Fixed in d85b41174aea49609cef470488f775f957f73b1b (NUC gate: 2778 pass, 0 fail; rzbugs only the 10 known-open).","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794673596,"nonce":"kcGb0bxhIYn1y1Z1v4QwbyMUtKk=","status":2}]}
