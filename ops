@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794629051,"nonce":"oVWmgORGr/vxkjhhAvWlXcehDNg=","message":"Landed in d60ef2d2. Gated on the NUC: 2682 pass, 0 fail, fmt clean, all fixtures OK.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794629052,"nonce":"bPwbLTaKLmSJbQFRpbsTo7GIolU=","status":2}]}
