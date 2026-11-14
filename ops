@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794667080,"nonce":"17sRN9hLngb/r2R/mRtTGDLWL0k=","message":"Fixed in b225db750763412a5299ba81289f5fc3576f090b (NUC gate: 2760 pass, 0 fail).","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794667080,"nonce":"EY8fKkRzBmgMqmSq/vP5C5YBfJo=","status":2}]}
