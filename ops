@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794622221,"nonce":"52f7jn0wufzJVLBzkeOO1LTlNTU=","added":["bug","area:ir"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794629055,"nonce":"lhidMgYk8+nAx9f36wq6ll5NgUY=","message":"Landed in 99ae146b. Gated on the NUC: 2682 pass, 0 fail, fmt clean, all fixtures OK. Tr3's transition is still wrong after it; tracked separately.","files":null}]}
