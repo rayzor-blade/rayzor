@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794617019,"nonce":"YRJ4/jq7L9qZkpM8xy9kRWhzVYg=","added":["bug","area:tast"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794629051,"nonce":"oVWmgORGr/vxkjhhAvWlXcehDNg=","message":"Landed in d60ef2d2. Gated on the NUC: 2682 pass, 0 fail, fmt clean, all fixtures OK.","files":null}]}
