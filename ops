@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794617040,"nonce":"G/CH5uYnZgqI8fepSREQsGZ7+Qw=","message":"Landed in b46dadcb (structure members record is_method) and 0148665f (a var-form member is called through its value). Gated on the NUC: 18/18 groups, 2652 pass, 0 fail.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794617040,"nonce":"AbX3HNT31EQcn56PfLE9l139A5c=","status":2}]}
