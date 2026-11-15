@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794711001,"nonce":"havB9ciqu3beGMbJbuMoK3YczN0=","added":["bug","area:mir"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794719042,"nonce":"UIADM6HxO/iUQvhZmBovBXdf4q0=","message":"Fixed in 55ec6d5308528aa68b9b97d3b8dbea1cb6883a0f (NUC gate green; fixture passes).","files":null}]}
