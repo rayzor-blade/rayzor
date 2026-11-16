@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794861345,"nonce":"TLBYxWxzf7GPFhiHjbMbi5wdV3E=","message":"Fixed in 7cd8089e; fixture ArrayElementTernaryReference. Regressions 492/492 with word slots.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794861345,"nonce":"7j1FLWJSUVaJBuULEt2Wq3ZslbY=","status":2}]}
