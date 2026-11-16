@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794868424,"nonce":"ppsRW1MT6nbU57pPVw6L4bO8jwE=","added":["bug","area:ir"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794868449,"nonce":"5Qr39L2+V3Rl/TH3RoLxCHCBcGw=","message":"Fixed in 8cf5e8dd; fixture projects/generic_template_call_other_module. Regressions 496/496 with word slots.","files":null}]}
