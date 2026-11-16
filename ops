@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794869889,"nonce":"z1awBLbJezwuCR12Hy7yksG4zXE=","message":"Fixed in 32fd59dc; fixture DynamicInstanceDowncast. TrPShadow renders 12 PNGs on the rig. Regressions 497/497 with word slots.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794869889,"nonce":"Or9nDJd7fnq1+0Ds892B6S/05S0=","status":2}]}
