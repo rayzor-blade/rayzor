@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1794871910,"nonce":"+eg50GeKhMweMya/2AbQbJYo0zw=","added":["bug","area:runtime"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794871913,"nonce":"E2Gnk2ge9gd8ULTrpQljpe/j7RA=","message":"Fixed in 42fcfc12; fixture DynamicInstanceInterfaceDowncast. Regressions 498/498 with word slots.","files":null}]}
