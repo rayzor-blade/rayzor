@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1794867561,"nonce":"dVOFpfB+Wa9SGhPje8a4MfeuvuA=","message":"Fixed in 01c7c6c3 and 0b1e923c; fixture MixedNumberArrayLiteral. Regressions 495/495 with word slots.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1794867561,"nonce":"W1RCGJTJo+A66DsM1qnUD4tjsOo=","status":2}]}
