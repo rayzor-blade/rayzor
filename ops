@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1795216738,"nonce":"b7dRMLuJPilSWv/5b7OVuu83btE=","message":"Fixed in 8bebcd9c4124b922fa8936e4c3d915ad3f0fda7e. ashui-ee on that build: TrPWidth, TrPRadius and TrProps are 12/12 frames byte-identical to Ash, and ashui/tests/rayzor passes 38.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1795216738,"nonce":"RqL+rCkX4Ucp6D4T+LFLhKaN8u0=","status":2}]}
