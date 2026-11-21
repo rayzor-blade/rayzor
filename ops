@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1795261078,"nonce":"gL+ipiq2QyJ9sA19LhUQbSnUsf0=","message":"Fixed in 59306f6f1c436a997e1c828f7fb3af0ed5300170. NUC regressions 524/524 with words; raw arm only the 6 known failures; clippy clean.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1795261078,"nonce":"GHw1KDPFON2Enu5X4JzZQeI5oGA=","status":2}]}
