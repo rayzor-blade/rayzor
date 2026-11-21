@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1795220392,"nonce":"gF3F5YEOw21thfHZaWzUGryXGQc=","message":"Fixed in fd76d0925d41465ea68640e917bebecf17384976: lower_type_check sent interface-to-class narrowing to its permissive fallback (const true). It now tests the wrapped object with haxe_object_is_instance.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1795220392,"nonce":"NJHx2rC6Ay0vP3ZQj7vNmsL4Z98=","status":2}]}
