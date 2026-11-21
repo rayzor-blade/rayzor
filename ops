@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1795237160,"nonce":"TtGgO2aU5y6/0PDxAbwojKSRG9s=","added":["bug","area:macro"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1795237160,"nonce":"BMT53jf7nu7i7fTHVC5jNUTHpQI=","message":"Fixed in f9dacee12455c51d885268ac7c8788b8e59bfbd9.","files":null}]}
