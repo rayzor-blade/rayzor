@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1795360772,"nonce":"uwPbu7/3KvCnEnd/ot4YUWClXuU=","message":"Fixed in 90c153f2. NUC gate: regressions 542 words, 532 raw with the ten known failures, clippy clean, run_haxe_tests 203/208 (test_quantize_single now passes), toys unchanged.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1795360773,"nonce":"fnAYr6OeAQ4dfY819bQDlzXEAOE=","status":2}]}
