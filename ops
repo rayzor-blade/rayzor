@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1795396742,"nonce":"SoNK17yHAkiqJ4jmt9KjmqWm6lQ=","message":"Fixed in 70e18f39. NUC gate with 565e3278: regressions 548 (erased words), 539 (RAYZOR_ERASED_WORDS=0, nine known failures), Cranelift arm 548/548; clippy clean; run_haxe_tests 203/208 unchanged; toys unchanged.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1795396742,"nonce":"DnKeqBvST+nUI1bJZOR4aMtLDnA=","status":2}]}
