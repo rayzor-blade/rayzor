@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1795819866,"nonce":"+Hcb48ZjDc0obFOyy+7Ogg7tsl8=","added":["bug","area:ci"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1795822688,"nonce":"GsI8gvvJPVQER2+OpEfA8vuyyuk=","message":"Verified on fix/ci (aa358c7e), Benchmarks run 46079131377: Build \u0026 Bundle, all 12 bench jobs and Collect results pass, no [FAIL] line. Close once on main.","files":null}]}
