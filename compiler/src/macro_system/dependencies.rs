@@ -20,6 +20,11 @@ pub struct Dependency {
 impl Dependency {
     fn capture(path: &Path) -> Self {
         let stamp = std::fs::metadata(path).ok().and_then(|metadata| {
+            // A directory's size and whole-second timestamp can both stay put when an
+            // entry is added, so what it lists is its stamp.
+            if metadata.is_dir() {
+                return Some((listing_digest(path)?, 0));
+            }
             let modified = metadata
                 .modified()
                 .ok()?
@@ -70,6 +75,26 @@ impl Dependency {
         }
         <[u8; 16]>::from(digest.finalize()) == expected
     }
+}
+
+/// A digest of the names a directory lists, and which of them are directories.
+fn listing_digest(path: &Path) -> Option<u64> {
+    use md5::{Digest, Md5};
+    let mut entries = std::fs::read_dir(path)
+        .ok()?
+        .map(|entry| {
+            let entry = entry.ok()?;
+            Some((entry.file_name(), entry.file_type().ok()?.is_dir()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    entries.sort();
+    let mut digest = Md5::new();
+    for (name, is_dir) in entries {
+        digest.update(name.as_encoded_bytes());
+        digest.update([0, u8::from(is_dir)]);
+    }
+    let digest: [u8; 16] = digest.finalize().into();
+    Some(u64::from_le_bytes(digest[..8].try_into().ok()?))
 }
 
 #[derive(Clone, Default)]
@@ -201,6 +226,30 @@ mod tests {
         set(base + std::time::Duration::from_secs(1));
         assert!(!dependencies.is_current());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_directory_is_stale_as_soon_as_its_listing_changes() {
+        let root =
+            std::env::temp_dir().join(format!("rayzor-dependency-listing-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("first"), b"1").unwrap();
+        let listed = || {
+            let dependencies = Dependencies::default();
+            dependencies.register_read(&root);
+            assert!(dependencies.is_current());
+            dependencies
+        };
+        let before = listed();
+        std::fs::write(root.join("second"), b"2").unwrap();
+        assert!(!before.is_current());
+        let before = listed();
+        std::fs::rename(root.join("second"), root.join("third")).unwrap();
+        assert!(!before.is_current());
+        let before = listed();
+        std::fs::write(root.join("third"), b"changed").unwrap();
+        assert!(before.is_current());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
