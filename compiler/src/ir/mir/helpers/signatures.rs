@@ -1398,21 +1398,27 @@ impl<'a> HirToMirContext<'a> {
                         }
                     }
                     // A class or heap-enum formal opens only a marked reference
-                    // box, which a raw object or enum cell is not.
-                    let opens_reference_box = matches!(
-                        self.type_table.get(resolved_arg).map(|t| &t.kind),
-                        Some(TypeKind::Dynamic)
-                    ) && {
-                        let storage = self.resolve_storage_type(resolved_param);
-                        match self.type_table.get(storage).map(|t| t.kind.clone()) {
-                            Some(TypeKind::Class { .. }) => {
-                                matches!(self.convert_type(storage), IrType::Ptr(_))
-                                    && self.get_interface_symbol(storage).is_none()
+                    // box, which a raw object or enum cell is not. A `null`
+                    // literal holds none, and a call on it would hide the null
+                    // from the optimizer.
+                    let opens_reference_box = !matches!(arg_expr.kind, HirExprKind::Null)
+                        && matches!(
+                            self.type_table.get(resolved_arg).map(|t| &t.kind),
+                            Some(TypeKind::Dynamic)
+                        )
+                        && {
+                            let storage = self.resolve_storage_type(resolved_param);
+                            match self.type_table.get(storage).map(|t| t.kind.clone()) {
+                                Some(TypeKind::Class { .. }) => {
+                                    matches!(self.convert_type(storage), IrType::Ptr(_))
+                                        && self.get_interface_symbol(storage).is_none()
+                                }
+                                Some(TypeKind::Enum { symbol_id, .. }) => {
+                                    self.enum_is_boxed(symbol_id)
+                                }
+                                _ => false,
                             }
-                            Some(TypeKind::Enum { symbol_id, .. }) => self.enum_is_boxed(symbol_id),
-                            _ => false,
-                        }
-                    };
+                        };
                     if opens_reference_box {
                         let ptr_u8 = IrType::Ptr(Box::new(IrType::U8));
                         let open = self.get_or_register_extern_function(

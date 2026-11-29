@@ -797,3 +797,57 @@ fn rewrite_site(function: &mut IrFunction, site: &Site, helper: IrFunctionId) ->
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::compilation::{CompilationConfig, CompilationUnit};
+    use crate::ir::optimization::PassManager;
+
+    /// Leaves built from `null` literals and folded at once.
+    const SOURCE: &str = "
+        class Node {
+            var left:Node;
+            var right:Node;
+            var item:Int;
+            public function new(left, right, item) {
+                this.left = left;
+                this.right = right;
+                this.item = item;
+            }
+            public function check():Int {
+                if (left == null) return item;
+                return item + left.check() - right.check();
+            }
+        }
+        class Main {
+            static function grow(item:Int, depth:Int):Node {
+                if (depth > 0)
+                    return new Node(grow(2 * item - 1, depth - 1), grow(2 * item, depth - 1), item);
+                return new Node(null, null, item);
+            }
+            static function main() Sys.println(grow(1, 10).check());
+        }
+    ";
+
+    #[test]
+    fn a_tree_built_and_folded_from_source_is_fused() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_file(SOURCE, "Main.hx").expect("source");
+            unit.lower_to_tast().expect("lowering");
+            unit.finalize_mir_references();
+            let fused: usize = unit
+                .take_mir_modules()
+                .iter_mut()
+                .map(|module| {
+                    let result = PassManager::startup().run(module);
+                    result.stats.get("trees_fused").copied().unwrap_or(0)
+                })
+                .sum();
+            assert_eq!(fused, 1);
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+}
