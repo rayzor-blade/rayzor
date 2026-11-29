@@ -1315,6 +1315,16 @@ impl CompilationUnit {
             t_import_compile,
         );
         for name in final_failures.iter().filter(|_| !self.editor_preview) {
+            // A macro error in the program's own source fails the build, as it
+            // fails a Haxe compile.
+            if let Some(errors) = self.last_import_macro_errors.remove(name) {
+                self.deferred_errors
+                    .extend(errors.into_iter().map(|error| CompilationError {
+                        message: format!("imported module `{name}`: {}", error.message),
+                        ..error
+                    }));
+                continue;
+            }
             if let Some(errs) = self.last_import_errors.get(name) {
                 eprintln!(
                     "error[IMPORT]: imported module `{}` failed to compile ({} error(s)); \
@@ -1623,6 +1633,17 @@ impl CompilationUnit {
                 // would over-report transient ordering failures that a later pass
                 // resolves. The retry loop surfaces only the genuine FINAL
                 // survivors (see load_imports_efficiently) from this map.
+                let macro_errors: Vec<CompilationError> = errors
+                    .iter()
+                    .filter(|e| matches!(e.category, ErrorCategory::MacroExpansionError))
+                    .cloned()
+                    .collect();
+                if macro_errors.is_empty() || self.is_stdlib_source(&filename) {
+                    self.last_import_macro_errors.remove(name);
+                } else {
+                    self.last_import_macro_errors
+                        .insert(name.to_string(), macro_errors);
+                }
                 self.last_import_errors.insert(
                     name.to_string(),
                     errors

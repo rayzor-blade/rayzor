@@ -132,9 +132,7 @@ impl CompilationUnit {
             false
         };
         self.stdlib_manifest_loaded = bsym_loaded;
-        if !bsym_loaded {
-            self.load_macro_stdlib_declarations();
-        }
+        self.macro_stdlib_from_source = !bsym_loaded;
 
         // Load default stdlib imports (StdTypes, etc.). The BLADE manifest
         // restores their SYMBOLS, so re-running pre-registration on top would

@@ -1299,8 +1299,8 @@ pub fn pos_infos_file_name(path: &str) -> String {
     if file.is_absolute()
         && let Ok(cwd) = std::env::current_dir()
     {
-        let cwd = cwd.canonicalize().unwrap_or(cwd);
-        let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let cwd = crate::compilation::canonical_path(&cwd).unwrap_or(cwd);
+        let file = crate::compilation::canonical_path(file).unwrap_or_else(|| file.to_path_buf());
         if let Ok(relative) = file.strip_prefix(&cwd) {
             return relative.to_string_lossy().replace('\\', "/");
         }

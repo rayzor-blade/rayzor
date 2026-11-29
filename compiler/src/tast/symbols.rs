@@ -10,13 +10,9 @@
 
 use crate::tast::type_checker::{ClassHierarchyInfo, ClassHierarchyRegistry};
 
-use super::{
-    InternedString, LifetimeId, ScopeId, StringInterner, SymbolId, TypeId, TypedArena,
-    symbol_cache::SymbolResolutionCache,
-};
+use super::{InternedString, LifetimeId, ScopeId, StringInterner, SymbolId, TypeId, TypedArena};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::rc::Rc;
 
 /// The kind of symbol (variable, function, class, etc.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -650,8 +646,6 @@ pub struct SymbolTable {
     /// `@:access` paths on a class: the types and members whose private
     /// members it may use.
     access_paths: BTreeMap<SymbolId, Vec<String>>,
-    /// Enhanced symbol resolution cache
-    symbol_cache: Rc<SymbolResolutionCache>,
 }
 
 impl SymbolTable {
@@ -680,7 +674,6 @@ impl SymbolTable {
             static_to_conversions: BTreeSet::new(),
             allow_paths: BTreeMap::new(),
             access_paths: BTreeMap::new(),
-            symbol_cache: Rc::new(SymbolResolutionCache::new(1000)),
         }
     }
 
@@ -709,7 +702,6 @@ impl SymbolTable {
             static_to_conversions: BTreeSet::new(),
             allow_paths: BTreeMap::new(),
             access_paths: BTreeMap::new(),
-            symbol_cache: Rc::new(SymbolResolutionCache::with_sizes(capacity, capacity / 2)),
         }
     }
 
@@ -745,15 +737,6 @@ impl SymbolTable {
             .push(id);
 
         self.total_symbols += 1;
-
-        // Invalidate relevant cache entries
-        self.symbol_cache.invalidate_scope(scope_id);
-        self.symbol_cache.invalidate_name(name);
-
-        // Invalidate cache entries for this symbol kind
-        use super::symbol_cache::SymbolCacheKey;
-        let kind_key = SymbolCacheKey::SymbolsByKind(kind);
-        // Note: We could implement specific invalidation for single keys, but clearing is simpler for now
 
         static_ref
     }
@@ -833,17 +816,7 @@ impl SymbolTable {
 
     /// Look up a symbol by name in a specific scope (with caching)
     pub fn lookup_symbol(&self, scope_id: ScopeId, name: InternedString) -> Option<&Symbol> {
-        // Check cache first
-        if let Some(cached_result) = self.symbol_cache.get(scope_id, name) {
-            return cached_result.and_then(|id| self.get_symbol(id));
-        }
-
-        // Cache miss, perform lookup
         let symbol_id = self.symbols_by_name.get(&(scope_id, name)).copied();
-
-        // Store result in cache (including None results to avoid repeated misses)
-        self.symbol_cache.insert(scope_id, name, symbol_id);
-
         symbol_id.and_then(|id| self.get_symbol(id))
     }
 
@@ -856,14 +829,11 @@ impl SymbolTable {
         new_symbol_id: SymbolId,
     ) {
         self.symbols_by_name.insert((scope_id, name), new_symbol_id);
-        // Invalidate cache for this lookup
-        self.symbol_cache.invalidate_scope(scope_id);
     }
 
     /// Drop the binding of `name` in `scope_id`.
     pub fn unbind_symbol_in_scope(&mut self, scope_id: ScopeId, name: InternedString) {
         self.symbols_by_name.remove(&(scope_id, name));
-        self.symbol_cache.invalidate_scope(scope_id);
     }
 
     /// Index an existing symbol as a member of `scope_id` under `name`, as
@@ -882,63 +852,24 @@ impl SymbolTable {
         if !members.contains(&symbol_id) {
             members.push(symbol_id);
         }
-        self.symbol_cache.invalidate_scope(scope_id);
     }
 
-    /// Get all symbols in a scope (with caching)
+    /// Get all symbols in a scope
     pub fn symbols_in_scope(&self, scope_id: ScopeId) -> Vec<&Symbol> {
-        use super::symbol_cache::SymbolCacheKey;
-
-        let cache_key = SymbolCacheKey::SymbolsInScope(scope_id);
-
-        // Check cache first
-        if let Some(cached_ids) = self.symbol_cache.get_symbols(&cache_key) {
-            return cached_ids
-                .iter()
-                .filter_map(|&id| self.get_symbol(id))
-                .collect();
-        }
-
-        // Cache miss, perform lookup
-        let symbol_ids = self
-            .symbols_by_scope
+        self.symbols_by_scope
             .get(&scope_id)
-            .cloned()
-            .unwrap_or_default();
-
-        // Store result in cache
-        self.symbol_cache
-            .insert_symbols(cache_key, symbol_ids.clone());
-
-        symbol_ids
-            .iter()
+            .into_iter()
+            .flatten()
             .filter_map(|&id| self.get_symbol(id))
             .collect()
     }
 
-    /// Get all symbols of a specific kind (with caching)
+    /// Get all symbols of a specific kind
     pub fn symbols_of_kind(&self, kind: SymbolKind) -> Vec<&Symbol> {
-        use super::symbol_cache::SymbolCacheKey;
-
-        let cache_key = SymbolCacheKey::SymbolsByKind(kind);
-
-        // Check cache first
-        if let Some(cached_ids) = self.symbol_cache.get_symbols(&cache_key) {
-            return cached_ids
-                .iter()
-                .filter_map(|&id| self.get_symbol(id))
-                .collect();
-        }
-
-        // Cache miss, perform lookup
-        let symbol_ids = self.symbols_by_kind.get(&kind).cloned().unwrap_or_default();
-
-        // Store result in cache
-        self.symbol_cache
-            .insert_symbols(cache_key, symbol_ids.clone());
-
-        symbol_ids
-            .iter()
+        self.symbols_by_kind
+            .get(&kind)
+            .into_iter()
+            .flatten()
             .filter_map(|&id| self.get_symbol(id))
             .collect()
     }
@@ -960,8 +891,6 @@ impl SymbolTable {
         if !self.symbols_by_name.contains_key(&(scope_id, alias_name)) {
             self.symbols_by_name
                 .insert((scope_id, alias_name), symbol_id);
-            // Invalidate cache for this name
-            self.symbol_cache.clear();
         }
     }
 
@@ -1823,33 +1752,6 @@ impl SymbolTable {
             all_supertypes: self.compute_all_supertypes(class_id),
             depth: hierarchy.depth,
         })
-    }
-
-    // === Cache Management Methods ===
-
-    /// Get symbol cache statistics
-    pub fn cache_stats(&self) -> super::symbol_cache::CacheStats {
-        self.symbol_cache.stats()
-    }
-
-    /// Get current cache sizes (symbol cache, multi-symbol cache)
-    pub fn cache_sizes(&self) -> (usize, usize) {
-        self.symbol_cache.sizes()
-    }
-
-    /// Clear the symbol cache (useful for testing or memory management)
-    pub fn clear_cache(&self) {
-        self.symbol_cache.clear();
-    }
-
-    /// Invalidate cache entries for a specific scope
-    pub fn invalidate_scope_cache(&self, scope_id: ScopeId) {
-        self.symbol_cache.invalidate_scope(scope_id);
-    }
-
-    /// Invalidate cache entries for a specific symbol name
-    pub fn invalidate_name_cache(&self, name: InternedString) {
-        self.symbol_cache.invalidate_name(name);
     }
 
     // === Qualified Name Methods ===

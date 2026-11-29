@@ -5,9 +5,20 @@ use crate::macro_system::{ClassRegistry, MacroInterpreter, MacroRegistry};
 
 impl CompilationUnit {
     pub(crate) fn macro_class_registry(&self) -> ClassRegistry {
+        let library = self
+            .macro_stdlib_snapshot
+            .get_or_init(|| self.macro_stdlib_declarations());
+        self.macro_class_registry_over(library.clone())
+    }
+
+    /// A registry that reads library declarations from `library`, when given.
+    pub(crate) fn macro_class_registry_over(
+        &self,
+        library: Option<std::sync::Arc<ClassRegistry>>,
+    ) -> ClassRegistry {
         let mut classes = ClassRegistry::new();
-        if let Some(snapshot) = &self.macro_stdlib_snapshot {
-            classes.use_snapshot(snapshot.clone());
+        if let Some(library) = library {
+            classes.use_snapshot(library);
         }
         classes.use_statics(self.macro_statics.clone());
         classes.use_dependencies(self.macro_dependencies.clone());

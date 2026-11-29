@@ -23,7 +23,6 @@ pub mod source_extractor;
 pub mod span_conversion;
 pub mod stdlib_loader;
 pub mod string_intern;
-pub mod symbol_cache;
 pub mod symbols;
 pub mod trait_checker;
 pub mod type_arena;

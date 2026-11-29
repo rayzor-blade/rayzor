@@ -286,7 +286,10 @@ pub struct CompilationUnit {
     /// In that mode top-level extern-only stdlib imports are already known and
     /// should not be resolved back to source during cold import discovery.
     stdlib_manifest_loaded: bool,
-    macro_stdlib_snapshot: Option<std::sync::Arc<crate::macro_system::ClassRegistry>>,
+    macro_stdlib_snapshot:
+        std::cell::OnceCell<Option<std::sync::Arc<crate::macro_system::ClassRegistry>>>,
+    /// The library was loaded from source, so macro declarations come from it.
+    macro_stdlib_from_source: bool,
 
     /// Short name → symbol for manifest types published under their qualified
     /// name. A manifest records a field or parameter type as it was written in
@@ -470,6 +473,9 @@ pub struct CompilationUnit {
     /// stashed here and only the genuine FINAL survivors are surfaced after the
     /// retry loop converges.
     last_import_errors: BTreeMap<String, Vec<String>>,
+    /// The macro errors among them for modules outside the standard library;
+    /// a module that still fails with one fails the build.
+    last_import_macro_errors: BTreeMap<String, Vec<CompilationError>>,
 
     /// Accumulated field class names from imported files (SymbolId -> qualified class name)
     /// Used by BLADE cache to serialize field entries with correct class names
@@ -712,7 +718,8 @@ impl CompilationUnit {
             import_hx_files: Vec::new(),
             user_files: Vec::new(),
             stdlib_manifest_loaded: false,
-            macro_stdlib_snapshot: None,
+            macro_stdlib_snapshot: Default::default(),
+            macro_stdlib_from_source: false,
             manifest_types_by_short_name: BTreeMap::new(),
             manifest_type_params: BTreeMap::new(),
             macro_diagnostics: Vec::new(),
@@ -766,6 +773,7 @@ impl CompilationUnit {
             stdlib_function_name_map: BTreeMap::new(),
             import_field_index_map: BTreeMap::new(),
             last_import_errors: BTreeMap::new(),
+            last_import_macro_errors: BTreeMap::new(),
             import_field_class_names: BTreeMap::new(),
             import_param_defaults: BTreeMap::new(),
             import_abstract_cast_rules: Default::default(),
@@ -1382,6 +1390,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_macro_error_in_an_indirect_import_fails_the_build() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir().join(format!("rayzor-import-macro-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            for (name, source) in [
+                (
+                    "M.hx",
+                    "import haxe.macro.Expr; class M { public static macro function bad():Expr { throw \"boom\"; return macro 1; } }",
+                ),
+                (
+                    "A.hx",
+                    "class A { public static function go():Int return M.bad(); }",
+                ),
+                (
+                    "B.hx",
+                    "class B { public static function call():Int return A.go() + 1; }",
+                ),
+            ] {
+                std::fs::write(root.join(name), source).unwrap();
+            }
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "class Main { static function main() B.call(); }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            let result = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            let errors = result.expect_err("the macro error stops the build");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("boom") && error.message.contains("`A`")),
+                "{errors:?}"
+            );
+        });
+        test.expect("test thread").join().expect("test body");
     }
 
     #[test]

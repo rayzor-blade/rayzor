@@ -49,6 +49,7 @@ use crate::stdlib::{MethodSignature, RuntimeFunctionCall, StdlibMapping};
 use crate::stdlib::{
     array, channel, map_iter, memory, stdtypes, string, sync, thread, vec, vec_u8,
 };
+use std::sync::{Arc, OnceLock};
 
 /// Trait for compiler plugins that provide stdlib method mappings.
 ///
@@ -100,6 +101,8 @@ pub trait CompilerPlugin: Send + Sync {
 /// a unified view for the compiler.
 pub struct CompilerPluginRegistry {
     plugins: Vec<Box<dyn CompilerPlugin>>,
+    /// The combined mapping, built on first use and dropped when a plugin joins.
+    combined: OnceLock<Arc<StdlibMapping>>,
 }
 
 impl CompilerPluginRegistry {
@@ -107,6 +110,7 @@ impl CompilerPluginRegistry {
     pub fn new() -> Self {
         Self {
             plugins: Vec::new(),
+            combined: OnceLock::new(),
         }
     }
 
@@ -116,13 +120,20 @@ impl CompilerPluginRegistry {
     /// later plugins can override earlier ones based on priority.
     pub fn register(&mut self, plugin: Box<dyn CompilerPlugin>) {
         self.plugins.push(plugin);
+        self.combined = OnceLock::new();
     }
 
     /// Build a combined `StdlibMapping` from all registered plugins.
     ///
     /// Mappings are combined in priority order (lower priority first),
     /// so higher-priority plugins can override lower-priority ones.
-    pub fn build_combined_mapping(&self) -> StdlibMapping {
+    pub fn build_combined_mapping(&self) -> Arc<StdlibMapping> {
+        self.combined
+            .get_or_init(|| Arc::new(self.combine_mappings()))
+            .clone()
+    }
+
+    fn combine_mappings(&self) -> StdlibMapping {
         let mut mapping = StdlibMapping::new();
 
         // Sort plugins by priority (stable sort preserves registration order for equal priorities)

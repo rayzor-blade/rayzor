@@ -14,12 +14,19 @@ fn source_property_access(access: &bsym::BladeAccess) -> parser::PropertyAccess 
 }
 
 impl CompilationUnit {
-    pub(crate) fn load_macro_stdlib_declarations(&mut self) {
+    /// The carried manifest's declarations, or None when the library on disk
+    /// is not the one it describes.
+    pub(crate) fn macro_stdlib_declarations(
+        &self,
+    ) -> Option<std::sync::Arc<crate::macro_system::ClassRegistry>> {
+        if !self.macro_stdlib_from_source {
+            return None;
+        }
         let Ok(manifest) = load_symbol_manifest_from_bytes(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/stdlib.bsym"
         ))) else {
-            return;
+            return None;
         };
         use std::hash::{Hash, Hasher};
         for module in &manifest.modules {
@@ -30,21 +37,21 @@ impl CompilationUnit {
                 .map(|root| root.join(&module.source_path))
                 .find(|path| path.is_file())
             else {
-                return;
+                return None;
             };
             let Ok(source) = self.read_source(&path) else {
-                return;
+                return None;
             };
             let mut hash = std::collections::hash_map::DefaultHasher::new();
             source.hash(&mut hash);
             if hash.finish() != module.source_hash {
-                return;
+                return None;
             }
             self.macro_dependencies.register_source(&path);
         }
-        let mut declarations = self.macro_class_registry();
+        let mut declarations = self.macro_class_registry_over(None);
         declarations.register_manifest(&manifest, &self.config.stdlib_paths);
-        self.macro_stdlib_snapshot = Some(std::sync::Arc::new(declarations));
+        Some(std::sync::Arc::new(declarations))
     }
 
     // === BLADE Symbol Loading Methods ===
@@ -52,7 +59,7 @@ impl CompilationUnit {
     /// Load pre-compiled stdlib symbols from .bsym manifest
     /// Returns true if symbols were loaded successfully
     pub fn load_stdlib_symbols(&mut self) -> bool {
-        self.macro_stdlib_snapshot = None;
+        self.macro_stdlib_snapshot = Default::default();
         let manifest_path = PathBuf::from(".rayzor/blade/stdlib/stdlib.bsym");
         let manifest = if manifest_path.exists() && !self.config.typecheck_only {
             load_symbol_manifest(&manifest_path).or_else(|error| {
@@ -107,9 +114,10 @@ impl CompilationUnit {
                     manifest.modules.len()
                 );
                 self.register_symbols_from_manifest(&manifest);
-                let mut declarations = self.macro_class_registry();
+                let mut declarations = self.macro_class_registry_over(None);
                 declarations.register_manifest(&manifest, &self.config.stdlib_paths);
-                self.macro_stdlib_snapshot = Some(std::sync::Arc::new(declarations));
+                self.macro_stdlib_snapshot =
+                    std::cell::OnceCell::from(Some(std::sync::Arc::new(declarations)));
                 // Also register builtin globals like 'trace' that aren't in the manifest
                 self.register_builtin_globals();
                 true
