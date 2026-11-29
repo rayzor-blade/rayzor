@@ -904,19 +904,21 @@ class DCLogic {
 // machine they came from can never describe different runs.
 // ---------------------------------------------------------------------------
 
-// Display names, in the order the chart lists them. A target missing from a
-// results file is simply absent from that chart.
+// Display names and groups, in the order the chart lists them; a group's
+// targets stay together. A target missing from a results file is simply absent
+// from that chart.
 const CHART_TARGETS = [
-  // The landing page reports the tiered run — what someone gets by typing
-  // `rayzor run` — against the other Haxe targets. Per-backend numbers are a
+  // The landing page reports the tiered run (what `rayzor run` does) and the
+  // native build against the other Haxe targets. Per-backend numbers are a
   // contributor measurement and live with the benchmark results themselves.
-  ["rayzor-tiered", "Rayzor · tiered", true],
-  ["haxe-cpp", "hxcpp", false],
-  ["haxe-jvm", "Haxe/JVM", false],
-  ["haxe-hashlink-c", "HashLink/C", false],
-  ["haxe-hashlink", "HashLink", false],
-  ["ash", "Ash", false],
-  ["ash-aot", "Ash AOT", false],
+  ["rayzor-tiered", "Rayzor · tiered", true, "JIT"],
+  ["haxe-jvm", "Haxe/JVM", false, "JIT"],
+  ["haxe-hashlink", "HashLink", false, "JIT"],
+  ["ash", "Ash", false, "JIT"],
+  ["rayzor-aot", "Rayzor · AOT", true, "AOT"],
+  ["haxe-cpp", "hxcpp", false, "AOT"],
+  ["haxe-hashlink-c", "HashLink/C", false, "AOT"],
+  ["ash-aot", "Ash AOT", false, "AOT"],
 ];
 
 const RAYZOR_FALLBACKS = [
@@ -957,11 +959,12 @@ function loadBenchmarks(dir) {
   const untracked = new Set();
   for (const bench of data.benchmarks || []) {
     const rows = [];
-    for (const [target, label, isRayzor] of CHART_TARGETS) {
+    for (const [target, label, isRayzor, group] of CHART_TARGETS) {
       const hit = (bench.results || []).find((r) => r.target === target);
       if (!hit) continue;
       const row = {
         name: label,
+        group,
         comp: round(hit.compile_time_ms),
         exec: round(hit.runtime_ms),
       };
@@ -977,19 +980,20 @@ function loadBenchmarks(dir) {
       skipped.push(`${bench.name} (${rows.length} of ${CHART_TARGETS.length} targets)`);
       continue;
     }
-    // The tiered run is the one charted; when it failed, the best tier that
-    // ran stands in under its own name rather than leaving Rayzor out.
-    if (!rows.some((r) => r.rz)) {
+    // The tiered run is the JIT one charted; when it failed, the best tier
+    // that ran stands in under its own name rather than leaving Rayzor out.
+    if (!rows.some((r) => r.rz && r.group === "JIT")) {
       const stand = RAYZOR_FALLBACKS.map(([target, label]) => {
         const hit = (bench.results || []).find((r) => r.target === target);
-        return hit && { name: label, comp: round(hit.compile_time_ms), exec: round(hit.runtime_ms), rz: 1 };
+        return hit && { name: label, group: "JIT", comp: round(hit.compile_time_ms), exec: round(hit.runtime_ms), rz: 1 };
       }).find(Boolean);
-      if (!stand) {
+      if (stand) {
+        rows.unshift(stand);
+        console.warn(`  ! ${bench.name}: no tiered result, charting ${stand.name}`);
+      } else if (!rows.some((r) => r.rz)) {
         skipped.push(`${bench.name} (no Rayzor result)`);
         continue;
       }
-      rows.unshift(stand);
-      console.warn(`  ! ${bench.name}: no tiered result, charting ${stand.name}`);
     }
     workloads.push({ id: bench.name, name: WORKLOAD_LABELS[bench.name] || bench.name });
     runs[bench.name] = rows;
@@ -1034,6 +1038,18 @@ function round(ms) {
 // this must fail loudly rather than leave a stale machine on the page.
 const BENCH_NOTE_ANCHOR = "15 warmup iterations, 10 measured, mean reported. AMD EPYC, linux x86_64, 2026-08-15.";
 
+// The chart's row list in the design source, and the heading placed above the
+// first row of each group.
+const BENCH_ROWS_ANCHOR = '<sc-for list="{{ bars }}" as="bar" hint-placeholder-count="6">';
+const BENCH_GROUP_HEADING =
+  '<sc-if value="{{ bar.heading }}"><div style="margin:{{ bar.headingGap }} 0 13px;font-family:\'JetBrains Mono\',monospace;' +
+  'font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#6F757E">{{ bar.heading }}</div></sc-if>';
+
+// The sentence beside the chart that says what its times include. The copy
+// holds the "compile + run" wording; the other view swaps its own in.
+const BENCH_BUILD_ANCHOR = "The compile + run view adds a build of the program, with the standard library already prepared.";
+const BENCH_EXEC_SENTENCE = "The execution view leaves out build time.";
+
 function applyBenchmarks(page, parsed, bench) {
   if (!page.interactive || !parsed.script.includes("const RUNS")) return parsed;
   if (!bench) {
@@ -1043,6 +1059,12 @@ function applyBenchmarks(page, parsed, bench) {
   }
   if (!parsed.template.includes(BENCH_NOTE_ANCHOR)) {
     throw new Error("benchmark caption not found in the design source — update BENCH_NOTE_ANCHOR");
+  }
+  if (!parsed.template.includes(BENCH_ROWS_ANCHOR)) {
+    throw new Error("benchmark rows not found in the design source — update BENCH_ROWS_ANCHOR");
+  }
+  if (!parsed.template.includes(BENCH_BUILD_ANCHOR)) {
+    throw new Error("benchmark build sentence not found in the page copy — update BENCH_BUILD_ANCHOR");
   }
 
   const injected =
@@ -1060,11 +1082,23 @@ function applyBenchmarks(page, parsed, bench) {
     if (!RUNS[this.state.work]) this.state.work = WORKLOADS[0].id;
     var v = base.call(this);
     v.benchNote = ${JSON.stringify(bench.note)};
+    v.benchBuild = this.state.metric === "total"
+      ? ${JSON.stringify(BENCH_BUILD_ANCHOR)}
+      : ${JSON.stringify(BENCH_EXEC_SENTENCE)};
+    var rows = RUNS[this.state.work];
+    v.bars.forEach(function (bar, i) {
+      bar.heading = i && rows[i - 1].group === rows[i].group ? "" : rows[i].group;
+      bar.headingGap = i ? "24px" : "0";
+    });
     return v;
   };
 })();\n`;
 
-  return { ...parsed, script, template: parsed.template.replace(BENCH_NOTE_ANCHOR, "{{ benchNote }}") };
+  const template = parsed.template
+    .replace(BENCH_NOTE_ANCHOR, "{{ benchNote }}")
+    .replace(BENCH_BUILD_ANCHOR, "{{ benchBuild }}")
+    .replace(BENCH_ROWS_ANCHOR, BENCH_ROWS_ANCHOR + BENCH_GROUP_HEADING);
+  return { ...parsed, script, template };
 }
 
 // ---------------------------------------------------------------------------

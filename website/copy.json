@@ -1,6 +1,14 @@
 {
   "index.html": [
     [
+      "execution only, mean of 10 measured runs",
+      "execution only, median of the measured runs"
+    ],
+    [
+      "compile + execution, one cold run",
+      "warm build + execution, medians of the measured runs"
+    ],
+    [
       "Tiered JIT, ownership memory, and no GC. The architecture doc explains how.",
       "New to Rayzor? Start with compilation modes, tiering, and memory management."
     ],
@@ -122,7 +130,7 @@
     ],
     [
       "Same Haxe source on every target. Rayzor is faster than HashLink outright, faster than the JVM without paying its startup, and faster than hxcpp on floating-point work. Compile time is tens of milliseconds, not hundreds.",
-      "We run the same Haxe source on every target. Rayzor beats HashLink and the JVM, avoids JVM startup overhead, and outperforms hxcpp on floating-point workloads. Compilation takes tens of milliseconds, compared with hundreds on the other targets."
+      "We run the same Haxe source on every target. Rayzor tiered JIT beats HashLink and the JVM and avoids JVM startup overhead. Rayzor outperforms hxcpp on floating-point workloads in AOT. Tiered compilation takes tens of milliseconds, compared with hundreds on some targets."
     ],
     [
       "That compile column is the part you feel all day. No C++ toolchain to set up, no JVM to warm, no separate build step before you can run.",
@@ -130,7 +138,7 @@
     ],
     [
       "starts executing while the optimizer is still working. And it's a cold number: the BLADE cache keeps every unchanged module compiled, so the second build compilation is instant.",
-      "starts executing while the optimizer runs. These are cold-build measurements. With the BLADE cache, unchanged modules are already compiled, so compilation on the second build is instant."
+      "starts executing while the optimizer runs. The compile + run view adds a build of the program, with the standard library already prepared. With the BLADE cache, unchanged modules are already compiled, so compilation on the second build is instant."
     ],
     [
       "Vectors are a type,<br>not an intrinsic.",
