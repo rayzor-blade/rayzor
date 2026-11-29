@@ -199,7 +199,27 @@ pub fn optimize_module_with_level(
         crate::ir::optimization::OptimizationLevel::O3 => OptimizationLevel::Aggressive,
     };
     let machine = target.target_machine(RelocMode::Default, opt)?;
-    run_opt_passes(module, &machine, level)
+    run_opt_passes(module, &machine, level)?;
+    use_object_pool(module);
+    Ok(())
+}
+
+/// Allocate compiled code's objects from the runtime's pool, as under the JIT.
+/// Runs after the optimizer, which needs the libc names to remove allocations.
+/// The pool's free hands any other block to libc.
+#[cfg(feature = "llvm-backend")]
+fn use_object_pool(module: &Module) {
+    for (libc, pool) in [
+        ("malloc", "rayzor_object_alloc"),
+        ("free", "rayzor_object_free"),
+    ] {
+        if let Some(function) = module.get_function(libc)
+            && function.count_basic_blocks() == 0
+            && module.get_function(pool).is_none()
+        {
+            function.as_global_value().set_name(pool);
+        }
+    }
 }
 
 /// Optimize using the historical four-level LLVM setting.
