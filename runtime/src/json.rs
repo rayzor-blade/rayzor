@@ -696,6 +696,10 @@ impl Out {
 }
 
 fn stringify_value(ptr: *mut u8, out: &mut Out) {
+    // A scalar word reads as a box on this stack frame.
+    if let Some(mut word) = crate::erased_word::WordBox::of(ptr as *const u8) {
+        return stringify_value(word.ptr(), out);
+    }
     if ptr.is_null() {
         out.buf.push_str("null");
         return;
@@ -719,16 +723,14 @@ fn stringify_value(ptr: *mut u8, out: &mut Out) {
         } else if dv.type_id == TYPE_FLOAT {
             if !dv.value_ptr.is_null() {
                 let v = *(dv.value_ptr as *const f64);
-                if !v.is_finite() {
-                    out.buf.push_str("null");
-                } else if v.fract() == 0.0 && v.abs() < 1e15 {
-                    itoa_i64(v as i64, &mut out.buf);
-                    out.buf.push_str(".0");
-                } else {
+                // A finite Float prints as `Std.string` prints it.
+                if v.is_finite() {
                     out.buf.push_str(&v.to_string());
+                } else {
+                    out.buf.push_str("null");
                 }
             } else {
-                out.buf.push_str("0.0");
+                out.buf.push('0');
             }
         } else if dv.type_id == TYPE_BOOL {
             if !dv.value_ptr.is_null() {
@@ -977,4 +979,24 @@ fn stringify_array(arr_ptr: *mut u8, layout: u64, out: &mut Out) {
     }
 
     out.buf.push(']');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::erased_word::{encode_float, encode_int};
+
+    fn printed(value: u64) -> String {
+        let mut out = Out::new(None);
+        stringify_value(value as *mut u8, &mut out);
+        out.buf
+    }
+
+    #[test]
+    fn a_scalar_word_prints_as_its_number() {
+        assert_eq!(printed(encode_int(-7)), "-7");
+        assert_eq!(printed(encode_float(1.5)), "1.5");
+        assert_eq!(printed(encode_float(2.0)), "2");
+        assert_eq!(printed(encode_float(f64::NAN)), "null");
+    }
 }
