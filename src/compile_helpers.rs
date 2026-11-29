@@ -174,6 +174,7 @@ pub fn compile_haxe_to_mir_with_defines_and_cache(
         extra_defines: extra_defines.iter().map(|s| s.to_string()).collect(),
         profile_typecheck,
         resources: std::sync::Arc::new(resources),
+        use_library_state: true,
         ..Default::default()
     };
     config.pipeline_config = config.pipeline_config.skip_analysis();

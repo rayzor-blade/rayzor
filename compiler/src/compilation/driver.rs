@@ -1517,7 +1517,7 @@ impl CompilationUnit {
             || self
                 .loaded_import_haxe_files
                 .iter()
-                .any(haxe_file_source_has_macro_hook)
+                .any(imported_file_has_macro_hook)
             || self.ancestor_declares_auto_build(ast_file)
     }
 
@@ -1749,6 +1749,15 @@ impl CompilationUnit {
     pub fn lower_to_tast(&mut self) -> Result<Vec<TypedFile>, Vec<CompilationError>> {
         crate::cooperative::poll();
         self.typecheck_timings = TypecheckStageTimings::default();
+        if let Err(message) = self.settle_library() {
+            return Err(vec![CompilationError {
+                message,
+                location: SourceLocation::unknown(),
+                category: ErrorCategory::TypeError,
+                suggestion: None,
+                related_errors: Vec::new(),
+            }]);
+        }
 
         // Step 0: Discover @:hlNative metadata in user files and load HDLL plugins
         let t_hdll = profile_timer(self.config.profile_typecheck);
@@ -1869,7 +1878,7 @@ impl CompilationUnit {
                 || self
                     .loaded_import_haxe_files
                     .iter()
-                    .any(haxe_file_source_has_macro_hook);
+                    .any(imported_file_has_macro_hook);
 
         let t_user_files = profile_timer(self.config.profile_typecheck);
         if user_context_has_macro_hooks {
@@ -2088,17 +2097,33 @@ impl CompilationUnit {
 /// The modules `@:build` / `@:autoBuild` calls in `file` name: for
 /// `pkg.Mod.f()`, `pkg.Mod` and, for a sub-type, `pkg.Mod.Sub`'s module.
 /// Whether a type of `file` declares a `macro function`.
-fn declares_macro_functions(file: &HaxeFile) -> bool {
-    file.declarations.iter().any(|decl| {
-        let fields = match decl {
-            parser::TypeDeclaration::Class(c) => &c.fields,
-            parser::TypeDeclaration::Abstract(a) => &a.fields,
-            _ => return false,
-        };
-        fields
+/// Whether an imported file can run macro code in this compile: it declares a
+/// macro function, or has metadata that builds a type.
+fn imported_file_has_macro_hook(file: &HaxeFile) -> bool {
+    let builds = |source: &str| {
+        ["@:build", "@:autoBuild", "@:genericBuild"]
             .iter()
-            .any(|field| field.modifiers.contains(&parser::Modifier::Macro))
-    })
+            .any(|metadata| source.contains(metadata))
+    };
+    declares_macro_functions(file) || file.input.as_deref().is_some_and(builds)
+}
+
+fn declares_macro_functions(file: &HaxeFile) -> bool {
+    let module_level = file
+        .module_fields
+        .iter()
+        .any(|field| field.modifiers.contains(&parser::Modifier::Macro));
+    module_level
+        || file.declarations.iter().any(|decl| {
+            let fields = match decl {
+                parser::TypeDeclaration::Class(c) => &c.fields,
+                parser::TypeDeclaration::Abstract(a) => &a.fields,
+                _ => return false,
+            };
+            fields
+                .iter()
+                .any(|field| field.modifiers.contains(&parser::Modifier::Macro))
+        })
 }
 
 /// `pack.Module` for a parsed file: its package and file stem.

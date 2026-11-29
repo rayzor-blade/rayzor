@@ -58,7 +58,9 @@ type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 ///
 /// Two InternedString values are equal if and only if they represent
 /// the same string content. Comparison is O(1) via ID comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct InternedString(u32);
 
 impl InternedString {
@@ -267,6 +269,42 @@ impl StringInterner {
     pub fn get_id(&self, s: &str) -> Option<InternedString> {
         let intern_map = self.intern_map.lock().unwrap();
         intern_map.get(s).copied()
+    }
+}
+
+impl StringInterner {
+    /// The same ids, with every string that starts with `from` starting with `to`.
+    pub(crate) fn relocated(&self, from: &str, to: &str) -> StringInterner {
+        let strings = self.reverse_map.lock().unwrap();
+        let moved = StringInterner::with_capacity(strings.len().max(64));
+        for string in strings.iter() {
+            match string.strip_prefix(from) {
+                Some(rest) => moved.intern(&format!("{to}{rest}")),
+                None => moved.intern(string),
+            };
+        }
+        moved
+    }
+}
+
+/// Saved as its strings in id order; loading interns them in that order.
+impl serde::Serialize for StringInterner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.reverse_map.lock().unwrap().iter())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StringInterner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let strings = Vec::<String>::deserialize(deserializer)?;
+        let interner = StringInterner::with_capacity(strings.len().max(64));
+        for string in &strings {
+            interner.intern(string);
+        }
+        if interner.len() != strings.len() {
+            return Err(serde::de::Error::custom("an interned string repeats"));
+        }
+        Ok(interner)
     }
 }
 

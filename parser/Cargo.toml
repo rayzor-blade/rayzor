@@ -5,6 +5,7 @@ edition = "2024"
 description = "Rayzor Haxe Language Parser"
 
 [dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
 nom = "8.0.0"
 nom_locate = "5.0.0"
 diagnostics = { path = "../diagnostics" }

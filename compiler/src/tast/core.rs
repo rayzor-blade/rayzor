@@ -20,7 +20,7 @@ use std::fmt;
 use std::rc::Rc;
 
 /// Core type kinds representing all Haxe types
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypeKind {
     // === Primitive Types ===
     /// void type (no value)
@@ -160,7 +160,7 @@ pub enum TypeKind {
 }
 
 /// Function effect annotations
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FunctionEffects {
     /// Can throw exceptions
     pub can_throw: bool,
@@ -200,7 +200,7 @@ impl Default for FunctionEffects {
 }
 
 /// Memory effect annotations for optimization
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MemoryEffects {
     /// No memory effects (pure)
     None,
@@ -219,7 +219,7 @@ impl Default for MemoryEffects {
 }
 
 /// Type parameter variance for generic types
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Variance {
     /// T is covariant (can be more specific)
     Covariant,
@@ -236,7 +236,7 @@ impl Default for Variance {
 }
 
 /// Mutability for references and variables
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Mutability {
     /// Immutable (final/const)
     Immutable,
@@ -252,14 +252,16 @@ impl Default for Mutability {
 
 /// One function-type argument's name and `?`: the `?a` of `(?a:Int) -> Void`.
 /// An optional argument's param type is the `Null<T>` its `?` wraps it in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub struct FunctionArgLabel {
     pub name: Option<InternedString>,
     pub optional: bool,
 }
 
 /// Anonymous type field
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnonymousField {
     pub name: InternedString,
     pub type_id: TypeId,
@@ -269,7 +271,7 @@ pub struct AnonymousField {
 }
 
 /// Access rules share storage across instantiated structure fields.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FieldAccessInfo(std::sync::Arc<parser::AnonFieldAccess>);
 
 impl Default for FieldAccessInfo {
@@ -302,7 +304,7 @@ impl std::ops::Deref for FieldAccessInfo {
 }
 
 /// Complete type representation
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Type {
     /// Unique identifier for this type
     pub id: TypeId,
@@ -324,7 +326,7 @@ pub struct Type {
 }
 
 /// Type flags for various properties
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TypeFlags {
     /// Type is complete (fully defined)
     pub is_complete: bool,
@@ -461,7 +463,7 @@ impl Type {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AbstractConversion {
     pub input: Option<TypeId>,
     pub result: Option<TypeId>,
@@ -516,7 +518,7 @@ pub struct TypeTable {
 }
 
 /// Usage statistics for types
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TypeUsageStats {
     /// Number of times this type is referenced
     pub reference_count: u32,
@@ -527,7 +529,7 @@ pub struct TypeUsageStats {
 }
 
 /// Cache for commonly used types
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct CommonTypesCache {
     void_type: TypeId,
     bool_type: TypeId,
@@ -1662,6 +1664,130 @@ pub fn is_handle_abstract(
 impl Default for TypeTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl TypeTable {
+    pub(crate) fn relocate_strings(&mut self, from: &str, to: &str) {
+        self.string_interner = self.string_interner.relocated(from, to);
+    }
+}
+
+/// A type table as saved: the types in id order, without the arena that holds them.
+#[derive(serde::Serialize)]
+struct SavedTypeTable<'a> {
+    types: Vec<&'a Type>,
+    kind_index: &'a BTreeMap<u64, Vec<TypeId>>,
+    symbol_index: &'a IdMap<SymbolId, Vec<TypeId>>,
+    abstract_casts: &'a BTreeMap<SymbolId, (Vec<TypeId>, Vec<TypeId>)>,
+    abstract_declared_casts: &'a BTreeMap<SymbolId, (Vec<TypeId>, Vec<TypeId>)>,
+    abstract_from_conversions: &'a BTreeMap<SymbolId, Vec<AbstractConversion>>,
+    abstract_to_conversions: &'a BTreeMap<SymbolId, Vec<AbstractConversion>>,
+    field_access: &'a BTreeMap<SymbolId, FieldAccessInfo>,
+    placeholder_targets: &'a BTreeMap<TypeId, TypeId>,
+    pending_placeholders: &'a Vec<(String, TypeId)>,
+    unmerged_intersections: &'a Vec<TypeId>,
+    generic_cache: &'a BTreeMap<(TypeId, Vec<TypeId>), TypeId>,
+    usage_stats: &'a IdMap<TypeId, TypeUsageStats>,
+    common_types: &'a CommonTypesCache,
+    string_interner: &'a StringInterner,
+}
+
+#[derive(serde::Deserialize)]
+struct LoadedTypeTable {
+    types: Vec<Type>,
+    kind_index: BTreeMap<u64, Vec<TypeId>>,
+    symbol_index: IdMap<SymbolId, Vec<TypeId>>,
+    abstract_casts: BTreeMap<SymbolId, (Vec<TypeId>, Vec<TypeId>)>,
+    abstract_declared_casts: BTreeMap<SymbolId, (Vec<TypeId>, Vec<TypeId>)>,
+    abstract_from_conversions: BTreeMap<SymbolId, Vec<AbstractConversion>>,
+    abstract_to_conversions: BTreeMap<SymbolId, Vec<AbstractConversion>>,
+    field_access: BTreeMap<SymbolId, FieldAccessInfo>,
+    placeholder_targets: BTreeMap<TypeId, TypeId>,
+    pending_placeholders: Vec<(String, TypeId)>,
+    unmerged_intersections: Vec<TypeId>,
+    generic_cache: BTreeMap<(TypeId, Vec<TypeId>), TypeId>,
+    usage_stats: IdMap<TypeId, TypeUsageStats>,
+    common_types: CommonTypesCache,
+    string_interner: StringInterner,
+}
+
+impl serde::Serialize for TypeTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Every field is named, so a new one cannot be left out.
+        let TypeTable {
+            arena: _,
+            types,
+            kind_index,
+            symbol_index,
+            abstract_casts,
+            abstract_declared_casts,
+            abstract_from_conversions,
+            abstract_to_conversions,
+            field_access,
+            placeholder_targets,
+            pending_placeholders,
+            unmerged_intersections,
+            generic_cache,
+            usage_stats,
+            common_types,
+            string_interner,
+            type_cache: _,
+        } = self;
+        SavedTypeTable {
+            types: types.to_vec(),
+            kind_index,
+            symbol_index,
+            abstract_casts,
+            abstract_declared_casts,
+            abstract_from_conversions,
+            abstract_to_conversions,
+            field_access,
+            placeholder_targets,
+            pending_placeholders,
+            unmerged_intersections,
+            generic_cache,
+            usage_stats,
+            common_types,
+            string_interner,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TypeTable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let loaded = LoadedTypeTable::deserialize(deserializer)?;
+        let arena = TypedArena::with_capacity(loaded.types.len().max(64));
+        let types = loaded
+            .types
+            .into_iter()
+            .map(|ty| {
+                let stored: &Type = arena.alloc(ty);
+                // SAFETY: the arena moves into the table that holds the reference.
+                let stored: &'static Type = unsafe { std::mem::transmute(stored) };
+                stored
+            })
+            .collect();
+        Ok(TypeTable {
+            arena,
+            types,
+            kind_index: loaded.kind_index,
+            symbol_index: loaded.symbol_index,
+            abstract_casts: loaded.abstract_casts,
+            abstract_declared_casts: loaded.abstract_declared_casts,
+            abstract_from_conversions: loaded.abstract_from_conversions,
+            abstract_to_conversions: loaded.abstract_to_conversions,
+            field_access: loaded.field_access,
+            placeholder_targets: loaded.placeholder_targets,
+            pending_placeholders: loaded.pending_placeholders,
+            unmerged_intersections: loaded.unmerged_intersections,
+            generic_cache: loaded.generic_cache,
+            usage_stats: loaded.usage_stats,
+            common_types: loaded.common_types,
+            string_interner: loaded.string_interner,
+            type_cache: Rc::new(TypeCache::new()),
+        })
     }
 }
 

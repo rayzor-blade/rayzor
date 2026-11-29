@@ -189,6 +189,7 @@ impl AotCompiler {
         let mut config = CompilationConfig {
             enable_cache: self.enable_cache,
             cache_dir: self.cache_dir.clone(),
+            use_library_state: true,
             ..CompilationConfig::default()
         };
         config.pipeline_config = config.pipeline_config.skip_analysis();

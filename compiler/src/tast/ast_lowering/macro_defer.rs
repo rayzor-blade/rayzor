@@ -13,6 +13,10 @@ use super::AstLowering;
 use crate::macro_system::context_api::MacroTyper;
 use crate::tast::TypeId;
 
+/// Numbers the placeholder each fresh monomorph is named by.
+pub(crate) static NEXT_MONOMORPH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// `AstLowering` wearing its `MacroTyper` hat for the span of one deferred
 /// call. Separate struct rather than an impl on `AstLowering` so the borrow
 /// handed to the expander is visibly scoped.
@@ -2234,11 +2238,10 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
     }
 
     fn fresh_monomorph(&mut self) -> TypeId {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        use std::sync::atomic::Ordering;
         // Placeholders intern by kind, so each monomorph carries a unique name
         // to guarantee a distinct TypeId — bindings are keyed by id.
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let n = NEXT_MONOMORPH.fetch_add(1, Ordering::Relaxed);
         let name = self
             .lowering
             .context

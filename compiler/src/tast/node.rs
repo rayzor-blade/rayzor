@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// Ownership and usage information for variables and expressions
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VariableUsage {
     /// Transfer ownership (move semantics)
     Move,
@@ -26,7 +26,7 @@ pub enum VariableUsage {
 }
 
 /// A complete typed file (compilation unit)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedFile {
     /// Functions defined in this file
     pub functions: Vec<TypedFunction>,
@@ -63,11 +63,12 @@ pub struct TypedFile {
     pub program_safety_mode: Option<SafetyMode>,
 
     /// String interner for efficient string management throughout compilation
+    #[serde(skip)]
     pub string_interner: Rc<RefCell<StringInterner>>,
 }
 
 /// Metadata about a typed file
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileMetadata {
     /// File path
     pub file_path: String,
@@ -149,7 +150,7 @@ impl TypedFile {
 }
 
 /// A typed function definition
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedFunction {
     /// Symbol ID for this function
     pub symbol_id: SymbolId,
@@ -186,7 +187,7 @@ pub struct TypedFunction {
 }
 
 /// Function parameter
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedParameter {
     /// Symbol ID for this parameter
     pub symbol_id: SymbolId,
@@ -219,7 +220,7 @@ pub struct TypedParameter {
 /// question does not arise. Written at the parameter with `@:borrow` /
 /// `@:owned`, so a signature says what happens rather than leaving the caller
 /// to infer it from argument position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ParamOwnership {
     /// Unannotated. A by-value argument transfers ownership, which is what
     /// makes passing a `@:move` value end the caller's binding.
@@ -244,7 +245,7 @@ impl ParamOwnership {
 }
 
 /// Function effects information
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FunctionEffects {
     /// Can throw exceptions
     pub can_throw: bool,
@@ -269,7 +270,7 @@ pub struct FunctionEffects {
 }
 
 /// Async function classification
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AsyncKind {
     /// Synchronous function
     #[default]
@@ -286,7 +287,7 @@ pub enum AsyncKind {
 }
 
 /// Memory effects tracking
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct MemoryEffects {
     /// Variables that are mutated
     pub mutations: Vec<SymbolId>,
@@ -302,7 +303,7 @@ pub struct MemoryEffects {
 }
 
 /// Resource effects tracking
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ResourceEffects {
     /// File I/O operations
     pub performs_file_io: bool,
@@ -321,7 +322,7 @@ pub struct ResourceEffects {
 }
 
 /// Method overload signature information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MethodOverload {
     /// Parameter types for this overload
     pub parameter_types: Vec<TypeId>,
@@ -332,7 +333,7 @@ pub struct MethodOverload {
 }
 
 /// Safety mode for @:safety annotation
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SafetyMode {
     /// Strict mode - all classes must have @:safety annotation
     /// Compilation fails if any class lacks manual memory annotations
@@ -350,7 +351,7 @@ impl Default for SafetyMode {
 }
 
 /// Memory safety annotations for types, functions, and variables
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MemoryAnnotation {
     /// @:safety or @:safety(strict=true/false) - Opt-in to manual memory management
     /// When applied to main class, enables manual memory management for entire program
@@ -520,7 +521,7 @@ impl MemoryAnnotation {
 
 /// Derived traits from @:derive([Clone, Copy, ...])
 /// Similar to Rust's #[derive(...)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DerivedTrait {
     /// @:derive(Clone) - Type can be explicitly cloned via .clone()
     /// Automatically generates a clone() method that performs deep copy
@@ -642,7 +643,7 @@ impl DerivedTrait {
 }
 
 /// Function metadata
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FunctionMetadata {
     /// Estimated complexity score
     pub complexity_score: u32,
@@ -683,7 +684,7 @@ pub struct FunctionMetadata {
 }
 
 /// Generic type parameter with variance support
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedTypeParameter {
     /// Symbol ID for this type parameter
     pub symbol_id: SymbolId,
@@ -709,7 +710,7 @@ pub struct TypedTypeParameter {
 }
 
 /// Type variance for generic parameters
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypeVariance {
     /// Invariant (no variance)
     Invariant,
@@ -720,7 +721,7 @@ pub enum TypeVariance {
 }
 
 /// A typed statement
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TypedStatement {
     /// Expression statement
     Expression {
@@ -847,7 +848,7 @@ pub enum TypedStatement {
 }
 
 /// Catch clause in try-catch with optional filter
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedCatchClause {
     /// Exception type to catch
     pub exception_type: TypeId,
@@ -866,7 +867,7 @@ pub struct TypedCatchClause {
 }
 
 /// Switch case
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedSwitchCase {
     /// Case value (constant expression). For multi-value clauses
     /// like `case 12, 14:` this holds the FIRST value; the rest go
@@ -891,7 +892,7 @@ pub struct TypedSwitchCase {
 }
 
 /// Pattern case for pattern matching
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedPatternCase {
     /// Pattern to match
     pub pattern: TypedPattern,
@@ -910,7 +911,7 @@ pub struct TypedPatternCase {
 }
 
 /// Haxe pattern for pattern matching
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TypedPattern {
     /// Wildcard pattern (_)
     Wildcard { source_location: SourceLocation },
@@ -970,7 +971,7 @@ pub enum TypedPattern {
 }
 
 /// Field pattern for object matching
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedFieldPattern {
     /// Field name
     pub field_name: String,
@@ -983,7 +984,7 @@ pub struct TypedFieldPattern {
 }
 
 /// Macro expansion information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MacroExpansionInfo {
     /// The macro being expanded
     pub macro_symbol: SymbolId,
@@ -999,7 +1000,7 @@ pub struct MacroExpansionInfo {
 }
 
 /// Metadata annotation for expressions and declarations
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedMetadata {
     /// Metadata name (e.g., "native", "inline", etc.)
     pub name: InternedString,
@@ -1010,7 +1011,7 @@ pub struct TypedMetadata {
 }
 
 /// Module-level field (variable or function declared at module level)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedModuleField {
     /// Field symbol ID
     pub symbol_id: SymbolId,
@@ -1025,7 +1026,7 @@ pub struct TypedModuleField {
 }
 
 /// Module-level field kind
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TypedModuleFieldKind {
     /// Variable field: `var x:Int = 10;`
     Var {
@@ -1043,7 +1044,7 @@ pub enum TypedModuleFieldKind {
 }
 
 /// Using statement for extension methods
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedUsing {
     /// Module path being used (interned for efficiency)
     pub module_path: InternedString,
@@ -1054,7 +1055,7 @@ pub struct TypedUsing {
 }
 
 /// Abstract type with full support for from/to conversions and special metadata
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedAbstract {
     /// Symbol ID
     pub symbol_id: SymbolId,
@@ -1085,7 +1086,7 @@ pub struct TypedAbstract {
 }
 
 /// A typed expression
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedExpression {
     /// Expression type
     pub expr_type: TypeId,
@@ -1107,7 +1108,7 @@ pub struct TypedExpression {
 }
 
 /// Expression metadata
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExpressionMetadata {
     /// Whether this expression is a compile-time constant
     pub is_constant: bool,
@@ -1123,7 +1124,7 @@ pub struct ExpressionMetadata {
 }
 
 /// Typed expression kinds
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TypedExpressionKind {
     /// Literal values
     Literal {
@@ -1402,7 +1403,7 @@ pub enum TypedExpressionKind {
 }
 
 /// Literal values
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum LiteralValue {
     /// Boolean literal
     Bool(bool),
@@ -1427,7 +1428,7 @@ pub enum LiteralValue {
 }
 
 /// Object field in object literal
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedObjectField {
     /// Field name
     pub name: InternedString,
@@ -1440,7 +1441,7 @@ pub struct TypedObjectField {
 }
 
 /// Map entry in map literal
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedMapEntry {
     /// Key expression
     pub key: TypedExpression,
@@ -1453,7 +1454,7 @@ pub struct TypedMapEntry {
 }
 
 /// Comprehension for clause (for array/map comprehensions)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedComprehensionFor {
     /// Loop variable binding
     pub var_symbol: SymbolId,
@@ -1478,7 +1479,9 @@ pub struct TypedComprehensionFor {
 }
 
 /// Binary operators
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum BinaryOperator {
     // Arithmetic
     Add,
@@ -1538,7 +1541,9 @@ pub enum BinaryOperator {
 }
 
 /// Unary operators
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum UnaryOperator {
     /// Negation: -x
     Neg,
@@ -1563,7 +1568,7 @@ pub enum UnaryOperator {
 }
 
 /// Type cast kinds
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CastKind {
     /// Safe implicit cast
     Implicit,
@@ -1579,7 +1584,7 @@ pub enum CastKind {
 }
 
 /// Parts of string interpolation
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum StringInterpolationPart {
     /// Static string part
     String(String),
@@ -1589,7 +1594,7 @@ pub enum StringInterpolationPart {
 }
 
 /// Class definition
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedClass {
     /// Symbol ID
     pub symbol_id: SymbolId,
@@ -1693,7 +1698,7 @@ impl TypedClass {
 }
 
 /// Interface definition
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedInterface {
     /// Symbol ID
     pub symbol_id: SymbolId,
@@ -1721,7 +1726,7 @@ pub struct TypedInterface {
 }
 
 /// Method signature (for interfaces)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedMethodSignature {
     /// Method name
     pub name: InternedString,
@@ -1740,7 +1745,7 @@ pub struct TypedMethodSignature {
 }
 
 /// Enum definition
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedEnum {
     /// Symbol ID
     pub symbol_id: SymbolId,
@@ -1762,7 +1767,7 @@ pub struct TypedEnum {
 }
 
 /// Enum variant
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedEnumVariant {
     /// Variant name
     pub name: InternedString,
@@ -1785,7 +1790,7 @@ pub struct TypedEnumVariant {
 /// function get_x():Int { return _x; }
 /// function set_x(v:Int):Int { _x = v; return v; }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PropertyAccessInfo {
     /// Getter accessor
     pub getter: PropertyAccessor,
@@ -1816,7 +1821,7 @@ impl PropertyAccessInfo {
 }
 
 /// Property accessor mode
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum PropertyAccessor {
     /// Default - direct field access
     Default,
@@ -1832,7 +1837,7 @@ pub enum PropertyAccessor {
 }
 
 /// Field definition
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedField {
     /// Symbol ID
     pub symbol_id: SymbolId,
@@ -1866,7 +1871,7 @@ pub struct TypedField {
 }
 
 /// Type alias definition
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedTypeAlias {
     /// Symbol ID
     pub symbol_id: SymbolId,
@@ -1888,7 +1893,7 @@ pub struct TypedTypeAlias {
 }
 
 /// Import statement
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedImport {
     /// Imported module path (interned for efficiency)
     pub module_path: InternedString,

@@ -57,6 +57,13 @@ impl CompilationUnit {
     }
 
     pub fn run_initialization_macros(&mut self, calls: &[String]) -> Vec<String> {
+        // They can change how the library lowers, so it lowers from source.
+        if !calls.is_empty() {
+            self.config.use_library_state = false;
+            if let Err(error) = self.settle_library() {
+                return vec![error];
+            }
+        }
         let mut errors = Vec::new();
         for call in calls {
             if let Err(error) = self.run_initialization_macro(call) {

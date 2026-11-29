@@ -1901,6 +1901,8 @@ mod infer;
 mod interface_stubs;
 mod macro_defer;
 mod macro_probe;
+pub(crate) use expr::NEXT_PATTERN_BINDING;
+pub(crate) use macro_defer::NEXT_MONOMORPH;
 mod metadata;
 pub(crate) mod module_statics;
 mod overloads;

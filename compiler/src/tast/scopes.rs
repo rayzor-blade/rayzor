@@ -15,7 +15,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// The kind of scope (class, function, block, etc.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum ScopeKind {
     /// Global/module scope
     Global,
@@ -135,7 +137,7 @@ impl fmt::Display for ScopeKind {
 }
 
 /// Source location information for a scope
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScopeLocation {
     /// File ID where this scope begins
     pub file_id: u32,
@@ -229,7 +231,7 @@ impl fmt::Display for ScopeLocation {
 }
 
 /// Complete scope information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Scope {
     /// Unique identifier for this scope
     pub id: ScopeId,
@@ -790,6 +792,80 @@ impl ScopeTree {
         }
 
         None
+    }
+}
+
+/// A scope tree as saved: the scopes by value, without the arena that holds them.
+#[derive(serde::Serialize)]
+struct SavedScopeTree<'a> {
+    scopes_by_id: Vec<(ScopeId, &'a Scope)>,
+    root_scope_id: &'a ScopeId,
+    current_scope_id: &'a ScopeId,
+    ancestor_cache: &'a BTreeMap<ScopeId, Vec<ScopeId>>,
+    total_scopes: &'a usize,
+    max_depth: &'a u32,
+}
+
+#[derive(serde::Deserialize)]
+struct LoadedScopeTree {
+    scopes_by_id: Vec<(ScopeId, Scope)>,
+    root_scope_id: ScopeId,
+    current_scope_id: ScopeId,
+    ancestor_cache: BTreeMap<ScopeId, Vec<ScopeId>>,
+    total_scopes: usize,
+    max_depth: u32,
+}
+
+impl serde::Serialize for ScopeTree {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Every field is named, so a new one cannot be left out.
+        let ScopeTree {
+            scopes_arena: _,
+            scopes_by_id,
+            root_scope_id,
+            current_scope_id,
+            ancestor_cache,
+            total_scopes,
+            max_depth,
+        } = self;
+        SavedScopeTree {
+            scopes_by_id: scopes_by_id
+                .iter()
+                .map(|(&id, scope)| (id, &**scope))
+                .collect(),
+            root_scope_id,
+            current_scope_id,
+            ancestor_cache,
+            total_scopes,
+            max_depth,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ScopeTree {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let loaded = LoadedScopeTree::deserialize(deserializer)?;
+        let scopes_arena = TypedArena::with_capacity(loaded.scopes_by_id.len().max(64));
+        let scopes_by_id = loaded
+            .scopes_by_id
+            .into_iter()
+            .map(|(id, scope)| {
+                let stored: &mut Scope = scopes_arena.alloc(scope);
+                // SAFETY: the arena moves into the tree that holds the reference.
+                let stored: &'static mut Scope = unsafe { std::mem::transmute(stored) };
+                (id, stored)
+            })
+            .collect();
+        Ok(ScopeTree {
+            scopes_arena,
+            scopes_by_id,
+            root_scope_id: loaded.root_scope_id,
+            current_scope_id: loaded.current_scope_id,
+            ancestor_cache: loaded.ancestor_cache,
+            total_scopes: loaded.total_scopes,
+            max_depth: loaded.max_depth,
+        })
     }
 }
 

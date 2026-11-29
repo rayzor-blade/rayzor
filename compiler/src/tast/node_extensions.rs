@@ -188,7 +188,7 @@ pub struct TypedMatchArm {
 // ============================================================================
 
 /// Typed metadata/attribute
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypedMetadata {
     /// Metadata name (e.g., ":keep", ":native")
     pub name: InternedString,
@@ -199,7 +199,7 @@ pub struct TypedMetadata {
 }
 
 /// Metadata argument
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TypedMetadataArg {
     /// Literal value
     Literal(LiteralValue),

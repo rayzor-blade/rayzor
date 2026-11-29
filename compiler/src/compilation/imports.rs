@@ -848,9 +848,15 @@ impl CompilationUnit {
             discovered_paths.insert(identity, qualified_path.clone());
             file_aliases.insert(qualified_path.clone(), qualified_path.clone());
 
-            // In a persistent tooling session this source and its dependency
-            // closure are already typed. Do not rediscover or reparse them.
-            if self.config.typecheck_only
+            // In a persistent tooling session, and in a loaded library state,
+            // this source and its dependency closure are already typed. Do not
+            // rediscover or reparse them.
+            let from_library = self.library_state_loaded
+                && self.is_stdlib_source(&file_path_str)
+                && self
+                    .compiled_files
+                    .contains_key(&source_file_identity(&file_path_str));
+            if (self.config.typecheck_only || from_library)
                 && (self
                     .compiled_files
                     .contains_key(&source_file_identity(&file_path_str))
@@ -1383,6 +1389,7 @@ impl CompilationUnit {
         // expander's dependency scan.
         // Constant generic classes also need their bodies at each use site.
         if source.contains("macro ")
+            || source.contains("@:genericBuild")
             || !self.editor_preview && (source.contains("@:build") || source.contains("@:const"))
         {
             if let Ok(raw_ast) = self.parse_file(&filename, source) {

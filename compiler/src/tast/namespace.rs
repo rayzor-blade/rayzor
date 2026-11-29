@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Unique identifier for a package
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct PackageId(u32);
 
 impl PackageId {
@@ -29,7 +31,7 @@ impl PackageId {
 }
 
 /// Information about a package in the hierarchy
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PackageInfo {
     /// Full package path (e.g., ["com", "example", "game"])
     pub full_path: Vec<InternedString>,
@@ -75,7 +77,7 @@ impl PackageInfo {
 }
 
 /// Qualified path representing a type reference
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct QualifiedPath {
     /// Package path segments (e.g., ["com", "example"])
     pub package: Vec<InternedString>,
@@ -117,7 +119,7 @@ impl QualifiedPath {
 }
 
 /// Import entry representing a single import statement
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImportEntry {
     /// Full package path being imported
     pub package_path: QualifiedPath,
@@ -136,6 +138,7 @@ pub struct ImportEntry {
 }
 
 /// Manages package hierarchy and namespace resolution
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct NamespaceResolver {
     /// All packages by ID
     packages: BTreeMap<PackageId, PackageInfo>,
@@ -201,6 +204,19 @@ impl NamespaceResolver {
     }
 
     /// Set standard library paths (checked after source paths)
+    /// Applies `moved` to every path this resolver holds.
+    pub(crate) fn relocate(&mut self, moved: &dyn Fn(&mut PathBuf)) {
+        self.loaded_files = std::mem::take(&mut self.loaded_files)
+            .into_iter()
+            .map(|mut path| {
+                moved(&mut path);
+                path
+            })
+            .collect();
+        self.source_paths.iter_mut().for_each(&moved);
+        self.stdlib_paths.iter_mut().for_each(&moved);
+    }
+
     pub fn set_stdlib_paths(&mut self, paths: Vec<PathBuf>) {
         self.stdlib_paths = paths;
     }
@@ -656,6 +672,7 @@ fn module_file_exists(base: &std::path::Path, rel: &str) -> bool {
 }
 
 /// Import resolver for managing import visibility and precedence
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ImportResolver {
     /// Imports organized by scope
     imports_by_scope: BTreeMap<ScopeId, Vec<ImportEntry>>,
@@ -674,6 +691,12 @@ impl ImportResolver {
     }
 
     /// Add an import to a scope
+    /// Drops the imports made in `scope`.
+    pub(crate) fn forget_scope(&mut self, scope: ScopeId) {
+        self.imports_by_scope.remove(&scope);
+        self.aliases.retain(|(owner, _), _| *owner != scope);
+    }
+
     pub fn add_import(&mut self, scope: ScopeId, import: ImportEntry) {
         // Register alias if present
         if let Some(alias) = import.alias {

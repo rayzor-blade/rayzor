@@ -94,7 +94,23 @@ impl CompilationUnit {
         if !self.config.load_stdlib {
             return Ok(());
         }
+        if self.config.use_library_state && !self.config.typecheck_only && !self.editor_preview {
+            self.library_state_pending = true;
+            return Ok(());
+        }
+        self.load_stdlib_from_source()
+    }
 
+    /// Loads a library that `load_stdlib` left waiting: from the carried state
+    /// when it describes this compile, else from source.
+    pub(crate) fn settle_library(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.library_state_pending) || self.load_library_state() {
+            return Ok(());
+        }
+        self.load_stdlib_from_source()
+    }
+
+    fn load_stdlib_from_source(&mut self) -> Result<(), String> {
         // Configure stdlib loader
         let mut loader_config = StdLibConfig::default();
         loader_config.std_paths = self.config.stdlib_paths.clone();

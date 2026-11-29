@@ -18,10 +18,12 @@ use crate::tast::{SourceLocation, TypeId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct UnificationVar(u32);
 
+/// The next `UnificationVar`.
+pub(crate) static NEXT_UNIFICATION_VAR: AtomicU32 = AtomicU32::new(1);
+
 impl UnificationVar {
     fn new() -> Self {
-        static COUNTER: AtomicU32 = AtomicU32::new(1);
-        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+        Self(NEXT_UNIFICATION_VAR.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn to_raw(self) -> u32 {

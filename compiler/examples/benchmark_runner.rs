@@ -2139,6 +2139,7 @@ fn config_for_tier(tier_define: &str) -> CompilationConfig {
     CompilationConfig {
         extra_defines: vec![tier_define.to_string()],
         cache_dir: COLD_CACHE.with(|c| c.borrow().clone()),
+        use_library_state: true,
         ..Default::default()
     }
 }

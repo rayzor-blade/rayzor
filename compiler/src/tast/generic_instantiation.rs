@@ -17,8 +17,7 @@ pub struct InstantiationId(u32);
 
 impl InstantiationId {
     fn new() -> Self {
-        static COUNTER: AtomicU32 = AtomicU32::new(1);
-        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+        Self(NEXT_INSTANTIATION.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn to_raw(self) -> u32 {
@@ -29,6 +28,9 @@ impl InstantiationId {
         Self(id)
     }
 }
+
+/// The next `InstantiationId`.
+pub(crate) static NEXT_INSTANTIATION: AtomicU32 = AtomicU32::new(1);
 
 /// Represents a generic instantiation request
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

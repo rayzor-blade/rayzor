@@ -3846,6 +3846,7 @@ fn cmd_dump(
     // Create compilation unit
     let mut config = CompilationConfig {
         load_stdlib: true,
+        use_library_state: true,
         ..Default::default()
     };
     config.pipeline_config = config.pipeline_config.skip_analysis();

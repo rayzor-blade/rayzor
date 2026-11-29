@@ -1140,10 +1140,66 @@ pub struct MirLoweringResult {
 }
 
 /// An abstract's implicit conversions, by its qualified name.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AbstractCastRules {
     pub from: BTreeMap<InternedString, Vec<HirCastRule>>,
     pub to: BTreeMap<InternedString, Vec<HirCastRule>>,
+}
+
+/// The process-wide tables lowering fills for later modules, as saved with the
+/// library state.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LoweringTables {
+    class_field_layouts: BTreeMap<String, Vec<(String, u32)>>,
+    class_name_alias: BTreeMap<String, Option<String>>,
+    move_class_names: BTreeMap<String, bool>,
+    param_ownership: BTreeMap<String, Vec<crate::tast::ParamOwnership>>,
+    consume_method_names: BTreeSet<String>,
+}
+
+pub(crate) fn lowering_tables() -> LoweringTables {
+    fn sorted<V: Clone>(
+        map: &std::sync::Mutex<std::collections::HashMap<String, V>>,
+    ) -> BTreeMap<String, V> {
+        let map = map.lock().unwrap();
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+    LoweringTables {
+        class_field_layouts: sorted(class_field_layouts()),
+        class_name_alias: sorted(class_name_alias()),
+        move_class_names: sorted(move_class_names()),
+        param_ownership: sorted(param_ownership_registry()),
+        consume_method_names: consume_method_names()
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect(),
+    }
+}
+
+/// Adds saved tables to this process's.
+pub(crate) fn restore_lowering_tables(tables: LoweringTables) {
+    class_field_layouts()
+        .lock()
+        .unwrap()
+        .extend(tables.class_field_layouts);
+    class_name_alias()
+        .lock()
+        .unwrap()
+        .extend(tables.class_name_alias);
+    move_class_names()
+        .lock()
+        .unwrap()
+        .extend(tables.move_class_names);
+    param_ownership_registry()
+        .lock()
+        .unwrap()
+        .extend(tables.param_ownership);
+    consume_method_names()
+        .lock()
+        .unwrap()
+        .extend(tables.consume_method_names);
 }
 
 /// Lower HIR to MIR and return both the module and function mappings

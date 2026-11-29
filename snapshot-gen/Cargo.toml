@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 # Lowering the standard library needs the front end, not a backend.
 compiler = { path = "../compiler", default-features = false }
+postcard = { version = "1.0", features = ["alloc"] }

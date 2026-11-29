@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
 /// The kind of symbol (variable, function, class, etc.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SymbolKind {
     /// Local variable or parameter
     Variable,
@@ -132,7 +134,7 @@ impl fmt::Display for SymbolKind {
 }
 
 /// Visibility level for symbols
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Visibility {
     /// public - visible everywhere
     Public,
@@ -163,7 +165,7 @@ impl fmt::Display for Visibility {
 }
 
 /// Mutability of a symbol
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Mutability {
     /// Immutable (final in Haxe)
     Immutable,
@@ -191,7 +193,9 @@ impl fmt::Display for Mutability {
 }
 
 /// Source location information for a symbol
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SourceLocation {
     /// File ID where this symbol is defined
     pub file_id: u32,
@@ -239,7 +243,7 @@ impl fmt::Display for SourceLocation {
 }
 
 /// Complete symbol information
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Symbol {
     /// Unique identifier for this symbol
     pub id: SymbolId,
@@ -293,7 +297,7 @@ pub struct Symbol {
 }
 
 /// Bitflags for various symbol properties
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SymbolFlags(u32);
 
 impl SymbolFlags {
@@ -1965,6 +1969,155 @@ impl ClassHierarchyRegistry for SymbolTable {
 
         // Note: Can't cache due to immutability, but could use interior mutability if needed
         supertypes
+    }
+}
+
+/// A symbol table as saved: the symbols by value, without the arena that holds them.
+#[derive(serde::Serialize)]
+struct SavedSymbolTable<'a> {
+    symbols_by_id: Vec<(SymbolId, &'a Symbol)>,
+    symbols_by_name: &'a BTreeMap<(ScopeId, InternedString), SymbolId>,
+    symbols_by_scope: &'a BTreeMap<ScopeId, Vec<SymbolId>>,
+    symbols_by_kind: &'a BTreeMap<SymbolKind, Vec<SymbolId>>,
+    symbols_by_simple_name: &'a HashMap<InternedString, Vec<SymbolId>>,
+    used_symbols: &'a BTreeSet<SymbolId>,
+    total_symbols: &'a usize,
+    class_hierarchies: &'a BTreeMap<SymbolId, ClassHierarchyInfo>,
+    type_to_symbol: &'a BTreeMap<TypeId, SymbolId>,
+    symbol_to_type: &'a BTreeMap<SymbolId, TypeId>,
+    supertype_cache: &'a BTreeMap<SymbolId, BTreeSet<TypeId>>,
+    enum_variants: &'a BTreeMap<SymbolId, Vec<SymbolId>>,
+    class_type_params: &'a BTreeMap<SymbolId, Vec<TypeId>>,
+    class_super_types: &'a BTreeMap<SymbolId, TypeId>,
+    class_type_param_defaults: &'a BTreeMap<SymbolId, Vec<Option<TypeId>>>,
+    class_constructor_symbols: &'a BTreeMap<SymbolId, SymbolId>,
+    private_type_paths: &'a BTreeMap<SymbolId, InternedString>,
+    enum_abstracts: &'a BTreeSet<SymbolId>,
+    static_to_conversions: &'a BTreeSet<SymbolId>,
+    allow_paths: &'a BTreeMap<SymbolId, Vec<String>>,
+    access_paths: &'a BTreeMap<SymbolId, Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+struct LoadedSymbolTable {
+    symbols_by_id: Vec<(SymbolId, Symbol)>,
+    symbols_by_name: BTreeMap<(ScopeId, InternedString), SymbolId>,
+    symbols_by_scope: BTreeMap<ScopeId, Vec<SymbolId>>,
+    symbols_by_kind: BTreeMap<SymbolKind, Vec<SymbolId>>,
+    symbols_by_simple_name: HashMap<InternedString, Vec<SymbolId>>,
+    used_symbols: BTreeSet<SymbolId>,
+    total_symbols: usize,
+    class_hierarchies: BTreeMap<SymbolId, ClassHierarchyInfo>,
+    type_to_symbol: BTreeMap<TypeId, SymbolId>,
+    symbol_to_type: BTreeMap<SymbolId, TypeId>,
+    supertype_cache: BTreeMap<SymbolId, BTreeSet<TypeId>>,
+    enum_variants: BTreeMap<SymbolId, Vec<SymbolId>>,
+    class_type_params: BTreeMap<SymbolId, Vec<TypeId>>,
+    class_super_types: BTreeMap<SymbolId, TypeId>,
+    class_type_param_defaults: BTreeMap<SymbolId, Vec<Option<TypeId>>>,
+    class_constructor_symbols: BTreeMap<SymbolId, SymbolId>,
+    private_type_paths: BTreeMap<SymbolId, InternedString>,
+    enum_abstracts: BTreeSet<SymbolId>,
+    static_to_conversions: BTreeSet<SymbolId>,
+    allow_paths: BTreeMap<SymbolId, Vec<String>>,
+    access_paths: BTreeMap<SymbolId, Vec<String>>,
+}
+
+impl serde::Serialize for SymbolTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Every field is named, so a new one cannot be left out.
+        let SymbolTable {
+            symbols_arena: _,
+            symbols_by_id,
+            symbols_by_name,
+            symbols_by_scope,
+            symbols_by_kind,
+            symbols_by_simple_name,
+            used_symbols,
+            total_symbols,
+            class_hierarchies,
+            type_to_symbol,
+            symbol_to_type,
+            supertype_cache,
+            enum_variants,
+            class_type_params,
+            class_super_types,
+            class_type_param_defaults,
+            class_constructor_symbols,
+            private_type_paths,
+            enum_abstracts,
+            static_to_conversions,
+            allow_paths,
+            access_paths,
+        } = self;
+        SavedSymbolTable {
+            symbols_by_id: symbols_by_id
+                .iter()
+                .map(|(&id, &symbol)| (id, symbol))
+                .collect(),
+            symbols_by_name,
+            symbols_by_scope,
+            symbols_by_kind,
+            symbols_by_simple_name,
+            used_symbols,
+            total_symbols,
+            class_hierarchies,
+            type_to_symbol,
+            symbol_to_type,
+            supertype_cache,
+            enum_variants,
+            class_type_params,
+            class_super_types,
+            class_type_param_defaults,
+            class_constructor_symbols,
+            private_type_paths,
+            enum_abstracts,
+            static_to_conversions,
+            allow_paths,
+            access_paths,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SymbolTable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let loaded = LoadedSymbolTable::deserialize(deserializer)?;
+        let symbols_arena = TypedArena::with_capacity(loaded.symbols_by_id.len().max(64));
+        let symbols_by_id = loaded
+            .symbols_by_id
+            .into_iter()
+            .map(|(id, symbol)| {
+                let stored: &Symbol = symbols_arena.alloc(symbol);
+                // SAFETY: the arena moves into the table that holds the reference.
+                let stored: &'static Symbol = unsafe { std::mem::transmute(stored) };
+                (id, stored)
+            })
+            .collect();
+        Ok(SymbolTable {
+            symbols_arena,
+            symbols_by_id,
+            symbols_by_name: loaded.symbols_by_name,
+            symbols_by_scope: loaded.symbols_by_scope,
+            symbols_by_kind: loaded.symbols_by_kind,
+            symbols_by_simple_name: loaded.symbols_by_simple_name,
+            used_symbols: loaded.used_symbols,
+            total_symbols: loaded.total_symbols,
+            class_hierarchies: loaded.class_hierarchies,
+            type_to_symbol: loaded.type_to_symbol,
+            symbol_to_type: loaded.symbol_to_type,
+            supertype_cache: loaded.supertype_cache,
+            enum_variants: loaded.enum_variants,
+            class_type_params: loaded.class_type_params,
+            class_super_types: loaded.class_super_types,
+            class_type_param_defaults: loaded.class_type_param_defaults,
+            class_constructor_symbols: loaded.class_constructor_symbols,
+            private_type_paths: loaded.private_type_paths,
+            enum_abstracts: loaded.enum_abstracts,
+            static_to_conversions: loaded.static_to_conversions,
+            allow_paths: loaded.allow_paths,
+            access_paths: loaded.access_paths,
+        })
     }
 }
 

@@ -42,6 +42,23 @@ fn record(name: &str) {
     }
 }
 
+/// The recorded coroutine names and files, for the saved library state.
+pub(crate) fn recorded() -> (BTreeSet<String>, BTreeSet<String>) {
+    (
+        NAMES.lock().map(|names| names.clone()).unwrap_or_default(),
+        FILES.lock().map(|files| files.clone()).unwrap_or_default(),
+    )
+}
+
+pub(crate) fn restore_recorded(names: BTreeSet<String>, files: BTreeSet<String>) {
+    if let Ok(mut recorded) = NAMES.lock() {
+        recorded.extend(names);
+    }
+    if let Ok(mut recorded) = FILES.lock() {
+        recorded.extend(files);
+    }
+}
+
 /// Expands `file`'s coroutines and `Coroutine<F>` types.
 pub fn desugar(file: &mut HaxeFile) {
     let imports_coroutine = file.imports.iter().any(|import| {

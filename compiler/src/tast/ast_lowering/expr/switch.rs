@@ -14,6 +14,10 @@ use std::fmt;
 use std::rc::Rc;
 use tracing::warn;
 
+/// Numbers the names an expanded constructor pattern binds its arguments to.
+pub(crate) static NEXT_PATTERN_BINDING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl<'a> AstLowering<'a> {
     fn collect_case_type_bindings(
         &mut self,
@@ -938,9 +942,7 @@ impl<'a> AstLowering<'a> {
             // binds each argument to a fresh name, and the argument patterns
             // are tested (and their names bound) through those.
             P::Constructor { path, params } => {
-                static NEXT: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                let base = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let base = NEXT_PATTERN_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let fresh: Vec<String> = (0..params.len())
                     .map(|i| format!("__pattern{base}_{i}"))
                     .collect();

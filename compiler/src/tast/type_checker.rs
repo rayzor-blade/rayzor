@@ -975,7 +975,7 @@ pub struct InferenceStats {
 }
 
 /// Class hierarchy information stored in the symbol table
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClassHierarchyInfo {
     /// Direct superclass (if any)
     pub superclass: Option<TypeId>,

@@ -3,7 +3,9 @@
 //! This AST covers 100% of Haxe language features as specified in <https://haxe.org/manual>
 
 /// Source location information
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub struct Span {
     /// Byte offset of the start (inclusive)
     pub start: usize,
@@ -22,7 +24,7 @@ impl Span {
 }
 
 /// A complete Haxe source file
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HaxeFile {
     pub filename: String,
     /// Source input preserved only when debug flag is enabled to minimize memory usage
@@ -36,21 +38,21 @@ pub struct HaxeFile {
 }
 
 /// Package declaration: `package com.example;`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Package {
     pub path: Vec<String>,
     pub span: Span,
 }
 
 /// Import declaration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Import {
     pub path: Vec<String>,
     pub mode: ImportMode,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ImportMode {
     /// `import com.example.Class;`
     Normal,
@@ -65,14 +67,14 @@ pub enum ImportMode {
 }
 
 /// Using declaration: `using Lambda;`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Using {
     pub path: Vec<String>,
     pub span: Span,
 }
 
 /// Module-level field (variable or function declared at module level)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModuleField {
     pub meta: Vec<Metadata>,
     pub access: Option<Access>,
@@ -82,7 +84,7 @@ pub struct ModuleField {
 }
 
 /// Module-level field kind
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ModuleFieldKind {
     /// Variable field: `var x:Int = 10;`
     Var {
@@ -115,7 +117,7 @@ impl ModuleField {
 }
 
 /// Conditional compilation block
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConditionalBlock<T> {
     pub condition: ConditionalExpr,
     pub content: T,
@@ -123,7 +125,7 @@ pub struct ConditionalBlock<T> {
 }
 
 /// Conditional compilation expression
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ConditionalExpr {
     /// Simple identifier: `debug`
     Ident(String),
@@ -138,7 +140,7 @@ pub enum ConditionalExpr {
 }
 
 /// Conditional compilation directive
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConditionalCompilation<T> {
     /// #if branches
     pub if_branch: ConditionalBlock<Vec<T>>,
@@ -150,7 +152,7 @@ pub struct ConditionalCompilation<T> {
 }
 
 /// Top-level type declarations
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TypeDeclaration {
     Class(ClassDecl),
     Interface(InterfaceDecl),
@@ -175,14 +177,14 @@ impl TypeDeclaration {
 }
 
 /// Access modifiers
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Access {
     Public,
     Private,
 }
 
 /// Function modifiers
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Modifier {
     Static,
     Inline,
@@ -196,7 +198,7 @@ pub enum Modifier {
 }
 
 /// Metadata/Attributes: `@:meta`, `@:native("name")`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Metadata {
     pub name: String,
     pub params: Vec<Expr>,
@@ -206,7 +208,7 @@ pub struct Metadata {
 }
 
 /// Class declaration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClassDecl {
     pub meta: Vec<Metadata>,
     pub access: Option<Access>,
@@ -325,7 +327,7 @@ impl ClassDecl {
 }
 
 /// Interface declaration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InterfaceDecl {
     pub meta: Vec<Metadata>,
     pub access: Option<Access>,
@@ -368,7 +370,7 @@ impl InterfaceDecl {
 }
 
 /// Enum declaration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnumDecl {
     pub meta: Vec<Metadata>,
     pub access: Option<Access>,
@@ -379,7 +381,7 @@ pub struct EnumDecl {
 }
 
 /// Enum constructor
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnumConstructor {
     pub meta: Vec<Metadata>,
     pub name: String,
@@ -391,7 +393,7 @@ pub struct EnumConstructor {
 }
 
 /// Typedef declaration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TypedefDecl {
     pub meta: Vec<Metadata>,
     pub access: Option<Access>,
@@ -402,7 +404,7 @@ pub struct TypedefDecl {
 }
 
 /// Abstract declaration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AbstractDecl {
     pub meta: Vec<Metadata>,
     pub access: Option<Access>,
@@ -444,7 +446,7 @@ impl AbstractDecl {
 }
 
 /// Type variance annotation
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Variance {
     /// Invariant (no annotation)
     Invariant,
@@ -455,7 +457,7 @@ pub enum Variance {
 }
 
 /// Type parameter with constraints
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TypeParam {
     pub name: String,
     pub constraints: Vec<Type>,
@@ -477,7 +479,7 @@ pub struct TypeParam {
 }
 
 /// Class field (variable, property, or function)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClassField {
     pub meta: Vec<Metadata>,
     pub access: Option<Access>,
@@ -486,7 +488,7 @@ pub struct ClassField {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ClassFieldKind {
     /// Variable field: `var x:Int = 10;`
     Var {
@@ -513,7 +515,7 @@ pub enum ClassFieldKind {
 }
 
 /// Property access mode
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PropertyAccess {
     /// Default getter/setter
     Default,
@@ -533,7 +535,7 @@ pub fn unshare(body: std::sync::Arc<Expr>) -> Expr {
 }
 
 /// Function declaration
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     pub name: String,
     pub type_params: Vec<TypeParam>,
@@ -545,7 +547,7 @@ pub struct Function {
 }
 
 /// Function parameter
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FunctionParam {
     pub meta: Vec<Metadata>,
     pub name: String,
@@ -587,14 +589,14 @@ impl FunctionParam {
 }
 
 /// Arrow function parameter (supports optional type annotations)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ArrowParam {
     pub name: String,
     pub type_hint: Option<Type>,
 }
 
 /// Type expressions
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Type {
     /// Simple path: `Int`, `String`, `com.example.MyClass`
     Path {
@@ -634,7 +636,7 @@ pub enum Type {
 }
 
 /// Type path
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TypePath {
     pub package: Vec<String>,
     pub name: String,
@@ -642,7 +644,7 @@ pub struct TypePath {
 }
 
 /// Anonymous structure field
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AnonField {
     pub name: String,
     pub optional: bool,
@@ -651,7 +653,7 @@ pub struct AnonField {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AnonFieldAccess {
     pub is_final: bool,
     pub getter: PropertyAccess,
@@ -673,13 +675,13 @@ impl Default for AnonFieldAccess {
 }
 
 /// Expressions
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ExprKind {
     /// Literals
     Int(i64),
@@ -916,7 +918,7 @@ pub enum ExprKind {
 }
 
 /// Object field in object literal
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectField {
     pub name: String,
     pub expr: Expr,
@@ -926,7 +928,7 @@ pub struct ObjectField {
 }
 
 /// What a local `var`/`final` carries beyond its name, type and value.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct VarAttrs {
     /// Metadata written before the name: `var @:m x`.
     pub meta: Vec<Metadata>,
@@ -936,14 +938,14 @@ pub struct VarAttrs {
 }
 
 /// String interpolation part
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StringPart {
     Literal(String),
     Interpolation(Expr),
 }
 
 /// Block element (either a statement or expression)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BlockElement {
     Expr(Expr),
     /// Import/using inside a block
@@ -954,7 +956,7 @@ pub enum BlockElement {
 }
 
 /// Switch case
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Case {
     pub patterns: Vec<Pattern>,
     pub guard: Option<Expr>,
@@ -963,7 +965,7 @@ pub struct Case {
 }
 
 /// Pattern in switch case
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Pattern {
     /// Constant pattern: `1`, `"hello"`, `true`
     Const(Expr),
@@ -1001,7 +1003,7 @@ pub enum Pattern {
 }
 
 /// Catch clause
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Catch {
     pub var: String,
     pub type_hint: Option<Type>,
@@ -1011,7 +1013,7 @@ pub struct Catch {
 }
 
 /// Comprehension for clause
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ComprehensionFor {
     pub var: String,
     pub key_var: Option<String>, // For key => value syntax
@@ -1020,7 +1022,7 @@ pub struct ComprehensionFor {
 }
 
 /// Unary operators
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnaryOp {
     /// `!expr`
     Not,
@@ -1041,7 +1043,7 @@ pub enum UnaryOp {
 }
 
 /// Binary operators
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BinaryOp {
     // Arithmetic
     Add,
@@ -1079,7 +1081,7 @@ pub enum BinaryOp {
 }
 
 /// Assignment operators
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AssignOp {
     Assign,
     AddAssign,

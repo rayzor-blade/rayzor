@@ -4367,6 +4367,7 @@ mod patterns;
 mod reify;
 mod resources;
 mod switch;
+pub(crate) use switch::NEXT_PATTERN_BINDING;
 
 impl<'a> AstLowering<'a> {
     /// `function foo() {...}` in statement position declares `foo`. The name

@@ -2729,6 +2729,7 @@ dependencies = [
  "diagnostics",
  "nom 8.0.0",
  "nom_locate",
+ "serde",
 ]
 
 [[package]]
@@ -3536,6 +3537,7 @@ name = "snapshot-gen"
 version = "0.1.0"
 dependencies = [
  "compiler",
+ "postcard",
 ]
 
 [[package]]

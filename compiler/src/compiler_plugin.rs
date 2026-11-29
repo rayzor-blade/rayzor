@@ -133,6 +133,16 @@ impl CompilerPluginRegistry {
             .clone()
     }
 
+    /// The classes any plugin other than the builtin one binds methods of.
+    pub(crate) fn mapped_classes_beyond_builtin(&self) -> std::collections::BTreeSet<String> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.name() != "builtin")
+            .flat_map(|plugin| plugin.method_mappings())
+            .map(|(signature, _)| signature.class.replace('_', "."))
+            .collect()
+    }
+
     fn combine_mappings(&self) -> StdlibMapping {
         let mut mapping = StdlibMapping::new();
 

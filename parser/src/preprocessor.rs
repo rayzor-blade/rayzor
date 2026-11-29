@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 /// Configuration for conditional compilation
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PreprocessorConfig {
     /// Active compiler defines (e.g., "rayzor", "sys", "debug")
     pub defines: HashSet<String>,

@@ -75,6 +75,14 @@ jobs:
           RAYZOR_STD_PATH: ${{ github.workspace }}/compiler/haxe-std
         run: python3 haxe-conformance/check-aot-regressions.py
 
+      # Small programs lower the library from source, so this forces every
+      # fixture onto the carried library state.
+      - name: Check regressions on the carried library state
+        env:
+          RAYZOR_STD_PATH: ${{ github.workspace }}/compiler/haxe-std
+          RAYZOR_FORCE_LIBRARY_STATE: 1
+        run: python3 haxe-conformance/check-regressions.py
+
       - name: Record runner and LLVM environment
         run: |
           mkdir -p conformance-out

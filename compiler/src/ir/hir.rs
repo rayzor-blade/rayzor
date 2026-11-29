@@ -128,7 +128,7 @@ pub struct HirAbstract {
 }
 
 /// Cast rule for abstract types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirCastRule {
     pub from_type: TypeId,
     pub to_type: TypeId,
@@ -201,7 +201,7 @@ pub struct HirConstructor {
 }
 
 /// HIR Statement
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum HirStatement {
     /// Variable declaration with pattern
     Let {
@@ -284,7 +284,7 @@ pub enum HirStatement {
 }
 
 /// HIR Expression
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirExpr {
     /// Access backing fields throughout an `@:bypassAccessor` expression.
     pub bypass_accessors: bool,
@@ -299,7 +299,7 @@ pub struct HirExpr {
 /// TAST distinguishes `FunctionCall`, `MethodCall` and `StaticMethodCall` and
 /// carries the resolved symbols; this preserves that through HIR instead of
 /// making lowering re-derive it from the callee expression's shape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CallTarget {
     /// Callee is an arbitrary expression that yields something callable.
     Function,
@@ -310,7 +310,7 @@ pub enum CallTarget {
 }
 
 /// HIR Expression kinds
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum HirExprKind {
     // === Literals ===
     Literal(HirLiteral),
@@ -477,7 +477,7 @@ pub enum HirExprKind {
 }
 
 /// Catch handler for try-catch expressions
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirCatchHandler {
     pub exception_var: SymbolId,
     pub exception_type: TypeId,
@@ -486,7 +486,7 @@ pub struct HirCatchHandler {
 }
 
 /// Pattern for destructuring and matching
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum HirPattern {
     /// Variable binding: `x`
     Variable {
@@ -539,7 +539,7 @@ pub enum HirPattern {
 }
 
 /// Match case for switch statements
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirMatchCase {
     pub patterns: Vec<HirPattern>,
     pub guard: Option<HirExpr>,
@@ -547,7 +547,7 @@ pub struct HirMatchCase {
 }
 
 /// Catch clause
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirCatchClause {
     pub exception_type: TypeId,
     pub exception_var: SymbolId,
@@ -555,7 +555,7 @@ pub struct HirCatchClause {
 }
 
 /// L-value for assignments
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum HirLValue {
     Variable(SymbolId),
     Field {
@@ -569,7 +569,7 @@ pub enum HirLValue {
 }
 
 /// Literals
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum HirLiteral {
     Int(i64),
     Float(f64),
@@ -582,7 +582,7 @@ pub enum HirLiteral {
 }
 
 /// Unary operators
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HirUnaryOp {
     Not,      // !
     Neg,      // -
@@ -594,7 +594,7 @@ pub enum HirUnaryOp {
 }
 
 /// Binary operators
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HirBinaryOp {
     // Arithmetic
     Add,
@@ -632,7 +632,7 @@ pub enum HirBinaryOp {
 }
 
 /// Block of statements
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirBlock {
     pub statements: Vec<HirStatement>,
     pub expr: Option<Box<HirExpr>>, // Optional trailing expression
@@ -661,7 +661,7 @@ pub struct HirTypeParam {
     pub default: Option<TypeId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirParam {
     pub symbol_id: SymbolId, // Symbol ID from TAST (needed for variable lookup in MIR)
     pub name: InternedString,
@@ -738,27 +738,27 @@ pub struct HirFieldInit {
     pub value: HirExpr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirCapture {
     pub symbol: SymbolId,
     pub mode: HirCaptureMode,
     pub ty: TypeId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HirCaptureMode {
     ByValue,
     ByRef,
     ByMutableRef,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HirComprehensionIterator {
     pub pattern: HirPattern,
     pub iterator: HirExpr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum HirStringPart {
     Literal(InternedString),
     Interpolation(HirExpr),

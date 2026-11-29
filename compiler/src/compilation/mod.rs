@@ -290,6 +290,11 @@ pub struct CompilationUnit {
         std::cell::OnceCell<Option<std::sync::Arc<crate::macro_system::ClassRegistry>>>,
     /// The library was loaded from source, so macro declarations come from it.
     macro_stdlib_from_source: bool,
+    /// `load_stdlib` was asked for and waits for the program's files, which
+    /// decide whether the carried library state applies.
+    library_state_pending: bool,
+    /// The library came from the carried state, already lowered.
+    library_state_loaded: bool,
 
     /// Short name → symbol for manifest types published under their qualified
     /// name. A manifest records a field or parameter type as it was written in
@@ -659,6 +664,10 @@ pub struct CompilationConfig {
     /// Collect detailed typecheck timing breakdowns. Off by default because the
     /// probes sit on cold-start paths and should only exist during profiling.
     pub profile_typecheck: bool,
+    /// Load the carried library state in place of lowering the library, when it
+    /// describes this compile. The library is then loaded at the first compile
+    /// step rather than by `load_stdlib`.
+    pub use_library_state: bool,
 
     /// Embedded resources (`--resource file@name`) as (name, bytes), listed
     /// by `haxe.Resource`.
@@ -674,6 +683,7 @@ mod errors;
 mod externs;
 mod imports;
 mod initialization_macros;
+mod library_state;
 mod manifest;
 mod ownership;
 mod runtime_metadata;
@@ -720,6 +730,8 @@ impl CompilationUnit {
             stdlib_manifest_loaded: false,
             macro_stdlib_snapshot: Default::default(),
             macro_stdlib_from_source: false,
+            library_state_pending: false,
+            library_state_loaded: false,
             manifest_types_by_short_name: BTreeMap::new(),
             manifest_type_params: BTreeMap::new(),
             macro_diagnostics: Vec::new(),

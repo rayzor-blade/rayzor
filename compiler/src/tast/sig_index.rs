@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Declared signature of one method (raw AST type hints; `None` where the
 /// declaration omitted an annotation).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StaticMethodSig {
     pub package: Vec<String>,
     pub params: Vec<Option<parser::Type>>,
@@ -66,7 +66,7 @@ impl StaticMethodSig {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ClassSigs {
     statics: BTreeMap<String, StaticMethodSig>,
     instances: BTreeMap<String, StaticMethodSig>,
@@ -125,7 +125,7 @@ impl ClassSigs {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct StaticSigIndex {
     /// Preprocessor defines matching `CompilationUnit::parse_file`, so
     /// on-demand parses see the same `#if` branches.
@@ -152,13 +152,32 @@ pub struct StaticSigIndex {
     known_files: BTreeMap<String, std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TypeSourceSig {
     pub package: Vec<String>,
     pub imports: Vec<parser::Import>,
     pub params: Vec<parser::TypeParam>,
     pub target: Option<parser::Type>,
     pub alias: bool,
+}
+
+impl StaticSigIndex {
+    /// Applies `text` and `path` to every file name this index holds.
+    pub(crate) fn relocate(
+        &mut self,
+        text: &dyn Fn(&mut String),
+        path: &dyn Fn(&mut std::path::PathBuf),
+    ) {
+        self.stdlib_paths.iter_mut().for_each(&path);
+        self.known_files.values_mut().for_each(&path);
+        self.indexed_files = std::mem::take(&mut self.indexed_files)
+            .into_iter()
+            .map(|mut name| {
+                text(&mut name);
+                name
+            })
+            .collect();
+    }
 }
 
 impl StaticSigIndex {
