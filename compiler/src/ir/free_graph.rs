@@ -26,6 +26,8 @@ pub enum Release {
     /// A runtime object's own release entry (Bytes, a map).
     RuntimeFree,
     PlainFree,
+    /// A tree released with every node it holds.
+    TreeFree,
 }
 
 /// Where in the function the release was placed.

@@ -582,6 +582,10 @@ register_symbol!(
     "haxe_object_free_deep",
     crate::type_system::haxe_object_free_deep
 );
+register_symbol!(
+    "haxe_object_free_tree",
+    crate::type_system::haxe_object_free_tree
+);
 
 // Std.string() - Type-specific conversions
 register_symbol!(
