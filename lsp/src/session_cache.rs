@@ -165,6 +165,10 @@ impl Inputs {
     }
 }
 
+/// How many edited files a graph types again before a new one replaces it: each
+/// pass leaves the file's earlier symbols behind.
+pub(crate) const BODY_EDIT_PASSES: usize = 500;
+
 pub(crate) struct SessionCache {
     pub key: SessionKey,
     pub inputs: Inputs,
@@ -213,13 +217,11 @@ impl SessionCache {
         uri: &str,
         source: &str,
     ) -> bool {
-        /// Each pass over a file leaves its earlier symbols behind; start over past this.
-        const PASSES: usize = 40;
         let filename = crate::context::uri_to_path(uri);
         let path = canonical(Path::new(&filename));
         if self.key != *key
             || self.interrupted
-            || self.passes >= PASSES
+            || self.passes >= BODY_EDIT_PASSES
             || !self.inputs.differs_only_in(inputs, &path)
         {
             return false;

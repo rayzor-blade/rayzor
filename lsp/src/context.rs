@@ -2514,11 +2514,13 @@ mod cache_tests {
         let held = first.upgrade().expect("a body edit keeps the graph");
         assert!(Rc::ptr_eq(&held, &context.analyses[&uri].unit));
         drop(held);
-        for version in 3..50 {
-            workspace.compile(&mut context, "Main.hx", Some(&body(version)));
-            assert_eq!(context.sessions.len(), 1);
-        }
+        // The edit that reaches the limit still uses the graph; the next does not.
+        context.sessions[0].passes = crate::session_cache::BODY_EDIT_PASSES - 1;
+        workspace.compile(&mut context, "Main.hx", Some(&body(3)));
+        assert!(first.upgrade().is_some());
+        workspace.compile(&mut context, "Main.hx", Some(&body(4)));
         assert!(first.upgrade().is_none());
+        assert_eq!(context.sessions.len(), 1);
         let analysis = &context.analyses[&uri];
         assert!(
             analysis
@@ -2526,7 +2528,7 @@ mod cache_tests {
                 .borrow()
                 .source_of(analysis.index.file_id)
                 .unwrap()
-                .contains("return 49")
+                .contains("return 4")
         );
     }
 
