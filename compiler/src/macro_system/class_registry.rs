@@ -107,6 +107,36 @@ struct FieldDefinition {
 /// registry of one compile.
 pub type MacroStatics = Arc<std::sync::Mutex<BTreeMap<String, super::value::MacroValue>>>;
 
+/// Type definitions read from the class path while macros run.
+#[derive(Default)]
+struct Reflected {
+    /// By the name asked about; `None` where the module declares no such type.
+    by_name: BTreeMap<String, Option<Arc<TypeDefinition>>>,
+    /// By each definition's own name: the one under the least `by_name` key.
+    by_qualified_name: std::collections::HashMap<String, (String, Arc<TypeDefinition>)>,
+}
+
+impl Reflected {
+    fn insert(&mut self, name: String, definition: Option<Arc<TypeDefinition>>) {
+        if let Some(definition) = &definition {
+            let held = self
+                .by_qualified_name
+                .entry(definition.qualified_name.clone())
+                .or_insert_with(|| (name.clone(), Arc::clone(definition)));
+            if name <= held.0 {
+                *held = (name.clone(), Arc::clone(definition));
+            }
+        }
+        self.by_name.insert(name, definition);
+    }
+
+    fn qualified(&self, qualified_name: &str) -> Option<Arc<TypeDefinition>> {
+        self.by_qualified_name
+            .get(qualified_name)
+            .map(|(_, definition)| Arc::clone(definition))
+    }
+}
+
 /// The interpreter falls back to this registry when hardcoded class dispatch doesn't match.
 pub struct ClassRegistry {
     snapshot: Option<Arc<ClassRegistry>>,
@@ -118,7 +148,7 @@ pub struct ClassRegistry {
     short_name_index: BTreeMap<String, String>,
     type_definitions: BTreeMap<String, Arc<TypeDefinition>>,
     runtime_short_names: std::sync::OnceLock<BTreeMap<String, Option<String>>>,
-    reflected_definitions: std::sync::Mutex<BTreeMap<String, Option<Arc<TypeDefinition>>>>,
+    reflected_definitions: std::sync::Mutex<Reflected>,
     /// Module paths with no file on the class path.
     missing_modules: std::sync::Mutex<std::collections::BTreeSet<String>>,
     enum_constants: BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -1024,7 +1054,7 @@ impl ClassRegistry {
         if let Some(definition) = self.definition(name) {
             return Some(definition.clone());
         }
-        if let Some(definition) = self.reflected_definitions.lock().unwrap().get(name) {
+        if let Some(definition) = self.reflected_definitions.lock().unwrap().by_name.get(name) {
             return definition.clone();
         }
         if self.missing_modules.lock().unwrap().contains(module) {
@@ -1082,12 +1112,10 @@ impl ClassRegistry {
             let mut declarations = ClassRegistry::new();
             declarations.register_file(&file);
             let definition = declarations.type_definitions.get(name).cloned();
-            self.reflected_definitions.lock().unwrap().extend(
-                declarations
-                    .type_definitions
-                    .into_iter()
-                    .map(|(name, definition)| (name, Some(definition))),
-            );
+            let mut reflected = self.reflected_definitions.lock().unwrap();
+            for (name, definition) in declarations.type_definitions {
+                reflected.insert(name, Some(definition));
+            }
             definition
         });
         // No module file under this name is no answer: the type may be a
@@ -1354,14 +1382,7 @@ impl ClassRegistry {
     /// module's own type, or a sub-type of the module its prefix names.
     fn class_path_definition(&self, name: &str) -> Option<Arc<TypeDefinition>> {
         // A type already read under its module path answers to its own name.
-        let cached = self
-            .reflected_definitions
-            .lock()
-            .unwrap()
-            .values()
-            .flatten()
-            .find(|definition| definition.qualified_name == name)
-            .cloned();
+        let cached = self.reflected_definitions.lock().unwrap().qualified(name);
         cached
             .or_else(|| self.reflected_definition(name, name))
             .or_else(|| {

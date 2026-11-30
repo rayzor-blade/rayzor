@@ -1,4 +1,16 @@
 use super::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Patterns can be built from data, so the cache starts over at this size.
+const CACHED_PATTERNS: usize = 512;
+
+thread_local! {
+    /// Compiled patterns by their source with inline flags. Macro code
+    /// evaluates one literal, and calls its methods, many times over.
+    static COMPILED: RefCell<HashMap<String, Rc<fancy_regex::Regex>>> = Default::default();
+}
 
 impl MacroInterpreter {
     pub(super) fn new_regexp(
@@ -159,15 +171,26 @@ fn compile(
     pattern: &str,
     flags: &str,
     location: SourceLocation,
-) -> Result<fancy_regex::Regex, MacroError> {
+) -> Result<Rc<fancy_regex::Regex>, MacroError> {
     let inline: String = flags.chars().filter(|c| "imsx".contains(*c)).collect();
     let source = if inline.is_empty() {
         pattern.to_string()
     } else {
         format!("(?{inline}){pattern}")
     };
-    fancy_regex::Regex::new(&source).map_err(|error| MacroError::TypeError {
+    if let Some(regex) = COMPILED.with_borrow(|cache| cache.get(&source).cloned()) {
+        return Ok(regex);
+    }
+    let regex = fancy_regex::Regex::new(&source).map_err(|error| MacroError::TypeError {
         message: format!("invalid regular expression: {error}"),
         location,
-    })
+    })?;
+    let regex = Rc::new(regex);
+    COMPILED.with_borrow_mut(|cache| {
+        if cache.len() >= CACHED_PATTERNS {
+            cache.clear();
+        }
+        cache.insert(source, Rc::clone(&regex));
+    });
+    Ok(regex)
 }

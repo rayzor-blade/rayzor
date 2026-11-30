@@ -25,6 +25,7 @@ mod regular_expressions;
 mod system;
 
 use parser::{AssignOp, BinaryOp, Expr, ExprKind, Span, UnaryOp};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -85,6 +86,8 @@ pub struct MacroInterpreter {
     pub local_class: Option<String>,
     /// Class registry for fallback dispatch to any imported/user class
     class_registry: Option<Arc<ClassRegistry>>,
+    /// What `resolve_class_name` has answered, by the import map it read.
+    resolved_class_names: RefCell<std::collections::HashMap<usize, ResolvedNames>>,
     /// Cache of extracted class data for constructor calls (avoids re-cloning)
     class_data_cache: BTreeMap<String, Arc<CachedClassData>>,
     /// Bytecode VM instance (created when RAYZOR_MACRO_VM=1).
@@ -170,6 +173,7 @@ impl MacroInterpreter {
             source_file: None,
             import_map: Arc::default(),
             class_registry: None,
+            resolved_class_names: Default::default(),
             class_data_cache: BTreeMap::new(),
             local_imports: Vec::new(),
             local_class: None,
@@ -201,6 +205,7 @@ impl MacroInterpreter {
             source_file: None,
             import_map: Arc::new(import_map),
             class_registry: None,
+            resolved_class_names: Default::default(),
             class_data_cache: BTreeMap::new(),
             local_imports: Vec::new(),
             local_class: None,
@@ -238,6 +243,7 @@ impl MacroInterpreter {
             source_file: None,
             import_map: Arc::new(import_map),
             class_registry: Some(class_registry),
+            resolved_class_names: Default::default(),
             class_data_cache: BTreeMap::new(),
             local_imports: Vec::new(),
             local_class: None,
@@ -2294,7 +2300,38 @@ impl MacroInterpreter {
     }
 
     /// Resolve declaration-local imports and typedef aliases before dispatch.
+    /// The class `class_name` means where the running macro code is.
+    ///
+    /// The answer depends only on the import map, the class whose macro code
+    /// runs and the registry, which does not change while this interpreter
+    /// lives, so each is looked up once.
     fn resolve_class_name(&self, class_name: &str) -> String {
+        let imports = Arc::as_ptr(&self.import_map) as usize;
+        let owner = self.macro_class_stack.last().map_or("", String::as_str);
+        let known = self
+            .resolved_class_names
+            .borrow()
+            .get(&imports)
+            .and_then(|known| known.by_owner.get(owner)?.get(class_name).cloned());
+        if let Some(known) = known {
+            return known;
+        }
+        let resolved = self.look_up_class_name(class_name);
+        self.resolved_class_names
+            .borrow_mut()
+            .entry(imports)
+            .or_insert_with(|| ResolvedNames {
+                _imports: Arc::clone(&self.import_map),
+                by_owner: Default::default(),
+            })
+            .by_owner
+            .entry(owner.to_string())
+            .or_default()
+            .insert(class_name.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn look_up_class_name(&self, class_name: &str) -> String {
         // `std.T` is the top-level `T`, whatever the module's scope shadows it with.
         if let Some(root) = class_name.strip_prefix("std.")
             && !self.import_map.contains_key("std")
@@ -6800,6 +6837,14 @@ fn extract_qualified_call<'a>(base: &'a Expr, method: &'a str) -> Option<(String
 /// - `import haxe.macro.Context;` → "Context" → "haxe.macro.Context"
 /// - `import haxe.macro.Context as Ctx;` → "Ctx" → "haxe.macro.Context"
 /// - `import haxe.macro.*;` → not resolved here (wildcard)
+/// Class names resolved against one import map.
+struct ResolvedNames {
+    /// Held so that no other map takes this one's address, or changes it in place.
+    _imports: Arc<BTreeMap<String, String>>,
+    /// By the class whose macro code runs, then by the name asked about.
+    by_owner: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+}
+
 /// Key under which `build_import_map` records the classes brought in by a
 /// wildcard import. `*` is not a legal Haxe identifier, so it cannot collide
 /// with a real short name.
