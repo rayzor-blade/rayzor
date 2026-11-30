@@ -388,6 +388,19 @@ impl LspContext {
         let key = self.session_key(&settings, &config);
         let mut inputs = crate::session_cache::Inputs::capture(&key, &self.open_files);
         inputs.set_source(&filename, source);
+        // An edit that leaves the declarations alone keeps the graph, which
+        // then types only the edited file again.
+        let followed = self
+            .sessions
+            .iter_mut()
+            .rev()
+            .any(|session| session.follow_edit(&key, &inputs, uri, source));
+        if followed {
+            self.analyses.remove(uri);
+        }
+        // Cancelling a pass over a held graph would lose the graph with it, so
+        // this one is not suspended.
+        let _unsuspended = followed.then(|| compiler::cooperative::install(Rc::new(|| {})));
         // Old document indices cannot answer against an outdated dependency
         // graph. Keep bounded snapshots for undo/reopen, but reindex those
         // documents on their next request using the current source generation.
@@ -486,14 +499,17 @@ impl LspContext {
             }
             return result;
         }
+        let stale = session.take_stale(&filename);
         let shared_unit = session.unit.clone();
         let mut unit = shared_unit.borrow_mut();
         let initialization_errors = session.initialization_errors.clone();
         // A source reached as an import already has its types and reference
         // identities in this graph. Index it without compiling its body again.
-        let already_typed = unit.has_typed_file(&filename);
+        let already_typed = !stale && unit.has_typed_file(&filename);
         let lowered = if already_typed {
             Ok(Vec::new())
+        } else if stale {
+            unit.relower_editor_entry(&filename, source)
         } else {
             unit.set_editor_entry(&filename);
             let already_root = unit.user_files.iter().any(|file| file.filename == filename);
@@ -2459,8 +2475,11 @@ mod cache_tests {
         context.analysis_cache_capacity = 1;
         let uri = workspace.compile(&mut context, "Main.hx", None);
         let first = Rc::downgrade(&context.analyses[&uri].unit);
+        // Each edit adds a declaration of its own, so each needs a new graph.
         for version in 2..8 {
-            let text = format!("class Main {{ static function test():Int return {version}; }}");
+            let text = format!(
+                "class Main {{ static var v{version}:Int; static function test():Int return {version}; }}"
+            );
             workspace.compile(&mut context, "Main.hx", Some(&text));
             assert_eq!(context.sessions.len(), 1);
             assert_eq!(context.analyses.len(), 1);
@@ -2476,6 +2495,38 @@ mod cache_tests {
             unit.source_of(context.analyses[&uri].index.file_id)
                 .unwrap()
                 .contains("return 7")
+        );
+    }
+
+    #[test]
+    fn body_edits_keep_a_graph_for_a_bounded_number_of_passes() {
+        let workspace = Workspace::new(&[(
+            "Main.hx",
+            "class Main { static function test():Int return 1; }",
+        )]);
+        let mut context = workspace.context();
+        let uri = workspace.compile(&mut context, "Main.hx", None);
+        let first = Rc::downgrade(&context.analyses[&uri].unit);
+        let body = |version: usize| {
+            format!("class Main {{ static function test():Int return {version}; }}")
+        };
+        workspace.compile(&mut context, "Main.hx", Some(&body(2)));
+        let held = first.upgrade().expect("a body edit keeps the graph");
+        assert!(Rc::ptr_eq(&held, &context.analyses[&uri].unit));
+        drop(held);
+        for version in 3..50 {
+            workspace.compile(&mut context, "Main.hx", Some(&body(version)));
+            assert_eq!(context.sessions.len(), 1);
+        }
+        assert!(first.upgrade().is_none());
+        let analysis = &context.analyses[&uri];
+        assert!(
+            analysis
+                .unit
+                .borrow()
+                .source_of(analysis.index.file_id)
+                .unwrap()
+                .contains("return 49")
         );
     }
 

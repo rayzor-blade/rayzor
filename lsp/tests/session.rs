@@ -719,6 +719,61 @@ fn preview_expression_macros_defer_external_effects_without_catching_them() {
 }
 
 #[test]
+fn a_body_edit_types_the_open_file_again_over_its_imports() {
+    let main =
+        "class Main {\n static function main():Void {\n  var count:Int = Built.generated;\n }\n}\n";
+    let mut s = Session::start(&[
+        ("Main.hx", main),
+        ("Built.hx", "@:build(Build.fields()) class Built {}"),
+        (".rayzor/runs", "0"),
+        (
+            "Build.hx",
+            r#"class Build {
+            public static macro function fields():Array<haxe.macro.Expr.Field> {
+                var path = haxe.macro.Context.resolvePath(".rayzor/runs");
+                var runs = Std.parseInt(sys.io.File.getContent(path));
+                sys.io.File.saveContent(path, Std.string(runs + 1));
+                var fields = haxe.macro.Context.getBuildFields();
+                fields.push({name:"generated", access:[APublic, AStatic], kind:FVar(macro:Int, macro 7), pos:haxe.macro.Context.currentPos()});
+                return fields;
+            }
+        }"#,
+        ),
+    ]);
+    assert!(s.open("Main.hx").is_empty(), "{:?}", s.diagnostics);
+    let runs = |s: &Session| std::fs::read_to_string(s.root.join(".rayzor/runs")).unwrap();
+    let first = runs(&s);
+
+    let broken = main.replace(
+        "var count:Int = Built.generated;",
+        "var total:Int = \"no\";",
+    );
+    let found = s.change("Main.hx", &broken);
+    assert!(
+        found.iter().any(|d| d["range"]["start"]["line"] == 2),
+        "{found:?}"
+    );
+    let fixed = main.replace("count:Int", "total:Int");
+    assert!(
+        s.change("Main.hx", &fixed).is_empty(),
+        "{:?}",
+        s.diagnostics
+    );
+    let hover = hover_text(&s.request("textDocument/hover", s.at("Main.hx", 2, 7)));
+    assert!(hover.contains("total:Int"), "{hover}");
+    assert_eq!(runs(&s), first, "a body edit ran an import's build macro");
+
+    // A changed declaration is analysed afresh.
+    let declared = fixed.replace("class Main {", "class Main {\n static var extra:Int = 0;");
+    assert!(
+        s.change("Main.hx", &declared).is_empty(),
+        "{:?}",
+        s.diagnostics
+    );
+    assert_ne!(runs(&s), first);
+}
+
+#[test]
 fn a_waiting_request_can_be_cancelled_while_its_page_is_indexing() {
     let s = busy_page_session();
     start_busy_page(&s);

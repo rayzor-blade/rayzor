@@ -2,6 +2,53 @@
 
 use super::*;
 
+/// `source` as preprocessed, with the body left out of each function nothing
+/// else is typed from: not a macro, and with a declared return type or a
+/// constructor. `None` when it does not parse.
+fn declarations_outline(
+    filename: &str,
+    source: &str,
+    config: &parser::preprocessor::PreprocessorConfig,
+) -> Option<String> {
+    use parser::{ClassFieldKind, Modifier, TypeDeclaration};
+    let file =
+        parser::haxe_parser::parse_haxe_file_with_config(filename, source, true, true, config)
+            .ok()?;
+    let text = parser::preprocessor::preprocess(source, config);
+    let mut bodies: Vec<(usize, usize)> = file
+        .declarations
+        .iter()
+        .filter_map(|declaration| match declaration {
+            TypeDeclaration::Class(class) => Some(&class.fields),
+            TypeDeclaration::Abstract(declared) => Some(&declared.fields),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|field| {
+            let ClassFieldKind::Function(function) = &field.kind else {
+                return None;
+            };
+            if field.modifiers.contains(&Modifier::Macro)
+                || function.return_type.is_none() && function.name != "new"
+            {
+                return None;
+            }
+            let body = function.body.as_ref()?;
+            Some((body.span.start, body.span.end))
+        })
+        .collect();
+    bodies.sort_unstable();
+    let mut outline = String::new();
+    let mut from = 0;
+    for (start, end) in bodies {
+        outline.push_str(text.get(from..start)?);
+        outline.push_str("{}");
+        from = end;
+    }
+    outline.push_str(text.get(from..)?);
+    Some(outline)
+}
+
 impl CompilationUnit {
     /// Whether this graph already holds the lowered body and its source identities.
     pub fn has_typed_file(&self, filename: &str) -> bool {
@@ -34,6 +81,27 @@ impl CompilationUnit {
         self.editor_entry = Some(identity);
     }
 
+    /// The text `filename` was typed from.
+    pub fn source_text(&self, filename: &str) -> Option<&str> {
+        self.file_source_by_filename
+            .get(filename)
+            .map(String::as_str)
+    }
+
+    /// Whether `source` differs from the text `filename` was typed from only
+    /// inside the bodies of functions that declare what they return, which
+    /// leaves every declaration this graph holds as it was.
+    pub fn differs_only_in_bodies(&self, filename: &str, source: &str) -> bool {
+        let Some(typed) = self.source_text(filename) else {
+            return false;
+        };
+        let config = self.preprocessor_config_for(filename);
+        let outline = |text: &str| declarations_outline(filename, text, &config);
+        outline(typed)
+            .zip(outline(source))
+            .is_some_and(|(before, after)| before == after)
+    }
+
     /// Lowers an entry file this editor graph has already typed once more, from `source`, keeping
     /// the graph's typed imports: a request that needs another pass over the file, such as a
     /// display compile at a new cursor or after an edit, pays for that file alone. The new pass
@@ -64,6 +132,7 @@ impl CompilationUnit {
         }
         self.file_source_by_filename
             .insert(filename.to_string(), source.to_string());
+        self.macro_dependencies.refresh_source(filename);
         let retried = self.failed_attempts.insert(filename.to_string());
         self.set_editor_entry(filename);
         let result = self.lower_to_tast();

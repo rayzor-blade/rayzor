@@ -19,7 +19,7 @@ pub(crate) struct SessionKey {
     pub options: crate::build_config::Options,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Inputs {
     // Discovering/removing a module invalidates negative import lookups.
     // Contents of loaded sources and macro resources have individual stamps.
@@ -140,6 +140,23 @@ impl Inputs {
         self.reusable = false;
     }
 
+    /// Whether `other` differs from these inputs at most in the text of `path`.
+    fn differs_only_in(&self, other: &Inputs, path: &Path) -> bool {
+        let elsewhere = |inputs: &Inputs| {
+            inputs
+                .overlays
+                .iter()
+                .filter(|(held, _)| held.as_path() != path)
+                .map(|(held, text)| (held.clone(), text.clone()))
+                .collect::<Vec<_>>()
+        };
+        self.reusable
+            && other.reusable
+            && self.files == other.files
+            && self.configuration == other.configuration
+            && elsewhere(self) == elsewhere(other)
+    }
+
     pub fn set_source(&mut self, filename: &str, source: &str) {
         let path = canonical(Path::new(filename));
         if std::fs::read_to_string(&path).ok().as_deref() != Some(source) {
@@ -160,6 +177,8 @@ pub(crate) struct SessionCache {
     pub passes: usize,
     /// A display pass began and did not finish, which leaves the graph half-typed.
     pub interrupted: bool,
+    /// Files edited inside function bodies since the graph typed them.
+    pub stale: BTreeSet<PathBuf>,
 }
 
 impl SessionCache {
@@ -179,7 +198,63 @@ impl SessionCache {
             indexes: HashMap::new(),
             passes: 0,
             interrupted: false,
+            stale: BTreeSet::new(),
         }
+    }
+
+    /// Adopts `inputs` when only the text of `filename` differs from what this
+    /// graph holds, and its declarations still stand: the text is what the
+    /// graph typed, or differs only inside function bodies, which leaves the
+    /// file to be typed again.
+    pub fn follow_edit(
+        &mut self,
+        key: &SessionKey,
+        inputs: &Inputs,
+        uri: &str,
+        source: &str,
+    ) -> bool {
+        /// Each pass over a file leaves its earlier symbols behind; start over past this.
+        const PASSES: usize = 40;
+        let filename = crate::context::uri_to_path(uri);
+        let path = canonical(Path::new(&filename));
+        if self.key != *key
+            || self.interrupted
+            || self.passes >= PASSES
+            || !self.inputs.differs_only_in(inputs, &path)
+        {
+            return false;
+        }
+        let edited = {
+            let Ok(unit) = self.unit.try_borrow() else {
+                return false;
+            };
+            if !unit.has_typed_file(&filename) || !unit.macro_dependencies.is_current_but(&path) {
+                return false;
+            }
+            if unit.source_text(&filename) == Some(source) {
+                // Saved as typed: only the record of the file on disk moves.
+                unit.macro_dependencies.refresh_source(&path);
+                false
+            } else if unit.differs_only_in_bodies(&filename, source) {
+                true
+            } else {
+                return false;
+            }
+        };
+        if edited {
+            self.passes += 1;
+            self.stale.insert(path.clone());
+            self.indexes.remove(uri);
+            self.diagnostics
+                .retain(|diagnostic| canonical(Path::new(&diagnostic.file)) != path);
+        }
+        self.inputs = inputs.clone();
+        true
+    }
+
+    /// Whether `filename` waits to be typed again; it no longer does.
+    pub fn take_stale(&mut self, filename: &str) -> bool {
+        self.stale.remove(&canonical(Path::new(filename)))
     }
 
     pub fn can_extend(&self, filename: &str) -> bool {

@@ -1529,6 +1529,26 @@ mod tests {
     }
 
     #[test]
+    fn only_bodies_of_declared_functions_leave_declarations_alone() {
+        let mut unit = CompilationUnit::new(CompilationConfig::default());
+        let typed = "class A {\n var n:Int = 1;\n public function new() { n = 2; }\n function f(x:Int):Int { return x; }\n function g(x:Int) { return x * 3; }\n}\n";
+        unit.file_source_by_filename
+            .insert("A.hx".into(), typed.into());
+        let kept = |from: &str, to: &str| {
+            assert!(typed.contains(from), "{from}");
+            unit.differs_only_in_bodies("A.hx", &typed.replace(from, to))
+        };
+        assert!(kept("return x; }", "var y = x + 1;\n return y; }"));
+        assert!(kept("n = 2;", "n = 5;"));
+        assert!(!kept("return x * 3;", "return x * 4;"));
+        assert!(!kept("f(x:Int):Int", "f(x:Int):Float"));
+        assert!(!kept("var n:Int = 1;", "var n:Int = 9;"));
+        assert!(!kept("class A {", "class A {\n var m:Int;"));
+        assert!(!kept("return x; }", "return x; "));
+        assert!(!unit.differs_only_in_bodies("B.hx", typed));
+    }
+
+    #[test]
     fn explicit_imports_do_not_load_ambient_namesakes() {
         let mut unit = CompilationUnit::new(CompilationConfig::default());
         let ast = unit

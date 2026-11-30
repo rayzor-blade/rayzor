@@ -184,6 +184,32 @@ impl Dependencies {
             .values()
             .all(|files| files.values().all(Dependency::is_current))
     }
+
+    /// Whether everything but the source `edited` is current. A macro that read
+    /// that file still counts it.
+    pub fn is_current_but(&self, edited: impl AsRef<Path>) -> bool {
+        let edited = dependency_path(edited.as_ref());
+        self.0.lock().unwrap().iter().all(|(group, files)| {
+            files.values().all(|dependency| {
+                group == SOURCE_INPUTS && dependency.path == edited || dependency.is_current()
+            })
+        })
+    }
+
+    /// Takes a source's present stamp, once the unit holds its present text.
+    pub fn refresh_source(&self, path: impl AsRef<Path>) {
+        let path = dependency_path(path.as_ref());
+        let mut groups = self.0.lock().unwrap();
+        let held = groups
+            .get_mut(SOURCE_INPUTS)
+            .and_then(|files| files.get_mut(&path));
+        if let Some(held) = held {
+            *held = Dependency {
+                source: true,
+                ..Dependency::capture(&path)
+            };
+        }
+    }
 }
 
 fn dependency_path(path: &Path) -> PathBuf {
