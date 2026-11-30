@@ -140,9 +140,9 @@ impl CompilationUnit {
         // same-named thunk, then drop the stub. Order-independent: works
         // regardless of which file compiled first.
         {
-            let mut thunk_real: std::collections::BTreeMap<String, IrFunctionId> =
+            let mut thunk_real: std::collections::BTreeMap<&str, IrFunctionId> =
                 std::collections::BTreeMap::new();
-            let mut thunk_stubs: Vec<(String, IrFunctionId)> = Vec::new();
+            let mut thunk_stubs: Vec<(&str, IrFunctionId)> = Vec::new();
             for (func_id, func) in &mir_module.functions {
                 // Any bodyless function shadowing a compiled one of the same
                 // identity has the same problem the thunks had: a call bound
@@ -150,10 +150,7 @@ impl CompilationUnit {
                 // the symbol manifest produces exactly that for a method
                 // whose class is also compiled here. An extern keeps its own
                 // name, so nothing non-empty answers to it and it is left be.
-                let identity = func
-                    .qualified_name
-                    .clone()
-                    .unwrap_or_else(|| func.name.clone());
+                let identity = func.qualified_name.as_deref().unwrap_or(&func.name);
                 if func.cfg.blocks.is_empty()
                     || func.cfg.blocks.values().all(|b| b.instructions.is_empty())
                 {
@@ -227,13 +224,23 @@ impl CompilationUnit {
 
         // Build map of function names to ALL IDs in the user module (before merging).
         // Multiple import modules can have duplicate extern declarations of the same function.
-        // We need to track ALL of them to replace every copy.
+        // We need to track ALL of them to replace every copy. Only a name the stdlib
+        // module also has is ever looked up.
         let mut user_func_name_to_ids: BTreeMap<String, Vec<IrFunctionId>> = BTreeMap::new();
-        for (func_id, func) in &mir_module.functions {
-            user_func_name_to_ids
-                .entry(func.name.clone())
-                .or_default()
-                .push(*func_id);
+        {
+            let stdlib_names: BTreeSet<&str> = stdlib_mir
+                .functions
+                .values()
+                .map(|func| func.name.as_str())
+                .collect();
+            for (func_id, func) in &mir_module.functions {
+                if stdlib_names.contains(func.name.as_str()) {
+                    user_func_name_to_ids
+                        .entry(func.name.clone())
+                        .or_default()
+                        .push(*func_id);
+                }
+            }
         }
 
         // The full stdlib/runtime MIR module is large, and most source cold
@@ -242,14 +249,14 @@ impl CompilationUnit {
         // function references; tree-shake still runs later as the semantic
         // safety net.
         if std::env::var_os("RAYZOR_FULL_STDLIB_MERGE").is_none() {
-            let needed_stdlib_names: BTreeSet<String> = user_func_name_to_ids
+            let needed_stdlib_names: BTreeSet<&str> = user_func_name_to_ids
                 .iter()
                 .filter(|(_, existing_ids)| {
                     existing_ids
                         .iter()
                         .any(|id| !merged_import_func_ids.contains(id))
                 })
-                .map(|(name, _)| name.clone())
+                .map(|(name, _)| name.as_str())
                 .collect();
             let dropped = retain_referenced_stdlib_functions(&mut stdlib_mir, &needed_stdlib_names);
             debug!(
@@ -352,14 +359,12 @@ impl CompilationUnit {
         // Nor may a bodied method of another type that shares the bare
         // name (`pk.Int64.make` beside `haxe.Int64.make`). Qualified names
         // compare up to qualification: `Int64.make` is `haxe.Int64.make`.
-        let qualified_by_id: BTreeMap<IrFunctionId, String> = mir_module
-            .functions
-            .iter()
-            .filter_map(|(id, f)| Some((*id, f.qualified_name.clone()?)))
-            .collect();
         let other_owner = |existing_id: &IrFunctionId, stdlib_func: &crate::ir::IrFunction| {
             let (Some(mine), Some(theirs)) = (
-                qualified_by_id.get(existing_id),
+                mir_module
+                    .functions
+                    .get(existing_id)
+                    .and_then(|f| f.qualified_name.as_deref()),
                 stdlib_func.qualified_name.as_deref(),
             ) else {
                 return false;

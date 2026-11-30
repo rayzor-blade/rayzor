@@ -129,7 +129,7 @@ impl CompilerPluginRegistry {
     /// so higher-priority plugins can override lower-priority ones.
     pub fn build_combined_mapping(&self) -> Arc<StdlibMapping> {
         self.combined
-            .get_or_init(|| Arc::new(self.combine_mappings()))
+            .get_or_init(|| self.combine_mappings())
             .clone()
     }
 
@@ -143,7 +143,11 @@ impl CompilerPluginRegistry {
             .collect()
     }
 
-    fn combine_mappings(&self) -> StdlibMapping {
+    fn combine_mappings(&self) -> Arc<StdlibMapping> {
+        // The built-in plugin adds nothing to the built-in table.
+        if self.plugins.iter().all(|plugin| plugin.name() == "builtin") {
+            return StdlibMapping::shared_builtin().clone();
+        }
         let mut mapping = StdlibMapping::new();
 
         // Sort plugins by priority (stable sort preserves registration order for equal priorities)
@@ -155,7 +159,7 @@ impl CompilerPluginRegistry {
             mapping.register_mappings(plugin.method_mappings());
         }
 
-        mapping
+        Arc::new(mapping)
     }
 
     /// Declare all extern functions from all plugins.
@@ -217,17 +221,12 @@ impl Default for CompilerPluginRegistry {
 ///
 /// let mapping = registry.build_combined_mapping();
 /// ```
-pub struct BuiltinPlugin {
-    /// The standard library method mappings
-    mapping: StdlibMapping,
-}
+pub struct BuiltinPlugin;
 
 impl BuiltinPlugin {
     /// Create a new builtin plugin with all standard library mappings.
     pub fn new() -> Self {
-        Self {
-            mapping: StdlibMapping::new(),
-        }
+        Self
     }
 }
 
@@ -243,7 +242,7 @@ impl CompilerPlugin for BuiltinPlugin {
     }
 
     fn method_mappings(&self) -> Vec<(MethodSignature, RuntimeFunctionCall)> {
-        self.mapping.all_mappings()
+        StdlibMapping::builtin().all_mappings()
     }
 
     fn declare_externs(&self, builder: &mut MirBuilder) {

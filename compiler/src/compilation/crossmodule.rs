@@ -282,37 +282,43 @@ impl CompilationUnit {
         // extern somewhere (proof it is a runtime-bound symbol) AND has no real
         // (non-stub, non-empty) body anywhere (a real body means "redirect to
         // it", handled by the CallDirect rewrite below — not "bind to symbol").
-        let mut extern_only_names: std::collections::BTreeSet<String> =
+        // Only a stub's name is ever asked about.
+        let stub_names: std::collections::BTreeSet<&str> =
+            stub_by_id.values().map(|(name, _)| name.as_str()).collect();
+        let mut extern_only_names: std::collections::BTreeSet<&str> =
             std::collections::BTreeSet::new();
-        let mut real_body_names: std::collections::BTreeSet<String> =
+        let mut real_body_names: std::collections::BTreeSet<&str> =
             std::collections::BTreeSet::new();
+        for m in self
+            .import_mir_modules
+            .iter()
+            .chain(self.mir_modules.iter().map(|m| &**m))
         {
-            let mut scan = |m: &crate::ir::IrModule| {
-                for func in m.functions.values() {
-                    if func.cfg.blocks.is_empty() {
-                        extern_only_names.insert(effective_name(func));
-                    } else if !is_empty_forward_ref_stub(func) {
-                        real_body_names.insert(effective_name(func));
-                    }
+            for func in m.functions.values() {
+                let name = func.qualified_name.as_deref().unwrap_or(&func.name);
+                if !stub_names.contains(name) {
+                    continue;
                 }
-                for ext in m.extern_functions.values() {
-                    extern_only_names.insert(ext.name.clone());
+                if func.cfg.blocks.is_empty() {
+                    extern_only_names.insert(name);
+                } else if !is_empty_forward_ref_stub(func) {
+                    real_body_names.insert(name);
                 }
-            };
-            for m in &self.import_mir_modules {
-                scan(m);
             }
-            for m in &self.mir_modules {
-                scan(m);
+            for ext in m.extern_functions.values() {
+                if stub_names.contains(ext.name.as_str()) {
+                    extern_only_names.insert(&ext.name);
+                }
             }
         }
-        let mut stub_ids_to_externize: std::collections::BTreeSet<crate::ir::IrFunctionId> =
-            std::collections::BTreeSet::new();
-        for (id, (name, _sig)) in stub_by_id.iter() {
-            if extern_only_names.contains(name) && !real_body_names.contains(name) {
-                stub_ids_to_externize.insert(*id);
-            }
-        }
+        let stub_ids_to_externize: std::collections::BTreeSet<crate::ir::IrFunctionId> = stub_by_id
+            .iter()
+            .filter(|(_, (name, _))| {
+                extern_only_names.contains(name.as_str())
+                    && !real_body_names.contains(name.as_str())
+            })
+            .map(|(id, _)| *id)
+            .collect();
         // Drop the externized ids from the stub map so the CallDirect rewrite
         // leaves their call sites pointing at the (now extern) function instead
         // of trying to redirect them to another stub.
@@ -413,29 +419,13 @@ impl CompilationUnit {
         }
 
         let mut rewrite_module = |module: &mut crate::ir::IrModule| {
-            let ext_names = module.external_function_names.clone();
-            let ext_sigs: std::collections::BTreeMap<
-                crate::ir::IrFunctionId,
-                crate::ir::IrFunctionSignature,
-            > = module
-                .extern_functions
-                .iter()
-                .map(|(id, ext)| (*id, ext.signature.clone()))
-                .collect();
-            let ext_decl_by_id: std::collections::BTreeMap<
-                crate::ir::IrFunctionId,
-                (String, crate::ir::IrFunctionSignature),
-            > = module
-                .extern_functions
-                .iter()
-                .map(|(id, ext)| (*id, (ext.name.clone(), ext.signature.clone())))
-                .collect();
+            let ext_names = std::mem::take(&mut module.external_function_names);
             let resolved_names: BTreeMap<_, _> = ext_names
                 .iter()
                 .filter_map(|(id, name)| {
                     let target = stdlib_map.get(name).copied().or_else(|| {
-                        ext_sigs.get(id).and_then(|sig| {
-                            unique_bare_match(name, sig, real_funcs_by_bare_name, None)
+                        module.extern_functions.get(id).and_then(|ext| {
+                            unique_bare_match(name, &ext.signature, real_funcs_by_bare_name, None)
                         })
                     })?;
                     Some((*id, target))
@@ -494,14 +484,17 @@ impl CompilationUnit {
                                         None => continue,
                                     }
                                 }
-                                if let Some((name, sig)) = ext_decl_by_id.get(func_id) {
-                                    if let Some(&current_id) = stdlib_map.get(name.as_str()) {
+                                if let Some(ext) = module.extern_functions.get(func_id) {
+                                    if let Some(&current_id) = stdlib_map.get(ext.name.as_str()) {
                                         *func_id = current_id;
                                         continue;
                                     }
-                                    if let Some(real_id) =
-                                        unique_bare_match(name, sig, real_funcs_by_bare_name, None)
-                                    {
+                                    if let Some(real_id) = unique_bare_match(
+                                        &ext.name,
+                                        &ext.signature,
+                                        real_funcs_by_bare_name,
+                                        None,
+                                    ) {
                                         *func_id = real_id;
                                     }
                                     continue;

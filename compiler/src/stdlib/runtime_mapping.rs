@@ -19,6 +19,7 @@
 
 use crate::ir::IrType;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 // ============================================================================
 // Type Descriptors for Function Signatures
@@ -271,8 +272,13 @@ impl StdlibMapping {
     /// afterwards, so callers that only consult the built-ins share one copy.
     /// Plugins register into their own combined mapping and are unaffected.
     pub fn builtin() -> &'static StdlibMapping {
-        static BUILTIN: std::sync::OnceLock<StdlibMapping> = std::sync::OnceLock::new();
-        BUILTIN.get_or_init(StdlibMapping::new)
+        Self::shared_builtin()
+    }
+
+    /// The built-in table for a holder that keeps a counted reference.
+    pub(crate) fn shared_builtin() -> &'static Arc<StdlibMapping> {
+        static BUILTIN: std::sync::OnceLock<Arc<StdlibMapping>> = std::sync::OnceLock::new();
+        BUILTIN.get_or_init(|| Arc::new(StdlibMapping::new()))
     }
 
     /// Create a new stdlib mapping with all built-in mappings

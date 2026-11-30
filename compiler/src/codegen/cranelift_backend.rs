@@ -6559,7 +6559,7 @@ impl CraneliftBackend {
     /// registered above and is left as it is.
     pub fn register_stdlib_runtime_class_rtti() {
         use rayzor_runtime::type_system::{get_type_info, register_class_with_methods_from_mir};
-        let mapping = crate::stdlib::StdlibMapping::new();
+        let mapping = crate::stdlib::StdlibMapping::builtin();
         for (class, methods) in mapping.runtime_class_methods() {
             if matches!(class, "Array" | "String") {
                 continue;

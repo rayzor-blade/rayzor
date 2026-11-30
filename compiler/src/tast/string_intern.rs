@@ -9,47 +9,12 @@
 //! - Fast reverse lookup for debugging
 
 use super::TypedArena;
+use rustc_hash::FxBuildHasher;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::{
     Mutex,
     atomic::{AtomicU32, Ordering},
 };
-
-/// A high-performance hasher optimized for string keys
-///
-/// Uses the same hasher as rustc for maximum performance on string workloads.
-/// FxHash is faster than the default hasher for string keys.
-#[derive(Default)]
-pub struct FxHasher {
-    hash: usize,
-}
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.hash = self.hash.rotate_left(5).wrapping_add(byte as usize);
-        }
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash as u64
-    }
-}
-
-/// Build hasher for FxHasher
-#[derive(Default)]
-pub struct FxBuildHasher;
-
-impl BuildHasher for FxBuildHasher {
-    type Hasher = FxHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        FxHasher::default()
-    }
-}
 
 /// Fast hash map type optimized for string keys
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;

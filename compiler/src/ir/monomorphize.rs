@@ -1123,33 +1123,77 @@ impl Monomorphizer {
 
     /// Preserve the caller's slot type while reading the specialized return ABI.
     pub(crate) fn adapt_specialized_call_returns(&self, module: &mut IrModule) {
-        let returns: BTreeMap<_, _> = self.call_return_types(module);
-        let mut parameters: BTreeMap<_, _> = module
-            .functions
-            .iter()
-            .filter(|(_, function)| function.signature.type_params.is_empty())
-            .map(|(id, function)| {
-                (
-                    *id,
-                    function
-                        .signature
-                        .parameters
-                        .iter()
-                        .map(|p| p.ty.clone())
-                        .collect::<Vec<_>>(),
-                )
+        // Most functions need no change, so they are found by reference and
+        // types are copied only for the callees of the ones that do.
+        let parameters_of = |id: &IrFunctionId| {
+            if let Some(external) = module.extern_functions.get(id) {
+                return Some(&external.signature.parameters);
+            }
+            module
+                .functions
+                .get(id)
+                .filter(|function| function.signature.type_params.is_empty())
+                .map(|function| &function.signature.parameters)
+        };
+        let return_of = |id: &IrFunctionId| {
+            module
+                .functions
+                .get(id)
+                .map(|function| &function.signature.return_type)
+                .filter(|ty| !contains_type_param(ty))
+        };
+        let changes = |function: &IrFunction, instruction: &IrInstruction| {
+            let IrInstruction::CallDirect {
+                dest,
+                func_id,
+                args,
+                ..
+            } = instruction
+            else {
+                return false;
+            };
+            parameters_of(func_id).is_some_and(|parameters| {
+                args.iter().zip(parameters).any(|(arg, parameter)| {
+                    widens_into_word(&parameter.ty, function.register_types.get(arg))
+                })
+            }) || dest.is_some_and(|dest| {
+                match (return_of(func_id), function.register_types.get(&dest)) {
+                    (Some(returned), Some(current)) => {
+                        contains_type_param(current)
+                            || (current != returned && *returned != IrType::Void)
+                    }
+                    _ => false,
+                }
             })
-            .collect();
-        for (id, function) in &module.extern_functions {
-            parameters.insert(
-                *id,
+        };
+        let mut pending: BTreeSet<IrFunctionId> = BTreeSet::new();
+        let mut returns: BTreeMap<IrFunctionId, IrType> = BTreeMap::new();
+        let mut parameters: BTreeMap<IrFunctionId, Vec<IrType>> = BTreeMap::new();
+        for (id, function) in &module.functions {
+            let instructions = || {
                 function
-                    .signature
-                    .parameters
-                    .iter()
-                    .map(|p| p.ty.clone())
-                    .collect(),
-            );
+                    .cfg
+                    .blocks
+                    .values()
+                    .flat_map(|block| &block.instructions)
+            };
+            if !instructions().any(|instruction| changes(function, instruction)) {
+                continue;
+            }
+            pending.insert(*id);
+            for instruction in instructions() {
+                let IrInstruction::CallDirect { func_id, .. } = instruction else {
+                    continue;
+                };
+                if let Some(returned) = return_of(func_id) {
+                    returns.entry(*func_id).or_insert_with(|| returned.clone());
+                }
+                if let Some(declared) = parameters_of(func_id) {
+                    parameters
+                        .entry(*func_id)
+                        .or_insert_with(|| declared.iter().map(|p| p.ty.clone()).collect());
+                }
+            }
         }
         // Under RAYZOR_ERASED_WORDS an instance's scalar result reaching an
         // erased slot of another instance crosses as its word; a concrete
@@ -1159,7 +1203,18 @@ impl Monomorphizer {
         } else {
             BTreeSet::new()
         };
-        for function in module.functions.values_mut() {
+        for (id, function) in module.functions.iter_mut() {
+            let mut next = function
+                .register_types
+                .keys()
+                .map(|reg| reg.0 + 1)
+                .max()
+                .unwrap_or(function.next_reg_id)
+                .max(function.next_reg_id);
+            if !pending.contains(id) {
+                function.next_reg_id = next;
+                continue;
+            }
             let caller_is_instance = instances.contains(&function.id);
             let mut word_results: BTreeMap<IrId, IrType> = BTreeMap::new();
             let erased_float_returns: BTreeSet<_> = function
@@ -1183,13 +1238,6 @@ impl Monomorphizer {
                     _ => None,
                 })
                 .collect();
-            let mut next = function
-                .register_types
-                .keys()
-                .map(|reg| reg.0 + 1)
-                .max()
-                .unwrap_or(function.next_reg_id)
-                .max(function.next_reg_id);
             for block in function.cfg.blocks.values_mut() {
                 let mut instructions = Vec::new();
                 for mut instruction in std::mem::take(&mut block.instructions) {
@@ -1198,9 +1246,7 @@ impl Monomorphizer {
                     {
                         for (arg, param) in args.iter_mut().zip(params) {
                             let actual = function.register_types.get(arg).cloned();
-                            if matches!(param, IrType::I64 | IrType::Ptr(_))
-                                && matches!(actual, Some(IrType::F64 | IrType::I32 | IrType::Bool))
-                            {
+                            if widens_into_word(param, actual.as_ref()) {
                                 let bits = IrId::new(next);
                                 next += 1;
                                 instructions.push(if actual == Some(IrType::F64) {
@@ -1333,15 +1379,6 @@ impl Monomorphizer {
                 block.instructions = out;
             }
         }
-    }
-
-    fn call_return_types(&self, module: &IrModule) -> BTreeMap<IrFunctionId, IrType> {
-        module
-            .functions
-            .iter()
-            .filter(|(_, function)| !contains_type_param(&function.signature.return_type))
-            .map(|(id, function)| (*id, function.signature.return_type.clone()))
-            .collect()
     }
 
     /// Recursively substitute type variables with concrete types
@@ -2073,6 +2110,13 @@ impl Default for Monomorphizer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a call widens an argument held as `actual` into the word or pointer
+/// slot `parameter` declares.
+fn widens_into_word(parameter: &IrType, actual: Option<&IrType>) -> bool {
+    matches!(parameter, IrType::I64 | IrType::Ptr(_))
+        && matches!(actual, Some(IrType::F64 | IrType::I32 | IrType::Bool))
 }
 
 fn contains_type_param(ty: &IrType) -> bool {

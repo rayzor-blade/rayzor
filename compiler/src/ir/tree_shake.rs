@@ -338,8 +338,8 @@ pub fn tree_shake_bundle(
     // The backend links a forward stub or a bodiless declaration to the body
     // of the same qualified name, and a declaration or an extern to a stdlib
     // wrapper body of the same bare name.
-    let mut by_qualified: BTreeMap<String, Vec<(usize, IrFunctionId)>> = BTreeMap::new();
-    let mut by_bare: BTreeMap<String, Vec<(usize, IrFunctionId)>> = BTreeMap::new();
+    let mut by_qualified: BTreeMap<&str, Vec<(usize, IrFunctionId)>> = BTreeMap::new();
+    let mut by_bare: BTreeMap<&str, Vec<(usize, IrFunctionId)>> = BTreeMap::new();
     let mapping = crate::stdlib::runtime_mapping::StdlibMapping::builtin();
     for (mod_idx, module) in modules.iter().enumerate() {
         for (id, func) in &module.functions {
@@ -348,13 +348,13 @@ pub fn tree_shake_bundle(
             }
             if let Some(qualified) = &func.qualified_name {
                 by_qualified
-                    .entry(qualified.clone())
+                    .entry(qualified.as_str())
                     .or_default()
                     .push((mod_idx, *id));
             }
             if mapping.is_mir_wrapper_function(&func.name) {
                 by_bare
-                    .entry(func.name.clone())
+                    .entry(func.name.as_str())
                     .or_default()
                     .push((mod_idx, *id));
             }
@@ -401,12 +401,12 @@ pub fn tree_shake_bundle(
                 let qualified = function
                     .qualified_name
                     .as_ref()
-                    .and_then(|name| by_qualified.get(name));
+                    .and_then(|name| by_qualified.get(name.as_str()));
                 let bare = function
                     .cfg
                     .blocks
                     .is_empty()
-                    .then(|| by_bare.get(&function.name))
+                    .then(|| by_bare.get(function.name.as_str()))
                     .flatten();
                 worklist.extend(qualified.into_iter().chain(bare).flatten().copied());
             }
@@ -467,7 +467,7 @@ pub fn tree_shake_bundle(
                 if let Some(bodies) = modules[m]
                     .extern_functions
                     .get(&id)
-                    .and_then(|f| by_bare.get(&f.name))
+                    .and_then(|f| by_bare.get(f.name.as_str()))
                 {
                     worklist.extend(bodies.iter().copied());
                 }

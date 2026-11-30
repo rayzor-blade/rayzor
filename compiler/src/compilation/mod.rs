@@ -233,7 +233,7 @@ fn collect_ir_instruction_function_refs(inst: &IrInstruction, out: &mut Vec<IrFu
 
 fn retain_referenced_stdlib_functions(
     stdlib_mir: &mut IrModule,
-    root_names: &BTreeSet<String>,
+    root_names: &BTreeSet<&str>,
 ) -> usize {
     use std::collections::VecDeque;
 
@@ -242,7 +242,7 @@ fn retain_referenced_stdlib_functions(
     let mut queue = VecDeque::new();
 
     for (func_id, func) in &stdlib_mir.functions {
-        if root_names.contains(&func.name) {
+        if root_names.contains(func.name.as_str()) {
             needed.insert(*func_id);
             queue.push_back(*func_id);
         }
