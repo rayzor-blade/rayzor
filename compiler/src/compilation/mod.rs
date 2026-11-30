@@ -57,6 +57,20 @@ pub(crate) fn canonical_path(path: &Path) -> Option<PathBuf> {
     Some(canonical)
 }
 
+/// `path` canonicalized, in the form that sources named under it take: Windows'
+/// canonical form carries a verbatim prefix, under which a forward slash is not
+/// a separator.
+pub fn plain_canonical(path: &Path) -> Option<PathBuf> {
+    let canonical = canonical_path(path)?;
+    if cfg!(windows)
+        && let Some(rest) = canonical.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Some(PathBuf::from(rest));
+    }
+    Some(canonical)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TypecheckStageTimings {
     pub hdll_ms: f64,

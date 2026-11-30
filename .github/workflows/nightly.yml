@@ -265,6 +265,12 @@ jobs:
           printf 'class Main { public static function main() { Sys.println("nightly ok"); } }\n' > /tmp/Main.hx
           "$BIN" run /tmp/Main.hx | tee /tmp/out.txt
           grep -q "nightly ok" /tmp/out.txt
+          # The binary loads the standard library it carries rather than
+          # lowering it from source.
+          RAYZOR_FORCE_LIBRARY_STATE=1 RAYZOR_DEBUG_LIBRARY_STATE=1 \
+            "$BIN" run --no-cache /tmp/Main.hx 2> /tmp/state.txt
+          cat /tmp/state.txt
+          grep -q "adopted" /tmp/state.txt
 
       - uses: actions/upload-artifact@v6
         with:

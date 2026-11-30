@@ -8,7 +8,7 @@
 //! depends on the runtime, and pulling that into a build script's host graph
 //! collides with the same crate in the target graph.
 
-use compiler::compilation::{CompilationConfig, CompilationUnit};
+use compiler::compilation::{CompilationConfig, CompilationUnit, plain_canonical};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -96,6 +96,12 @@ fn capture(tier: Option<String>, out: Option<String>) -> ExitCode {
         ..Default::default()
     };
     config.pipeline_config = config.pipeline_config.skip_analysis();
+    // Sources are named under the root the saved state is relocated from.
+    config.stdlib_paths = config
+        .stdlib_paths
+        .iter()
+        .filter_map(|path| plain_canonical(path))
+        .collect();
     let mut unit = CompilationUnit::new(config);
     let state = unit
         .load_stdlib()

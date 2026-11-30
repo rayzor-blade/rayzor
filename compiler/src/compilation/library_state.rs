@@ -9,6 +9,10 @@ use std::sync::atomic::Ordering;
 /// Stands for the standard library's root directory in a saved state.
 const ROOT: &str = "<rayzor-std>";
 
+/// Stands for the root as canonical identities spell it, where that differs
+/// from the form its sources are named under.
+const IDENTITY_ROOT: &str = "<rayzor-std-identity>";
+
 /// The modules a saved state holds, together with everything they import.
 const LIBRARY_MODULES: &[&str] = &[
     "Sys",
@@ -246,7 +250,9 @@ impl CompilationUnit {
     /// compiled nothing else.
     pub fn capture_library_state(mut self) -> Result<(String, Vec<u8>), String> {
         let key = archive_key(&self.config);
-        let root = self.library_root().ok_or("no standard library directory")?;
+        let (root, identity_root) = self
+            .library_roots()
+            .ok_or("no standard library directory")?;
         let modules: Vec<String> = LIBRARY_MODULES.iter().map(|m| m.to_string()).collect();
         self.load_imports_efficiently(&modules)?;
         // An import a root-package library file makes lands in the global
@@ -263,6 +269,7 @@ impl CompilationUnit {
             let path = Path::new(filename);
             let relative = path
                 .strip_prefix(&root)
+                .or_else(|_| path.strip_prefix(&identity_root))
                 .map_err(|_| format!("{filename} is outside the library"))?;
             sources.push((
                 relative.to_string_lossy().into_owned(),
@@ -314,6 +321,12 @@ impl CompilationUnit {
         let mut typed: Typed = postcard::from_bytes(&sections.typed).map_err(decode_error)?;
         let mut loaded: Loaded = postcard::from_bytes(&sections.rest).map_err(decode_error)?;
         let from = root.to_string_lossy().into_owned();
+        let identity = identity_root.to_string_lossy().into_owned();
+        if identity != from {
+            code.relocate(&identity, IDENTITY_ROOT);
+            typed.relocate(&identity, IDENTITY_ROOT);
+            loaded.relocate(&identity, IDENTITY_ROOT);
+        }
         code.relocate(&from, ROOT);
         typed.relocate(&from, ROOT);
         loaded.relocate(&from, ROOT);
@@ -532,8 +545,11 @@ impl CompilationUnit {
     }
 
     /// The directory the library's modules are read from, resolved.
-    fn library_root(&self) -> Option<PathBuf> {
-        canonical_path(self.config.stdlib_paths.first()?)
+    /// The root the library's sources are named under, and the same directory
+    /// as identities spell it.
+    fn library_roots(&self) -> Option<(PathBuf, PathBuf)> {
+        let configured = self.config.stdlib_paths.first()?;
+        Some((plain_canonical(configured)?, canonical_path(configured)?))
     }
 
     /// Loads the carried library state when it describes this compile. False
@@ -598,13 +614,15 @@ impl CompilationUnit {
         if header.build_id != crate::BUILD_ID {
             return Err("built by another compiler".into());
         }
-        let root = self.library_root().ok_or("no standard library directory")?;
+        let (root, identity_root) = self
+            .library_roots()
+            .ok_or("no standard library directory")?;
 
         // A plugin that maps a library class changes how the library lowers.
         if let Some(class) = self.plugin_mapped_class(&header.classes) {
             return Err(format!("a plugin maps `{class}`"));
         }
-        let reached = self.scan_program(&header, &root)?;
+        let reached = self.scan_program(&header, &identity_root)?;
         if timing {
             eprintln!("[library-state] the program reaches {reached} library modules");
         }
@@ -617,7 +635,9 @@ impl CompilationUnit {
             .namespace_resolver
             .get_source_paths()
             .iter()
-            .filter(|path| canonical_path(path).is_none_or(|path| !path.starts_with(&root)))
+            .filter(|path| {
+                canonical_path(path).is_none_or(|path| !path.starts_with(&identity_root))
+            })
             .cloned()
             .collect();
         for (relative, hash) in &header.sources {
@@ -653,6 +673,12 @@ impl CompilationUnit {
         code.relocate(ROOT, &to);
         typed.relocate(ROOT, &to);
         loaded.relocate(ROOT, &to);
+        let identity = identity_root.to_string_lossy().into_owned();
+        if identity != to {
+            code.relocate(IDENTITY_ROOT, &identity);
+            typed.relocate(IDENTITY_ROOT, &identity);
+            loaded.relocate(IDENTITY_ROOT, &identity);
+        }
         step("relocated");
         self.config.stdlib_paths[0] = root;
         self.adopt(loaded, typed);
@@ -1067,5 +1093,57 @@ impl Typed {
             })
             .collect();
         self.loaded_stdlib_typed_files.iter_mut().for_each(typed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state captured from this checkout's library loads into another unit,
+    /// however the platform spells its paths.
+    #[test]
+    fn a_captured_library_loads_where_it_was_captured() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let mut config = CompilationConfig::default();
+            config.stdlib_paths = config
+                .stdlib_paths
+                .iter()
+                .filter_map(|path| plain_canonical(path))
+                .collect();
+            let mut unit = CompilationUnit::new(config.clone());
+            unit.load_stdlib().expect("stdlib");
+            let (_, state) = unit.capture_library_state().expect("capture");
+
+            let mut unit = CompilationUnit::new(config);
+            // Enough library modules that loading the state is worth it.
+            let main = r#"
+                import haxe.ds.StringMap;
+                import haxe.ds.IntMap;
+                import haxe.ds.ObjectMap;
+                class Main {
+                    static function main() {
+                        var text = new StringBuf();
+                        text.add(Std.string(Math.floor(1.5)));
+                        var names = new StringMap<Int>();
+                        var ids = new IntMap<String>();
+                        var seen = new ObjectMap<Main, Bool>();
+                        var all:Map<String, Int> = new Map();
+                        if (~/1/.match(text.toString()))
+                            Sys.println(StringTools.trim(text.toString()));
+                    }
+                }
+            "#;
+            unit.add_file(main, "Main.hx").expect("source");
+            unit.load_state(&state).expect("the state loads");
+            unit.lower_to_tast().expect("the program compiles over it");
+            assert!(
+                unit.failed_attempts.is_empty(),
+                "{:?}",
+                unit.failed_attempts
+            );
+        });
+        test.expect("test thread").join().expect("test body");
     }
 }
