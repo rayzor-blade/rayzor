@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":5,"timestamp":1796067621,"nonce":"VZOtL7GSmgl5vgpNZioLyS9PkEk=","added":["bug","area:ci"],"removed":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1796080040,"nonce":"Nz6p9khvMEF1VtDWKwg3flIV9fI=","message":"Fixed on branch fix/windows-library-paths, f19d1c59 (not on main yet): the scratch directories are numbered.","files":null}]}
