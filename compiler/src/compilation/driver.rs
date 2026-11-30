@@ -73,6 +73,41 @@ impl CompilationUnit {
         result
     }
 
+    /// Whether the module at `file`, or one it needs that nothing has loaded,
+    /// refers to the module identified by `target`.
+    fn module_needs(&self, file: &Path, target: &Path) -> bool {
+        let mut queue = vec![file.to_path_buf()];
+        let mut seen = BTreeSet::new();
+        while let Some(file) = queue.pop() {
+            let name = file.to_string_lossy().into_owned();
+            if !seen.insert(source_file_identity(&name)) {
+                continue;
+            }
+            let Some(parsed) = self
+                .read_source(&file)
+                .ok()
+                .and_then(|source| self.parse_for_names(&name, &source))
+            else {
+                continue;
+            };
+            for referenced in Self::referenced_names(&parsed) {
+                let Some(next) = self
+                    .namespace_resolver
+                    .resolve_qualified_path_to_file_force(&referenced)
+                else {
+                    continue;
+                };
+                if source_file_identity(&next.to_string_lossy()) == target {
+                    return true;
+                }
+                if !self.namespace_resolver.is_file_loaded(&next) {
+                    queue.push(next);
+                }
+            }
+        }
+        false
+    }
+
     /// Compile a single file using shared state (string interner, symbol table, namespace resolver, etc.)
     /// This ensures symbols from different files can see each other
     ///
@@ -595,13 +630,18 @@ impl CompilationUnit {
             self.dedupe_macro_expansions();
             self.macro_hooks.extend(expansion.hooks);
             // A type named only in a macro's output (`new $tPath(...)`) was
-            // never seen by the import scan; its module loads before lowering.
+            // never seen by the import scan; its module loads before lowering,
+            // as a failed attempt would run the file's macros again.
             // An entry naming its own module is first typed by the import loop.
             let is_user_file = self
                 .user_files
                 .iter()
                 .any(|file| source_file_identity(&file.filename) == source_file_identity(filename));
-            if (!skip_stdlib_merge || is_user_file) && expansion.expansions_count > 0 {
+            // An import that fails is compiled again after what it was missing,
+            // so ahead of that it takes only modules nothing has loaded yet and
+            // that do not need it to be lowered first.
+            let is_import = skip_stdlib_merge && !is_user_file;
+            if expansion.expansions_count > 0 {
                 let mut named_before = Vec::new();
                 collect_qualified_type_refs_from_ast(ast_file, &mut named_before);
                 let mut introduced = Vec::new();
@@ -620,6 +660,9 @@ impl CompilationUnit {
                             .resolve_qualified_path_to_file_force(path)
                             .is_some_and(|file| {
                                 !user_paths.contains(&source_file_identity(&file.to_string_lossy()))
+                                    && (!is_import
+                                        || !self.namespace_resolver.is_file_loaded(&file)
+                                            && !self.module_needs(&file, &identity))
                             })
                 });
                 if !introduced.is_empty() {

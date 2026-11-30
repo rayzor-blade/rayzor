@@ -1448,6 +1448,86 @@ mod tests {
         test.expect("test thread").join().expect("test body");
     }
 
+    /// Compiles `Main` against a build macro whose output alone names
+    /// `lib.Made`, with the given source for it. Returns the macro's run count.
+    fn build_macro_naming_a_module(made: &'static str, tag: &str) -> usize {
+        let root =
+            std::env::temp_dir().join(format!("rayzor-build-output-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        let log = root.join("runs.txt");
+        let _ = std::fs::remove_file(&log);
+        let builder = format!(
+            r#"
+            import haxe.macro.Context;
+            import haxe.macro.Expr;
+            class Builder {{
+                public static macro function build():Array<Field> {{
+                    var log = {:?};
+                    var runs = sys.FileSystem.exists(log) ? sys.io.File.getContent(log) : "";
+                    sys.io.File.saveContent(log, runs + "x");
+                    var fields = Context.getBuildFields();
+                    fields.push({{
+                        name: "made",
+                        access: [APublic, AStatic],
+                        kind: FFun({{args: [], ret: macro :lib.Made, expr: macro return new lib.Made()}}),
+                        pos: Context.currentPos()
+                    }});
+                    return fields;
+                }}
+            }}
+            "#,
+            log.to_str().unwrap()
+        );
+        for (name, source) in [
+            ("Builder.hx", builder.as_str()),
+            ("lib/Made.hx", made),
+            ("Built.hx", "@:build(Builder.build()) class Built {}"),
+            (
+                "Middle.hx",
+                "class Middle { public static function go():Int return Built.made().one(); }",
+            ),
+        ] {
+            std::fs::write(root.join(name), source).unwrap();
+        }
+        let mut unit = CompilationUnit::new(CompilationConfig::default());
+        unit.load_stdlib().expect("stdlib");
+        unit.add_source_path(root.clone());
+        let main = root.join("Main.hx");
+        unit.add_file(
+            "class Main { static function main() Middle.go(); }",
+            main.to_str().unwrap(),
+        )
+        .expect("source");
+        unit.lower_to_tast().expect("the program compiles");
+        assert!(
+            unit.failed_attempts.is_empty(),
+            "{:?}",
+            unit.failed_attempts
+        );
+        let runs = std::fs::read_to_string(&log).unwrap().len();
+        std::fs::remove_dir_all(&root).unwrap();
+        runs
+    }
+
+    #[test]
+    fn a_build_macro_naming_an_unloaded_module_runs_once() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let made = "package lib; class Made { public function new() {} public function one():Int return 1; }";
+            assert_eq!(build_macro_naming_a_module(made, "alone"), 1);
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_module_named_by_a_build_macro_may_refer_to_the_built_type() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let made = "package lib; class Made { public var owner:Built; public function new() {} public function one():Int return 1; }";
+            assert!(build_macro_naming_a_module(made, "cycle") >= 1);
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
     #[test]
     fn explicit_imports_do_not_load_ambient_namesakes() {
         let mut unit = CompilationUnit::new(CompilationConfig::default());

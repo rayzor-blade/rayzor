@@ -710,7 +710,7 @@ impl CompilationUnit {
     }
 
     /// The names `file` refers to that may be modules.
-    fn referenced_names(file: &HaxeFile) -> Vec<String> {
+    pub(super) fn referenced_names(file: &HaxeFile) -> Vec<String> {
         let mut names: Vec<String> = file
             .imports
             .iter()
@@ -731,7 +731,7 @@ impl CompilationUnit {
         names
     }
 
-    fn parse_for_names(&self, filename: &str, source: &str) -> Option<HaxeFile> {
+    pub(super) fn parse_for_names(&self, filename: &str, source: &str) -> Option<HaxeFile> {
         parser::haxe_parser::parse_haxe_file_with_config(
             filename,
             source,
