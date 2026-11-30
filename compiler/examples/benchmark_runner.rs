@@ -507,9 +507,7 @@ fn run_benchmark_cranelift(
     // standard library's symbols is the same work for every program and
     // belongs to the phase that prepares the compiler, not to compiling this
     // source. The clock starts after it.
-    let mut config = config_for_tier("jit");
-    config.pipeline_config = config.pipeline_config.skip_analysis();
-    let mut unit = new_unit(config)?;
+    let mut unit = new_unit(config_for_tier("jit"))?;
 
     let compile_start = Instant::now();
     unit.add_file(&bench.source, &format!("{}.hx", bench.name))
@@ -2136,12 +2134,15 @@ thread_local! {
 /// prepared work under a key nothing ever writes — including the standard
 /// library snapshot, which is stored per tier.
 fn config_for_tier(tier_define: &str) -> CompilationConfig {
-    CompilationConfig {
+    let mut config = CompilationConfig {
         extra_defines: vec![tier_define.to_string()],
         cache_dir: COLD_CACHE.with(|c| c.borrow().clone()),
         use_library_state: true,
         ..Default::default()
-    }
+    };
+    // The CLI leaves the analyses that do not change code to `rayzor check`.
+    config.pipeline_config = config.pipeline_config.skip_analysis();
+    config
 }
 
 /// A compiler with its standard library loaded, the time that took recorded
