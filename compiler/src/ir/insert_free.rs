@@ -63,8 +63,8 @@ struct AllocFuncIds {
     /// `haxe_object_free_deep` — releases an object and, through the owned-field
     /// mask its class registered, whatever it owns beneath it.
     free_deep_ids: BTreeSet<IrFunctionId>,
-    /// `haxe_object_free_tree`, which releases a tree this pass proved private.
-    tree_free_ids: BTreeSet<IrFunctionId>,
+    /// `haxe_region_free`, which releases a tree this pass proved private.
+    region_free_ids: BTreeSet<IrFunctionId>,
     /// `_setjmp`, which returns again when an exception longjmps back to it.
     setjmp_ids: BTreeSet<IrFunctionId>,
     /// Runtime producers of a boxed object the caller owns (Bytes, maps),
@@ -120,7 +120,7 @@ impl OptimizationPass for InsertFreePass {
             ext_fresh_string_ids: BTreeSet::new(),
             string_free_ids: BTreeSet::new(),
             free_deep_ids: BTreeSet::new(),
-            tree_free_ids: BTreeSet::new(),
+            region_free_ids: BTreeSet::new(),
             setjmp_ids: BTreeSet::new(),
             array_safe_ids: BTreeSet::new(),
             nonaliasing_result_ids: BTreeSet::new(),
@@ -347,14 +347,11 @@ impl OptimizationPass for InsertFreePass {
 
         // RZT_TREE_RELEASE=0 releases no tree whole; safe, it only keeps memory.
         let trees = if std::env::var("RZT_TREE_RELEASE").as_deref() != Ok("0") {
-            tree_release::releasable_roots(module, &ids)
+            tree_release::releasable_trees(module, &ids)
         } else {
-            BTreeMap::new()
+            tree_release::Trees::default()
         };
-        if !trees.is_empty() && ids.tree_free_ids.is_empty() {
-            let tree_id = declare_release_tree(module);
-            ids.tree_free_ids.insert(tree_id);
-        }
+        let regions = (!trees.roots.is_empty()).then(|| Regions::declare(module, &mut ids, &trees));
         let no_trees = BTreeMap::new();
 
         let func_ids: Vec<_> = module.functions.keys().cloned().collect();
@@ -368,7 +365,8 @@ impl OptimizationPass for InsertFreePass {
                     &fresh_object_fns,
                     &param_retention,
                     &retention_kinds,
-                    trees.get(&func_id).unwrap_or(&no_trees),
+                    trees.roots.get(&func_id).unwrap_or(&no_trees),
+                    regions.as_ref(),
                 );
             }
         }
@@ -415,8 +413,8 @@ fn classify_func(fid: IrFunctionId, name: &str, ids: &mut AllocFuncIds) {
         "haxe_string_free" => {
             ids.string_free_ids.insert(fid);
         }
-        tree_release::RELEASE_TREE => {
-            ids.tree_free_ids.insert(fid);
+        tree_release::REGION_FREE => {
+            ids.region_free_ids.insert(fid);
         }
         "haxe_object_free_deep" => {
             ids.free_deep_ids.insert(fid);
@@ -948,7 +946,8 @@ fn insert_free_for_function(
     fresh_object_fns: &BTreeSet<IrFunctionId>,
     param_retention: &BTreeMap<IrFunctionId, Vec<bool>>,
     retention_kinds: &RetentionInfo,
-    trees: &BTreeMap<IrId, u64>,
+    trees: &BTreeMap<IrId, IrFunctionId>,
+    regions: Option<&Regions>,
 ) -> usize {
     if function.cfg.blocks.is_empty() {
         return 0;
@@ -1043,7 +1042,7 @@ fn insert_free_for_function(
     dealloc_ids.extend(ids.array_free_ids.iter().cloned());
     dealloc_ids.extend(ids.string_free_ids.iter().cloned());
     dealloc_ids.extend(ids.boxed_free.values().copied());
-    dealloc_ids.extend(ids.tree_free_ids.iter().copied());
+    dealloc_ids.extend(ids.region_free_ids.iter().copied());
 
     for &alloc_id in &alloc_ids {
         let derived = build_derived_set(alloc_id, function);
@@ -1858,14 +1857,6 @@ fn insert_free_for_function(
         }
     }
 
-    if let Some(&release) = ids.tree_free_ids.first() {
-        let scheduled: BTreeMap<IrId, u64> = allocs_needing_free
-            .iter()
-            .filter_map(|id| trees.get(id).map(|&mask| (*id, mask)))
-            .collect();
-        release_trees(function, &scheduled, release);
-    }
-
     if crate::ir::free_graph::enabled() {
         record_free_graph(
             function,
@@ -1880,8 +1871,20 @@ fn insert_free_for_function(
             array_free_id,
             anon_drop_id,
             &boxed_free_ids,
-            &ids.tree_free_ids,
+            &allocs_needing_free
+                .iter()
+                .filter(|id| trees.contains_key(id))
+                .flat_map(|&id| build_derived_set(id, function))
+                .collect(),
         );
+    }
+
+    if let Some(regions) = regions {
+        for (&root, &builder) in trees {
+            if allocs_needing_free.contains(&root) {
+                regions.release(function, root, builder);
+            }
+        }
     }
 
     keep_releases_before_setjmp(function, ids);
@@ -1889,26 +1892,123 @@ fn insert_free_for_function(
     inserted
 }
 
-fn declare_release_tree(module: &mut IrModule) -> IrFunctionId {
+/// The runtime's region entries, and each builder's copy that allocates in a
+/// region.
+struct Regions {
+    new: IrFunctionId,
+    free: IrFunctionId,
+    copies: BTreeMap<IrFunctionId, IrFunctionId>,
+}
+
+impl Regions {
+    fn declare(module: &mut IrModule, ids: &mut AllocFuncIds, trees: &tree_release::Trees) -> Self {
+        let bytes = IrType::Ptr(Box::new(IrType::U8));
+        let new = runtime_function(module, tree_release::REGION_NEW, &[], bytes.clone());
+        let allocate = runtime_function(
+            module,
+            tree_release::REGION_ALLOC,
+            &[("region", bytes.clone()), ("size", IrType::U64)],
+            bytes.clone(),
+        );
+        let free = runtime_function(
+            module,
+            tree_release::REGION_FREE,
+            &[("region", bytes)],
+            IrType::Void,
+        );
+        ids.region_free_ids.insert(free);
+        let copies = tree_release::build_in_regions(module, ids, trees, allocate);
+        Self { new, free, copies }
+    }
+
+    /// Build `root` in a region of its own, and turn its plain releases into
+    /// releases of the region. A tree with no release is left as it was.
+    fn release(&self, function: &mut IrFunction, root: IrId, builder: IrFunctionId) {
+        let names = build_derived_set(root, function);
+        let released = |inst: &IrInstruction| match inst {
+            IrInstruction::Free { ptr } => names.contains(ptr),
+            _ => false,
+        };
+        if !function
+            .cfg
+            .blocks
+            .values()
+            .any(|b| b.instructions.iter().any(released))
+        {
+            return;
+        }
+        let region = function.alloc_reg();
+        function
+            .register_types
+            .insert(region, IrType::Ptr(Box::new(IrType::U8)));
+        let call = |dest, func_id, args: Vec<IrId>| IrInstruction::CallDirect {
+            dest,
+            func_id,
+            arg_ownership: vec![OwnershipMode::Copy; args.len()],
+            args,
+            type_args: vec![],
+            is_tail_call: false,
+        };
+        for block in function.cfg.blocks.values_mut() {
+            for inst in &mut block.instructions {
+                if released(inst) {
+                    *inst = call(None, self.free, vec![region]);
+                }
+            }
+            let built = block.instructions.iter().position(|inst| {
+                matches!(inst, IrInstruction::CallDirect { dest: Some(d), .. } if *d == root)
+            });
+            if let Some(at) = built {
+                if let IrInstruction::CallDirect {
+                    func_id,
+                    args,
+                    arg_ownership,
+                    is_tail_call,
+                    ..
+                } = &mut block.instructions[at]
+                {
+                    *func_id = self.copies[&builder];
+                    args.push(region);
+                    arg_ownership.push(OwnershipMode::Copy);
+                    *is_tail_call = false;
+                }
+                block
+                    .instructions
+                    .insert(at, call(Some(region), self.new, vec![]));
+            }
+        }
+    }
+}
+
+/// The extern declaration of a runtime function, added if the module has none.
+fn runtime_function(
+    module: &mut IrModule,
+    name: &str,
+    parameters: &[(&str, IrType)],
+    return_type: IrType,
+) -> IrFunctionId {
+    if let Some(declared) = module.extern_functions.values().find(|f| f.name == name) {
+        return declared.id;
+    }
     let id = module.alloc_function_id();
-    let parameter = |name: &str, ty: IrType, reg: u32| super::functions::IrParameter {
-        name: name.to_string(),
-        ty,
-        reg: IrId(reg),
-        by_ref: false,
-    };
     module.extern_functions.insert(
         id,
         super::modules::IrExternFunction {
             id,
-            name: tree_release::RELEASE_TREE.to_string(),
+            name: name.to_string(),
             symbol_id: crate::tast::SymbolId::from_raw(0),
             signature: super::IrFunctionSignature {
-                parameters: vec![
-                    parameter("ptr", IrType::Ptr(Box::new(IrType::U8)), 0),
-                    parameter("mask", IrType::I64, 1),
-                ],
-                return_type: IrType::Void,
+                parameters: parameters
+                    .iter()
+                    .enumerate()
+                    .map(|(reg, (name, ty))| super::functions::IrParameter {
+                        name: name.to_string(),
+                        ty: ty.clone(),
+                        reg: IrId(reg as u32),
+                        by_ref: false,
+                    })
+                    .collect(),
+                return_type,
                 calling_convention: super::CallingConvention::C,
                 can_throw: false,
                 type_params: vec![],
@@ -1918,70 +2018,6 @@ fn declare_release_tree(module: &mut IrModule) -> IrFunctionId {
         },
     );
     id
-}
-
-/// Turn the plain release of each tree root into a release of its tree.
-fn release_trees(function: &mut IrFunction, roots: &BTreeMap<IrId, u64>, release: IrFunctionId) {
-    let names: BTreeMap<IrId, u64> = roots
-        .iter()
-        .flat_map(|(&root, &mask)| {
-            build_derived_set(root, function)
-                .into_iter()
-                .map(move |name| (name, mask))
-        })
-        .collect();
-    let released: BTreeSet<u64> = function
-        .cfg
-        .blocks
-        .values()
-        .flat_map(|b| b.instructions.iter())
-        .filter_map(|inst| match inst {
-            IrInstruction::Free { ptr } => names.get(ptr).copied(),
-            _ => None,
-        })
-        .collect();
-    if released.is_empty() {
-        return;
-    }
-    let masks: BTreeMap<u64, IrId> = released
-        .into_iter()
-        .map(|mask| {
-            let reg = function.alloc_reg();
-            function.register_types.insert(reg, IrType::I64);
-            (mask, reg)
-        })
-        .collect();
-    for block in function.cfg.blocks.values_mut() {
-        for inst in &mut block.instructions {
-            let IrInstruction::Free { ptr } = *inst else {
-                continue;
-            };
-            let Some(mask) = names.get(&ptr) else {
-                continue;
-            };
-            *inst = IrInstruction::CallDirect {
-                dest: None,
-                func_id: release,
-                args: vec![ptr, masks[mask]],
-                arg_ownership: vec![OwnershipMode::Move, OwnershipMode::Copy],
-                type_args: vec![],
-                is_tail_call: false,
-            };
-        }
-    }
-    // Defined on entry, so a release stays valid wherever it is moved.
-    let entry = function.entry_block();
-    if let Some(block) = function.cfg.blocks.get_mut(&entry) {
-        for (at, (mask, dest)) in masks.into_iter().enumerate() {
-            block.instructions.insert(
-                at,
-                IrInstruction::Const {
-                    dest,
-                    value: IrValue::I64(mask as i64),
-                },
-            );
-        }
-    }
 }
 
 /// A `_setjmp` returns again when an exception longjmps back to it, re-running
@@ -1998,7 +2034,6 @@ fn keep_releases_before_setjmp(function: &mut IrFunction, ids: &AllocFuncIds) {
                     || ids.array_free_ids.contains(func_id)
                     || ids.anon_drop_ids.contains(func_id)
                     || ids.free_deep_ids.contains(func_id)
-                    || ids.tree_free_ids.contains(func_id)
                     || ids.boxed_free.values().any(|f| f == func_id) =>
             {
                 args.first().copied()
@@ -2019,6 +2054,15 @@ fn keep_releases_before_setjmp(function: &mut IrFunction, ids: &AllocFuncIds) {
         let mut hoisted = Vec::new();
         let mut i = setjmp_at + 1;
         while i < block.instructions.len() {
+            // A tree's nodes are read under other names, so its release is
+            // dropped rather than moved.
+            if matches!(&block.instructions[i], IrInstruction::CallDirect { func_id, args, .. }
+                if ids.region_free_ids.contains(func_id)
+                    && args.first().is_some_and(|r| !defined_after.contains(r)))
+            {
+                block.instructions.remove(i);
+                continue;
+            }
             match released(&block.instructions[i]) {
                 Some(value) if !defined_after.contains(&value) => {
                     let release = block.instructions.remove(i);
@@ -2063,7 +2107,7 @@ fn record_free_graph(
     array_free_id: Option<IrFunctionId>,
     anon_drop_id: Option<IrFunctionId>,
     boxed_free_ids: &BTreeSet<IrFunctionId>,
-    tree_free_ids: &BTreeSet<IrFunctionId>,
+    tree_names: &BTreeSet<IrId>,
 ) {
     use crate::ir::free_graph as fg;
 
@@ -2109,12 +2153,10 @@ fn record_free_graph(
         };
         for inst in &block.instructions {
             let (target, how) = match inst {
-                IrInstruction::Free { ptr } => (*ptr, fg::Release::PlainFree),
-                IrInstruction::CallDirect { func_id, args, .. }
-                    if tree_free_ids.contains(func_id) =>
-                {
-                    (args[0], fg::Release::TreeFree)
+                IrInstruction::Free { ptr } if tree_names.contains(ptr) => {
+                    (*ptr, fg::Release::TreeFree)
                 }
+                IrInstruction::Free { ptr } => (*ptr, fg::Release::PlainFree),
                 IrInstruction::CallDirect {
                     func_id,
                     args,

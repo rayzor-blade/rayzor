@@ -1,39 +1,43 @@
 //! Release of a tree built by a function that returns only its own nodes.
 //!
 //! A builder returns objects of one class that it allocated, or received from a
-//! builder of that class, each linked under at most one parent, with every
-//! other slot holding null or a number. When nothing that receives the root
-//! keeps or writes an object reached from it, the root is the only way to the
-//! tree, and the whole tree is released after the root's last use. Applied to
+//! builder of that class, and stores them nowhere but in such objects. When
+//! nothing that receives the root keeps or writes an object reached from it,
+//! the root is the only way to the tree: the tree is built in a region of its
+//! own, and the region is released after the root's last use. Applied to
 //! builders that recurse.
 
 use super::{AllocFuncIds, alloc_type_ids, const_ints, may_hold_address};
-use crate::ir::blocks::{IrBlockId, IrTerminator};
-use crate::ir::functions::IrFunctionId;
-use crate::ir::instructions::IrInstruction;
+use crate::ir::blocks::IrTerminator;
+use crate::ir::functions::{IrFunctionId, IrParameter};
+use crate::ir::instructions::{IrInstruction, OwnershipMode};
 use crate::ir::{IrFunction, IrId, IrModule, IrType, IrValue};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The runtime release of a whole tree: the root, and the mask of field slots
-/// that hold children.
-pub(super) const RELEASE_TREE: &str = "haxe_object_free_tree";
+pub(super) const REGION_NEW: &str = "haxe_region_new";
+pub(super) const REGION_ALLOC: &str = "haxe_region_alloc";
+pub(super) const REGION_FREE: &str = "haxe_region_free";
 
 /// A parameter of a function.
 type Param = (IrFunctionId, usize);
 
-/// Per function, the registers holding a tree only that function can reach,
-/// each with the child mask of its class.
-pub(super) fn releasable_roots(
-    module: &IrModule,
-    ids: &AllocFuncIds,
-) -> BTreeMap<IrFunctionId, BTreeMap<IrId, u64>> {
-    let mut builders = builders(module, ids);
+/// The trees of a module that can be released whole.
+#[derive(Default)]
+pub(super) struct Trees {
+    /// Per function, the registers holding a tree only that function can
+    /// reach, each with the builder that returned it.
+    pub(super) roots: BTreeMap<IrFunctionId, BTreeMap<IrId, IrFunctionId>>,
+    /// Each builder and the class it builds.
+    builders: BTreeMap<IrFunctionId, u64>,
+}
+
+pub(super) fn releasable_trees(module: &IrModule, ids: &AllocFuncIds) -> Trees {
+    let builders = builders(module, ids);
     // A single object is left to the passes that can remove its allocation;
     // only a builder that recurses makes structures of any size.
     let recursive = recursive(module, &builders);
-    builders.retain(|fid, _| recursive.contains(fid));
-    if builders.is_empty() {
-        return BTreeMap::new();
+    if recursive.is_empty() {
+        return Trees::default();
     }
     let mut candidates = Vec::new();
     for (&fid, function) in &module.functions {
@@ -47,52 +51,145 @@ pub(super) fn releasable_roots(
                 else {
                     continue;
                 };
-                let Some(&mask) = builders.get(func_id) else {
+                if !recursive.contains(func_id) {
                     continue;
-                };
+                }
                 if let Some(handed) = reads_only(function, *root, module) {
-                    candidates.push((fid, *root, mask, handed));
+                    candidates.push((fid, *root, *func_id, handed));
                 }
             }
         }
     }
     let writes = more_than_read(module, candidates.iter().flat_map(|c| c.3.iter().copied()));
-    let mut roots: BTreeMap<IrFunctionId, BTreeMap<IrId, u64>> = BTreeMap::new();
-    for (fid, root, mask, handed) in candidates {
+    let mut roots: BTreeMap<IrFunctionId, BTreeMap<IrId, IrFunctionId>> = BTreeMap::new();
+    for (fid, root, builder, handed) in candidates {
         if handed.iter().all(|p| !writes.contains(p)) {
-            roots.entry(fid).or_default().insert(root, mask);
+            roots.entry(fid).or_default().insert(root, builder);
         }
     }
-    roots
+    Trees { roots, builders }
 }
 
-/// The builders that call themselves, directly or through other builders.
-fn recursive(module: &IrModule, builders: &BTreeMap<IrFunctionId, u64>) -> BTreeSet<IrFunctionId> {
-    let calls = |fid: &IrFunctionId| {
-        module.functions[fid]
-            .cfg
-            .blocks
-            .values()
-            .flat_map(|b| b.instructions.iter())
-            .filter_map(|inst| match inst {
-                IrInstruction::CallDirect { func_id, .. } if builders.contains_key(func_id) => {
-                    Some(*func_id)
-                }
-                _ => None,
-            })
+/// The builders of the same class that `fid` calls.
+fn children<'a>(
+    module: &'a IrModule,
+    builders: &'a BTreeMap<IrFunctionId, u64>,
+    fid: IrFunctionId,
+) -> impl Iterator<Item = IrFunctionId> + 'a {
+    let class = builders[&fid];
+    module.functions[&fid]
+        .cfg
+        .blocks
+        .values()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(move |inst| match inst {
+            IrInstruction::CallDirect { func_id, .. } if builders.get(func_id) == Some(&class) => {
+                Some(*func_id)
+            }
+            _ => None,
+        })
+}
+
+/// A copy of each builder the roots need, which takes a region as its last
+/// parameter, allocates its nodes there and passes it to the copies it calls.
+/// Returns each builder's copy.
+pub(super) fn build_in_regions(
+    module: &mut IrModule,
+    ids: &AllocFuncIds,
+    trees: &Trees,
+    allocate: IrFunctionId,
+) -> BTreeMap<IrFunctionId, IrFunctionId> {
+    let mut family: BTreeSet<IrFunctionId> = BTreeSet::new();
+    let mut work: Vec<IrFunctionId> = trees
+        .roots
+        .values()
+        .flat_map(|roots| roots.values().copied())
+        .collect();
+    while let Some(builder) = work.pop() {
+        if family.insert(builder) {
+            work.extend(children(module, &trees.builders, builder));
+        }
+    }
+    let name = |module: &IrModule, builder: IrFunctionId| {
+        format!("{}__region{}", module.functions[&builder].name, builder.0)
     };
+    let mut copies = BTreeMap::new();
+    let mut missing = Vec::new();
+    for &builder in &family {
+        let wanted = name(module, builder);
+        match module.functions.values().find(|f| f.name == wanted) {
+            Some(copy) => {
+                copies.insert(builder, copy.id);
+            }
+            None => {
+                copies.insert(builder, module.alloc_function_id());
+                missing.push(builder);
+            }
+        }
+    }
+    for builder in missing {
+        let mut copy = module.functions[&builder].clone();
+        copy.id = copies[&builder];
+        copy.name = name(module, builder);
+        copy.qualified_name = copy
+            .qualified_name
+            .map(|q| format!("{q}__region{}", builder.0));
+        let region_ty = IrType::Ptr(Box::new(IrType::U8));
+        let nodes: BTreeSet<IrId> = alloc_type_ids(&copy, ids).into_keys().collect();
+        let region = copy.alloc_reg();
+        copy.register_types.insert(region, region_ty.clone());
+        copy.signature.parameters.push(IrParameter {
+            name: "region".to_string(),
+            ty: region_ty,
+            reg: region,
+            by_ref: false,
+        });
+        let class = trees.builders[&builder];
+        for block in copy.cfg.blocks.values_mut() {
+            for inst in &mut block.instructions {
+                let IrInstruction::CallDirect {
+                    dest,
+                    func_id,
+                    args,
+                    arg_ownership,
+                    is_tail_call,
+                    ..
+                } = inst
+                else {
+                    continue;
+                };
+                if dest.is_some_and(|d| nodes.contains(&d)) && ids.malloc_ids.contains(func_id) {
+                    *func_id = allocate;
+                    args.insert(0, region);
+                    arg_ownership.insert(0, OwnershipMode::Copy);
+                } else if trees.builders.get(func_id) == Some(&class) {
+                    *func_id = copies[func_id];
+                    args.push(region);
+                    arg_ownership.push(OwnershipMode::Copy);
+                    *is_tail_call = false;
+                }
+            }
+        }
+        module.add_function(copy);
+    }
+    copies
+}
+
+/// The builders that call themselves, directly or through other builders of
+/// their class.
+fn recursive(module: &IrModule, builders: &BTreeMap<IrFunctionId, u64>) -> BTreeSet<IrFunctionId> {
     builders
         .keys()
         .copied()
         .filter(|&start| {
             let mut seen = BTreeSet::new();
-            let mut work: Vec<IrFunctionId> = calls(&start).collect();
+            let mut work: Vec<IrFunctionId> = children(module, builders, start).collect();
             while let Some(next) = work.pop() {
                 if next == start {
                     return true;
                 }
                 if seen.insert(next) {
-                    work.extend(calls(&next));
+                    work.extend(children(module, builders, next));
                 }
             }
             false
@@ -249,19 +346,7 @@ fn more_than_read(module: &IrModule, queries: impl Iterator<Item = Param>) -> BT
     }
 }
 
-/// The field slots a builder fills: with children, and with other numbers.
-#[derive(Default)]
-struct Slots {
-    children: u64,
-    numbers: u64,
-}
-
-/// Bit of a field slot; slot 0 is the type id.
-fn slot_bit(slot: i64) -> Option<u64> {
-    (1..=64).contains(&slot).then(|| 1u64 << (slot - 1))
-}
-
-/// Builder functions, each with the child mask of the class it builds.
+/// Builder functions, each with the class it builds.
 fn builders(module: &IrModule, ids: &AllocFuncIds) -> BTreeMap<IrFunctionId, u64> {
     let mut set: BTreeMap<IrFunctionId, u64> = module
         .functions
@@ -274,66 +359,18 @@ fn builders(module: &IrModule, ids: &AllocFuncIds) -> BTreeMap<IrFunctionId, u64
         .collect();
     let mut initializers = BTreeMap::new();
     loop {
-        let mut classes: BTreeMap<u64, Slots> = BTreeMap::new();
-        let mut rejected = BTreeSet::new();
-        for (&fid, &class) in &set {
-            match builds(module, ids, fid, class, &set, &mut initializers) {
-                Some(slots) => {
-                    let all = classes.entry(class).or_default();
-                    all.children |= slots.children;
-                    all.numbers |= slots.numbers;
-                }
-                None => {
-                    rejected.insert(fid);
-                }
-            }
-        }
-        // A slot that is a child in one node and a number in another cannot
-        // be walked.
-        rejected.extend(set.iter().filter_map(|(&fid, class)| {
-            classes
-                .get(class)
-                .is_some_and(|s| s.children & s.numbers != 0)
-                .then_some(fid)
-        }));
+        let rejected: BTreeSet<IrFunctionId> = set
+            .iter()
+            .filter(|&(&fid, &class)| {
+                builds(module, ids, fid, class, &set, &mut initializers).is_none()
+            })
+            .map(|(&fid, _)| fid)
+            .collect();
         if rejected.is_empty() {
-            return set
-                .into_iter()
-                .map(|(fid, class)| (fid, classes[&class].children))
-                .collect();
+            return set;
         }
         set.retain(|fid, _| !rejected.contains(fid));
     }
-}
-
-/// Whether no block can run twice in one call.
-fn is_acyclic(function: &IrFunction) -> bool {
-    let mut done = BTreeSet::new();
-    let mut open = BTreeSet::new();
-    let mut stack: Vec<(IrBlockId, bool)> = vec![(function.entry_block(), false)];
-    while let Some((id, leaving)) = stack.pop() {
-        if leaving {
-            open.remove(&id);
-            done.insert(id);
-            continue;
-        }
-        if done.contains(&id) {
-            continue;
-        }
-        if !open.insert(id) {
-            return false;
-        }
-        stack.push((id, true));
-        if let Some(block) = function.cfg.blocks.get(&id) {
-            for next in block.successors() {
-                if open.contains(&next) {
-                    return false;
-                }
-                stack.push((next, false));
-            }
-        }
-    }
-    true
 }
 
 /// Registers naming `of`'s keys through casts and copies, mapped to its values.
@@ -359,22 +396,17 @@ fn through_casts<T: Copy>(function: &IrFunction, mut of: BTreeMap<IrId, T>) -> B
     of
 }
 
-/// Addresses of the fields of `objects`: the object, the slot, and whether the
-/// element is as wide as a pointer.
+/// Addresses of the fields of `objects`: the object and the slot.
 fn field_addresses(
     function: &IrFunction,
     objects: &BTreeMap<IrId, IrId>,
-) -> BTreeMap<IrId, (IrId, i64, bool)> {
+) -> BTreeMap<IrId, (IrId, i64)> {
     let consts = const_ints(function);
     let mut fields = BTreeMap::new();
     for block in function.cfg.blocks.values() {
         for inst in &block.instructions {
             let IrInstruction::GetElementPtr {
-                dest,
-                ptr,
-                indices,
-                ty,
-                ..
+                dest, ptr, indices, ..
             } = inst
             else {
                 continue;
@@ -383,8 +415,7 @@ fn field_addresses(
                 continue;
             };
             if let Some(&slot) = consts.get(index) {
-                let wide = matches!(ty, IrType::Ptr(_) | IrType::I64 | IrType::U64);
-                fields.insert(*dest, (object, slot, wide));
+                fields.insert(*dest, (object, slot));
             }
         }
     }
@@ -449,20 +480,16 @@ fn terminator_read(terminator: &IrTerminator) -> Option<IrId> {
     }
 }
 
-/// The slots `fid` fills if it is a builder of `class`, given the other
-/// builders.
+/// `Some` if `fid` is a builder of `class`, given the other builders.
 fn builds(
     module: &IrModule,
     ids: &AllocFuncIds,
     fid: IrFunctionId,
     class: u64,
     builders: &BTreeMap<IrFunctionId, u64>,
-    initializers: &mut BTreeMap<IrFunctionId, Option<Initializer>>,
-) -> Option<Slots> {
+    initializers: &mut BTreeMap<IrFunctionId, Option<BTreeSet<usize>>>,
+) -> Option<()> {
     let function = &module.functions[&fid];
-    if !is_acyclic(function) {
-        return None;
-    }
     let allocs: BTreeSet<IrId> = alloc_type_ids(function, ids).into_keys().collect();
     let received = function.cfg.blocks.values().flat_map(|b| {
         b.instructions.iter().filter_map(|inst| match inst {
@@ -485,28 +512,13 @@ fn builds(
             .collect(),
     );
     let mut fields = field_addresses(function, &nodes);
-    fields.retain(|_, (node, _, _)| allocs.contains(node));
+    fields.retain(|_, (node, _)| allocs.contains(node));
     let constants = constants(function);
     let tracked = |v: &IrId| nodes.contains_key(v) || fields.contains_key(v);
-
-    let mut slots = Slots::default();
-    let mut parents: BTreeMap<IrId, usize> = BTreeMap::new();
-    // What `value` puts into the slot `bit`.
-    let mut link = |value: IrId, bit: u64, wide: bool, slots: &mut Slots| -> Option<()> {
-        if let Some(&node) = nodes.get(&value) {
-            *parents.entry(node).or_insert(0) += 1;
-            slots.children |= bit;
-            return wide.then_some(());
-        }
-        match constants.get(&value) {
-            Some(Constant::Null) => {}
-            Some(Constant::Number) => slots.numbers |= bit,
-            None if !holds_address(function, value) => slots.numbers |= bit,
-            None => return None,
-        }
-        Some(())
+    // A field holds a node, null or a number, never a pointer from elsewhere.
+    let storable = |v: &IrId| {
+        nodes.contains_key(v) || constants.contains_key(v) || !holds_address(function, *v)
     };
-    let mut returned = Vec::new();
     for block in function.cfg.blocks.values() {
         if block
             .phi_nodes
@@ -533,11 +545,14 @@ fn builds(
                     }
                 }
                 IrInstruction::Store { ptr, value, .. } if fields.contains_key(ptr) => {
-                    let (_, slot, wide) = fields[ptr];
-                    if slot == 0 {
-                        constants.get(value)?;
+                    let header = fields[ptr].1 == 0;
+                    let fits = if header {
+                        constants.contains_key(value)
                     } else {
-                        link(*value, slot_bit(slot)?, wide, &mut slots)?;
+                        storable(value)
+                    };
+                    if !fits {
+                        return None;
                     }
                 }
                 IrInstruction::CallDirect { func_id, args, .. } if args.iter().any(tracked) => {
@@ -548,18 +563,18 @@ fn builds(
                         return None;
                     }
                     callee(module, *func_id, args.len())?;
-                    let init = initializers
+                    let stored = initializers
                         .entry(*func_id)
                         .or_insert_with(|| initializer(module, *func_id))
                         .as_ref()?;
-                    slots.numbers |= init.numbers;
-                    for (k, &arg) in args.iter().enumerate().skip(1) {
-                        match init.params.get(&k) {
-                            Some(&(slot, wide)) => link(arg, slot_bit(slot)?, wide, &mut slots)?,
-                            None if nodes.contains_key(&arg) => return None,
-                            None if constants.contains_key(&arg) => {}
-                            None if !holds_address(function, arg) => {}
-                            None => return None,
+                    for (k, arg) in args.iter().enumerate().skip(1) {
+                        let fits = if stored.contains(&k) {
+                            storable(arg)
+                        } else {
+                            !nodes.contains_key(arg)
+                        };
+                        if !fits {
+                            return None;
                         }
                     }
                 }
@@ -571,7 +586,12 @@ fn builds(
             }
         }
         match &block.terminator {
-            IrTerminator::Return { value: Some(v) } => returned.push(*v),
+            IrTerminator::Return { value: Some(v) } => {
+                let null = matches!(constants.get(v), Some(Constant::Null));
+                if !null && !nodes.contains_key(v) {
+                    return None;
+                }
+            }
             other => {
                 if terminator_read(other).is_some_and(|v| tracked(&v)) {
                     return None;
@@ -579,31 +599,14 @@ fn builds(
             }
         }
     }
-    for value in returned {
-        match nodes.get(&value) {
-            Some(&node) => *parents.entry(node).or_insert(0) += 1,
-            None if matches!(constants.get(&value), Some(Constant::Null)) => {}
-            None => return None,
-        }
-    }
-    // One parent each, the caller counting as the root's: a tree, never shared.
-    parents.values().all(|&n| n == 1).then_some(slots)
+    Some(())
 }
 
-/// A constructor that only files its arguments away in its receiver.
-struct Initializer {
-    /// Address parameters by the slot each is stored in, and its width.
-    params: BTreeMap<usize, (i64, bool)>,
-    /// Slots that receive numbers.
-    numbers: u64,
-}
-
-fn initializer(module: &IrModule, fid: IrFunctionId) -> Option<Initializer> {
+/// If `fid` is a constructor that only files its arguments away in its
+/// receiver, the address parameters it stores there.
+fn initializer(module: &IrModule, fid: IrFunctionId) -> Option<BTreeSet<usize>> {
     let function = module.functions.get(&fid)?;
-    if function.cfg.blocks.is_empty()
-        || function.signature.return_type != IrType::Void
-        || !is_acyclic(function)
-    {
+    if function.cfg.blocks.is_empty() || function.signature.return_type != IrType::Void {
         return None;
     }
     let parameters = &function.signature.parameters;
@@ -624,10 +627,7 @@ fn initializer(module: &IrModule, fid: IrFunctionId) -> Option<Initializer> {
     let tracked =
         |v: &IrId| own.contains_key(v) || fields.contains_key(v) || handed.contains_key(v);
 
-    let mut init = Initializer {
-        params: BTreeMap::new(),
-        numbers: 0,
-    };
+    let mut stored = BTreeSet::new();
     for block in function.cfg.blocks.values() {
         if block
             .phi_nodes
@@ -654,22 +654,12 @@ fn initializer(module: &IrModule, fid: IrFunctionId) -> Option<Initializer> {
                     }
                 }
                 IrInstruction::Store { ptr, value, .. } if fields.contains_key(ptr) => {
-                    let (_, slot, wide) = fields[ptr];
-                    let bit = slot_bit(slot)?;
                     if let Some(&k) = handed.get(value) {
-                        let taken = init.params.values().any(|&(s, _)| s == slot);
-                        if taken || init.params.insert(k, (slot, wide)).is_some() {
-                            return None;
-                        }
-                    } else {
-                        match constants.get(value) {
-                            Some(Constant::Null) => {}
-                            Some(Constant::Number) => init.numbers |= bit,
-                            None if !tracked(value) && !holds_address(function, *value) => {
-                                init.numbers |= bit
-                            }
-                            None => return None,
-                        }
+                        stored.insert(k);
+                    } else if !constants.contains_key(value)
+                        && (tracked(value) || holds_address(function, *value))
+                    {
+                        return None;
                     }
                 }
                 other => {
@@ -687,20 +677,12 @@ fn initializer(module: &IrModule, fid: IrFunctionId) -> Option<Initializer> {
             return None;
         }
     }
-    // A slot filled both ways cannot be walked.
-    if init
-        .params
-        .values()
-        .any(|&(slot, _)| slot_bit(slot).is_none_or(|b| init.numbers & b != 0))
-    {
-        return None;
-    }
-    Some(init)
+    Some(stored)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RELEASE_TREE;
+    use super::REGION_FREE;
     use crate::compilation::{CompilationConfig, CompilationUnit};
     use crate::ir::instructions::IrInstruction;
     use crate::ir::optimization::PassManager;
@@ -766,10 +748,10 @@ mod tests {
                 return tree.check();
             }
             static function keptReturned():Node return grow(5, 3);
-            static function keptShared():Int return diamond(2).left == null ? 0 : 1;
+            static function releasedShared():Int return diamond(2).left == null ? 0 : 1;
             static function keptSingle():Int return single(6).check();
             static function main() {
-                Sys.println(releasedFold(3) + releasedInLoop(3) + keptChildRead() + keptShared() + keptSingle());
+                Sys.println(releasedFold(3) + releasedInLoop(3) + keptChildRead() + releasedShared() + keptSingle());
                 keptByMethod();
                 Sys.println(keptAfterWrite(keptReturned()));
             }
@@ -791,7 +773,7 @@ mod tests {
                 let Some(release) = module
                     .extern_functions
                     .values()
-                    .find(|f| f.name == RELEASE_TREE)
+                    .find(|f| f.name == REGION_FREE)
                     .map(|f| f.id)
                 else {
                     continue;

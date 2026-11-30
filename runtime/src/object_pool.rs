@@ -332,7 +332,7 @@ static TEST_POOL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// the process, so whichever test ran first would decide it for all of them
 /// and the rest would pass or fail on ordering rather than on behaviour. They
 /// set the override instead.
-fn scribble_enabled() -> bool {
+pub(crate) fn scribble_enabled() -> bool {
     #[cfg(test)]
     if TEST_SCRIBBLE.load(Ordering::Relaxed) {
         return true;

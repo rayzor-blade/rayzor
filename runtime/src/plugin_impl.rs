@@ -582,10 +582,9 @@ register_symbol!(
     "haxe_object_free_deep",
     crate::type_system::haxe_object_free_deep
 );
-register_symbol!(
-    "haxe_object_free_tree",
-    crate::type_system::haxe_object_free_tree
-);
+register_symbol!("haxe_region_new", crate::tree_region::haxe_region_new);
+register_symbol!("haxe_region_alloc", crate::tree_region::haxe_region_alloc);
+register_symbol!("haxe_region_free", crate::tree_region::haxe_region_free);
 
 // Std.string() - Type-specific conversions
 register_symbol!(

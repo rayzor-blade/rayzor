@@ -70,6 +70,7 @@ pub mod plugin_carriers; // Stable strings, bytes and errors for native adapters
 pub mod reflect; // Reflect + Type API for anonymous objects
 pub mod safety; // Safety validation and error reporting
 pub mod topology; // CPU topology + thread affinity (rayzor.concurrent.CpuTopology / WorkerPool)
+pub mod tree_region;
 pub mod type_system; // Runtime type information for Dynamic values
 pub mod vec_plugin;
 

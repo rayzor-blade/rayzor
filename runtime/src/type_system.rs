@@ -2248,28 +2248,6 @@ pub unsafe extern "C" fn haxe_object_free_deep(ptr: *mut u8) {
     crate::object_pool::rayzor_object_free(ptr);
 }
 
-/// Release a tree of one class: `mask` names the field slots that hold
-/// children, each null or the only reference to another node of the tree.
-///
-/// # Safety
-/// `ptr` is null, or the only reference to such a tree.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn haxe_object_free_tree(ptr: *mut u8, mask: i64) {
-    if ptr.is_null() {
-        return;
-    }
-    let mut bits = mask as u64;
-    while bits != 0 {
-        let index = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        // Field i sits at (i + 1) * 8; slot 0 is the type-id header.
-        let slot = unsafe { ptr.add((index + 1) * 8) as *const i64 };
-        let child = unsafe { *slot };
-        unsafe { haxe_object_free_tree(child as *mut u8, mask) };
-    }
-    crate::object_pool::rayzor_object_free(ptr);
-}
-
 /// Runtime type check for Dynamic/boxed values.
 /// Checks if a boxed DynamicValue has the given type_id, walking the class hierarchy.
 /// Used by `Std.is()` and `(expr is Type)` for Dynamic-typed values.
