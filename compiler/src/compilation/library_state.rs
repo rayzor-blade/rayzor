@@ -424,6 +424,8 @@ impl CompilationUnit {
             macro_dependencies: _,
             macro_resources: _,
             macro_state_by_file: _,
+            macro_modules: _,
+            macro_views: _,
             config: _,
             editor_preview: _,
             prefetched_blades: _,

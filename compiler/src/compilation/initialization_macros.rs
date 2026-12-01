@@ -3,12 +3,37 @@
 use super::*;
 use crate::macro_system::{ClassRegistry, MacroInterpreter, MacroRegistry};
 
+/// The loaded macro modules, registered once for every expansion to start from.
+#[derive(Default)]
+pub(crate) struct MacroModules {
+    classes: ClassRegistry,
+    macros: MacroRegistry,
+    /// How many of `initialization_macro_files`, which only grows, are in.
+    registered: usize,
+    /// Module paths whose graphs are loaded.
+    roots: BTreeSet<String>,
+}
+
 impl CompilationUnit {
     pub(crate) fn macro_class_registry(&self) -> ClassRegistry {
         let library = self
             .macro_stdlib_snapshot
             .get_or_init(|| self.macro_stdlib_declarations());
         self.macro_class_registry_over(library.clone())
+    }
+
+    /// A class registry and a macro registry that already hold the loaded
+    /// macro modules.
+    pub(crate) fn macro_module_registries(&mut self) -> (ClassRegistry, MacroRegistry) {
+        let modules = &mut self.macro_modules;
+        for file in &self.initialization_macro_files[modules.registered..] {
+            modules.classes.register_file(file);
+            let _ = modules.macros.scan_and_register(file, &file.filename);
+            modules.registered += 1;
+        }
+        let mut classes = self.macro_class_registry();
+        classes.start_from(&mut self.macro_modules.classes);
+        (classes, self.macro_modules.macros.clone())
     }
 
     /// A registry that reads library declarations from `library`, when given.
@@ -130,6 +155,9 @@ impl CompilationUnit {
     }
 
     pub(crate) fn load_initialization_macro_modules(&mut self, root: &str) -> Result<(), String> {
+        if self.macro_modules.roots.contains(root) {
+            return Ok(());
+        }
         let mut pending = vec![root.to_string()];
         let mut visited = BTreeSet::new();
         while let Some(mut name) = pending.pop() {
@@ -192,6 +220,7 @@ impl CompilationUnit {
             pending.extend(dependencies);
             self.initialization_macro_files.push(parsed);
         }
+        self.macro_modules.roots.insert(root.to_string());
         Ok(())
     }
 }

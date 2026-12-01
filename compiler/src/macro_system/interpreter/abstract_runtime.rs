@@ -519,8 +519,7 @@ impl MacroInterpreter {
         };
         for module in owners {
             let owners = registry
-                .using_members
-                .get(&module)
+                .using_members(&module)
                 .cloned()
                 .unwrap_or_else(|| vec![module]);
             for owner in owners {

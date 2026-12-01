@@ -1963,21 +1963,15 @@ pub fn expand_macros_with_dependencies(
     expander.expand_file(file)
 }
 
-/// As `expand_macros_with_dependencies`, but hands the expander back so
-/// lowering can re-expand the calls the result marks as deferred. The
-/// expander keeps the registry (macro bodies survive the stripping of their
-/// definitions from the AST) and the import maps the bodies resolve against.
-pub fn expand_macros_with_dependencies_keep(
+/// Expands `file` with the macros `registry` already holds, handing the
+/// expander back so calls deferred to the typer can be expanded later.
+pub(crate) fn expand_macros_keep(
     file: HaxeFile,
     class_registry: ClassRegistry,
-    dependency_files: &[HaxeFile],
+    registry: MacroRegistry,
 ) -> (ExpansionResult, MacroExpander) {
     let mut expander = MacroExpander::with_class_registry(class_registry);
-    // The file's own macro-context view is scanned too: a macro declared
-    // without a body outside `#if macro` has its body only there.
-    for dep in dependency_files {
-        let _ = expander.registry.scan_and_register(dep, &dep.filename);
-    }
+    expander.registry = registry;
     let result = expander.expand_file(file);
     (result, expander)
 }

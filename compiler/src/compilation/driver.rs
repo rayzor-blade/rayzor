@@ -429,14 +429,10 @@ impl CompilationUnit {
                     debug!("Cannot load macro dependencies for {root}: {error}");
                 }
             }
-            let view = |f: &HaxeFile| {
-                self.macro_context_view(f, None)
-                    .unwrap_or_else(|| f.clone())
-            };
             let current_view = self.macro_context_view(ast_file, None);
             // A module named only in `@:build(pkg.Mod.f())` is never imported,
             // so its macros would be unknown when the build runs.
-            let build_modules: Vec<HaxeFile> = std::iter::once(ast_file)
+            let build_modules: Vec<Arc<HaxeFile>> = std::iter::once(ast_file)
                 .chain(generic_build_modules.iter())
                 .flat_map(build_macro_module_paths)
                 .filter_map(|path| {
@@ -445,44 +441,55 @@ impl CompilationUnit {
                         .resolve_qualified_path_to_file_force(&path)?;
                     let name = file.to_string_lossy().to_string();
                     let source = self.read_source(&file).ok()?;
-                    self.parse_file(&name, &source).ok()
+                    let parsed = self.parse_file(&name, &source).ok()?;
+                    Some(match self.macro_context_view(&parsed, None) {
+                        Some(view) => view,
+                        None => Arc::new(parsed),
+                    })
                 })
-                .map(|f| view(&f))
                 .collect();
-            let mut class_registry = self.macro_class_registry();
-            class_registry.register_files(&self.initialization_macro_files);
+            let (mut class_registry, mut macro_registry) = self.macro_module_registries();
+            let views = |files: &'_ [HaxeFile]| -> Vec<Option<Arc<HaxeFile>>> {
+                files
+                    .iter()
+                    .map(|file| self.macro_context_view(file, None))
+                    .collect()
+            };
+            let generic_views = views(&generic_build_modules);
+            let user_views = views(&self.user_files);
+            let import_hx_views = views(&self.import_hx_files);
+            let loaded_views = views(&self.loaded_import_haxe_files);
             class_registry.register_files(&self.user_files);
             class_registry.register_files(&self.loaded_import_haxe_files);
             class_registry.register_files(&generic_build_modules);
             class_registry
-                .register_macro_views(&generic_build_modules.iter().map(view).collect::<Vec<_>>());
-            class_registry.register_files(&build_modules);
+                .register_macro_views(seen_by_macros(&generic_build_modules, &generic_views));
+            class_registry.register_files(build_modules.iter().map(|file| &**file));
             class_registry.register_files(&self.stdlib_files);
             class_registry
-                .register_macro_views(&self.import_hx_files.iter().map(view).collect::<Vec<_>>());
-            class_registry.register_macro_views(
-                &self
-                    .loaded_import_haxe_files
-                    .iter()
-                    .map(view)
-                    .collect::<Vec<_>>(),
-            );
+                .register_macro_views(seen_by_macros(&self.import_hx_files, &import_hx_views));
+            class_registry.register_macro_views(seen_by_macros(
+                &self.loaded_import_haxe_files,
+                &loaded_views,
+            ));
             class_registry.register_file(ast_file);
-            if let Some(view) = &current_view {
-                class_registry.register_macro_views(std::slice::from_ref(view));
+            class_registry.register_macro_views(current_view.as_deref());
+            // Macros of user files, macro modules and imports are callable
+            // too (`import tink.Json` + `tink.Json.parse(...)`). The last
+            // declaration of a name wins, and a macro module's wins over a
+            // build module's.
+            for module in &build_modules {
+                let _ = macro_registry.scan_and_register_missing(module);
             }
-            // Phase 2 fix: pass user files AND macro-bearing import files as
-            // "dependency" files so cross-file macros (e.g.
-            // `import tink.Json` + `tink.Json.parse(...)`) are discovered.
-            // Without this, only the current file's macros are in the registry
-            // and cross-file calls silently fall through.
-            let mut dep_files: Vec<HaxeFile> = build_modules;
-            dep_files.extend(self.initialization_macro_files.iter().cloned());
-            dep_files.extend(generic_build_modules.iter().map(view));
-            dep_files.extend(self.user_files.iter().map(view));
-            dep_files.extend(self.loaded_import_haxe_files.iter().map(view));
-            if let Some(v) = current_view {
-                dep_files.push(v);
+            for file in seen_by_macros(&generic_build_modules, &generic_views)
+                .chain(seen_by_macros(&self.user_files, &user_views))
+                .chain(seen_by_macros(
+                    &self.loaded_import_haxe_files,
+                    &loaded_views,
+                ))
+                .chain(current_view.as_deref())
+            {
+                let _ = macro_registry.scan_and_register(file, &file.filename);
             }
             // One file reached by two spellings (entry and import) is one key.
             let file_key = std::fs::canonicalize(filename)
@@ -501,12 +508,11 @@ impl CompilationUnit {
                 }
                 None => lock(&self.macro_statics),
             };
-            let (mut expansion, kept_expander) =
-                crate::macro_system::expander::expand_macros_with_dependencies_keep(
-                    ast_file.clone(),
-                    class_registry,
-                    &dep_files,
-                );
+            let (mut expansion, kept_expander) = crate::macro_system::expander::expand_macros_keep(
+                ast_file.clone(),
+                class_registry,
+                macro_registry,
+            );
             match replay {
                 Some((_, after)) => {
                     if let Ok(mut statics) = self.macro_statics.lock() {
@@ -2169,11 +2175,11 @@ impl CompilationUnit {
         files.extend(self.loaded_import_haxe_files.iter().cloned());
         let mut class_registry = self.macro_class_registry();
         class_registry.register_files(&files);
-        let views: Vec<HaxeFile> = files
+        let views: Vec<Arc<HaxeFile>> = files
             .iter()
             .filter_map(|file| self.macro_context_view(file, None))
             .collect();
-        class_registry.register_macro_views(&views);
+        class_registry.register_macro_views(views.iter().map(|view| &**view));
         class_registry.register_files(&self.initialization_macro_files);
         let to_error = |message: String, location| CompilationError {
             message: format!("[E0700] {}", message),
@@ -2236,6 +2242,17 @@ fn declares_macro_functions(file: &HaxeFile) -> bool {
                 .iter()
                 .any(|field| field.modifiers.contains(&parser::Modifier::Macro))
         })
+}
+
+/// Each file as macro code sees it: its view where it has one.
+fn seen_by_macros<'a>(
+    files: &'a [HaxeFile],
+    views: &'a [Option<Arc<HaxeFile>>],
+) -> impl Iterator<Item = &'a HaxeFile> {
+    files
+        .iter()
+        .zip(views)
+        .map(|(file, view)| view.as_deref().unwrap_or(file))
 }
 
 /// `pack.Module` for a parsed file: its package and file stem.

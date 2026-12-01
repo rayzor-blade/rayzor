@@ -348,7 +348,7 @@ impl MacroRegistry {
             let Some(body) = func.body.as_ref() else {
                 return Ok(());
             };
-            let body = Arc::new(body.as_ref().clone());
+            let body = Arc::clone(body);
 
             let value_params = func
                 .params

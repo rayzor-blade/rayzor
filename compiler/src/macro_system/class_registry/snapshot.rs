@@ -199,11 +199,10 @@ impl ClassRegistry {
                     constructor_params: BTreeMap::new(),
                 });
                 self.short_name_index
-                    .entry(class.name.clone())
-                    .or_insert(name.clone());
+                    .get_mut_or_insert(&class.name, name.clone());
                 self.classes.insert(
                     name.clone(),
-                    ClassInfo {
+                    Arc::new(ClassInfo {
                         source_file: source_file.clone(),
                         name: class.name.clone(),
                         qualified_name: name,
@@ -232,7 +231,7 @@ impl ClassRegistry {
                             .collect(),
                         getters: BTreeSet::new(),
                         source_view: Some(source_view.clone()),
-                    },
+                    }),
                 );
             }
             for decl in &module.types.abstracts {
@@ -260,11 +259,10 @@ impl ClassRegistry {
                     constructor_params: BTreeMap::new(),
                 });
                 self.short_name_index
-                    .entry(decl.name.clone())
-                    .or_insert(name.clone());
+                    .get_mut_or_insert(&decl.name, name.clone());
                 self.classes.insert(
                     name.clone(),
-                    ClassInfo {
+                    Arc::new(ClassInfo {
                         source_file: source_file.clone(),
                         name: decl.name.clone(),
                         qualified_name: name,
@@ -285,7 +283,7 @@ impl ClassRegistry {
                             .collect(),
                         getters: BTreeSet::new(),
                         source_view: Some(source_view.clone()),
-                    },
+                    }),
                 );
             }
             for decl in &module.types.enums {
@@ -295,8 +293,7 @@ impl ClassRegistry {
                     .iter()
                     .map(|variant| {
                         self.enum_constructors
-                            .entry(variant.name.clone())
-                            .or_default()
+                            .get_mut_or_insert(&variant.name, Default::default())
                             .insert(name.clone(), variant.params.len());
                         (
                             variant.name.clone(),
@@ -511,7 +508,8 @@ mod tests {
         let file = parser::parse_haxe_file(&path.to_string_lossy(), source, true).unwrap();
         let mut classes = ClassRegistry::new();
         classes.register_file(&file);
-        classes.classes.get_mut("Shared").unwrap().source_view = Some(Default::default());
+        let shared = classes.classes.get_mut("Shared").unwrap();
+        Arc::get_mut(shared).unwrap().source_view = Some(Default::default());
         let classes = Rc::new(classes);
         let other = classes.clone();
         let resumed = Rc::new(Cell::new(false));

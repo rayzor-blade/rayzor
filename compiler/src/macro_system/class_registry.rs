@@ -9,7 +9,9 @@ use parser::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+mod shared_map;
 mod snapshot;
+use shared_map::SharedMap;
 
 pub struct MethodSignature {
     pub function: parser::Function,
@@ -141,19 +143,19 @@ impl Reflected {
 pub struct ClassRegistry {
     snapshot: Option<Arc<ClassRegistry>>,
     /// qualified_name → ClassInfo
-    classes: BTreeMap<String, ClassInfo>,
-    pub(super) using_members: BTreeMap<String, Vec<String>>,
-    pub(super) aliases: BTreeMap<String, (parser::Type, Arc<BTreeMap<String, String>>)>,
+    classes: SharedMap<Arc<ClassInfo>>,
+    using_members: SharedMap<Vec<String>>,
+    aliases: SharedMap<(parser::Type, Arc<BTreeMap<String, String>>)>,
     /// short_name → qualified_name (for unambiguous lookups)
-    short_name_index: BTreeMap<String, String>,
-    type_definitions: BTreeMap<String, Arc<TypeDefinition>>,
+    short_name_index: SharedMap<String>,
+    type_definitions: SharedMap<Arc<TypeDefinition>>,
     runtime_short_names: std::sync::OnceLock<BTreeMap<String, Option<String>>>,
     reflected_definitions: std::sync::Mutex<Reflected>,
     /// Module paths with no file on the class path.
     missing_modules: std::sync::Mutex<std::collections::BTreeSet<String>>,
-    enum_constants: BTreeMap<String, std::collections::BTreeSet<String>>,
-    enum_constructors: BTreeMap<String, BTreeMap<String, usize>>,
-    generic_builds: BTreeMap<String, Arc<GenericBuildInfo>>,
+    enum_constants: SharedMap<std::collections::BTreeSet<String>>,
+    enum_constructors: SharedMap<BTreeMap<String, usize>>,
+    generic_builds: SharedMap<Arc<GenericBuildInfo>>,
     /// Static variables' current values, `Class.field` → value. Shared by
     /// every macro call of the compile, as macro-time statics are.
     statics: MacroStatics,
@@ -172,21 +174,27 @@ pub struct ClassRegistry {
     registering_views: bool,
 }
 
+impl Default for ClassRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ClassRegistry {
     pub fn new() -> Self {
         Self {
             snapshot: None,
-            classes: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-            using_members: BTreeMap::new(),
-            short_name_index: BTreeMap::new(),
-            type_definitions: BTreeMap::new(),
+            classes: Default::default(),
+            aliases: Default::default(),
+            using_members: Default::default(),
+            short_name_index: Default::default(),
+            type_definitions: Default::default(),
             runtime_short_names: Default::default(),
             reflected_definitions: Default::default(),
             missing_modules: Default::default(),
-            enum_constants: BTreeMap::new(),
-            enum_constructors: BTreeMap::new(),
-            generic_builds: BTreeMap::new(),
+            enum_constants: Default::default(),
+            enum_constructors: Default::default(),
+            generic_builds: Default::default(),
             statics: MacroStatics::default(),
             dependencies: Default::default(),
             resources: Default::default(),
@@ -200,6 +208,25 @@ impl ClassRegistry {
 
     pub(crate) fn use_snapshot(&mut self, snapshot: Arc<ClassRegistry>) {
         self.snapshot = Some(snapshot);
+    }
+
+    /// Starts a registry holding no declarations of its own from those of
+    /// `earlier`, as though its files were registered here first.
+    pub(crate) fn start_from(&mut self, earlier: &mut ClassRegistry) {
+        debug_assert!(self.type_definitions.is_empty() && self.classes.is_empty());
+        self.classes = earlier.classes.share();
+        self.using_members = earlier.using_members.share();
+        self.aliases = earlier.aliases.share();
+        self.short_name_index = earlier.short_name_index.share();
+        self.type_definitions = earlier.type_definitions.share();
+        self.enum_constants = earlier.enum_constants.share();
+        self.enum_constructors = earlier.enum_constructors.share();
+        self.generic_builds = earlier.generic_builds.share();
+    }
+
+    /// The types `using module` brings into scope.
+    pub(super) fn using_members(&self, module: &str) -> Option<&Vec<String>> {
+        self.using_members.get(module)
     }
 
     pub(crate) fn find_alias(
@@ -738,14 +765,12 @@ impl ClassRegistry {
             }
             for field in definition.fields.iter().filter(|field| field.is_enum_value) {
                 self.enum_constants
-                    .entry(field.name.clone())
-                    .or_default()
+                    .get_mut_or_insert(&field.name, Default::default())
                     .insert(definition.qualified_name.clone());
             }
             for (name, &(arity, _)) in &definition.constructors {
                 self.enum_constructors
-                    .entry(name.clone())
-                    .or_default()
+                    .get_mut_or_insert(name, Default::default())
                     .insert(definition.qualified_name.clone(), arity);
             }
             self.type_definitions
@@ -895,7 +920,17 @@ impl ClassRegistry {
                     source_view: None,
                 };
 
-                for field in &class.fields {
+                // A field's value is held once, shared with the declaration
+                // registered above.
+                let declared = self.type_definitions.get(&qualified_name);
+                let value = |index: usize, field: &parser::ClassField, expr: &Expr| {
+                    declared
+                        .and_then(|definition| definition.fields.get(index))
+                        .filter(|held| held.span == field.span)
+                        .and_then(|held| held.init_expr.clone())
+                        .unwrap_or_else(|| Arc::new(expr.clone()))
+                };
+                for (index, field) in class.fields.iter().enumerate() {
                     crate::cooperative::checkpoint();
                     let is_static = field.modifiers.contains(&Modifier::Static);
                     let is_macro = field.modifiers.contains(&Modifier::Macro);
@@ -936,7 +971,7 @@ impl ClassRegistry {
                         }
                         ClassFieldKind::Var { name, expr, .. }
                         | ClassFieldKind::Property { name, expr, .. } => {
-                            let init = expr.as_ref().map(|e| Arc::new(e.clone()));
+                            let init = expr.as_ref().map(|e| value(index, field, e));
                             let var_info = FieldVarInfo {
                                 name: name.clone(),
                                 init_expr: init,
@@ -949,7 +984,7 @@ impl ClassRegistry {
                             }
                         }
                         ClassFieldKind::Final { name, expr, .. } => {
-                            let init = expr.as_ref().map(|e| Arc::new(e.clone()));
+                            let init = expr.as_ref().map(|e| value(index, field, e));
                             let var_info = FieldVarInfo {
                                 name: name.clone(),
                                 init_expr: init,
@@ -970,7 +1005,7 @@ impl ClassRegistry {
                         .insert(class.name.clone(), qualified_name.clone());
                 }
 
-                self.classes.insert(qualified_name, info);
+                self.classes.insert(qualified_name, Arc::new(info));
             }
         }
     }
@@ -1113,8 +1148,8 @@ impl ClassRegistry {
             declarations.register_file(&file);
             let definition = declarations.type_definitions.get(name).cloned();
             let mut reflected = self.reflected_definitions.lock().unwrap();
-            for (name, definition) in declarations.type_definitions {
-                reflected.insert(name, Some(definition));
+            for (name, definition) in declarations.type_definitions.iter() {
+                reflected.insert(name.clone(), Some(Arc::clone(definition)));
             }
             definition
         });
@@ -1346,7 +1381,7 @@ impl ClassRegistry {
     }
 
     /// Register all classes from multiple HaxeFiles.
-    pub fn register_files(&mut self, files: &[HaxeFile]) {
+    pub fn register_files<'a>(&mut self, files: impl IntoIterator<Item = &'a HaxeFile>) {
         for file in files {
             self.register_file(file);
         }
@@ -1354,7 +1389,7 @@ impl ClassRegistry {
 
     /// Registers macro-context views of files whose ordinary parse is
     /// already registered.
-    pub fn register_macro_views(&mut self, files: &[HaxeFile]) {
+    pub fn register_macro_views<'a>(&mut self, files: impl IntoIterator<Item = &'a HaxeFile>) {
         self.registering_views = true;
         self.register_files(files);
         self.registering_views = false;
@@ -1524,7 +1559,7 @@ impl ClassRegistry {
             return Some(info);
         }
         if let Some(qualified) = self.short_name_index.get(name) {
-            return self.classes.get(qualified);
+            return self.classes.get(qualified).map(|class| &**class);
         }
         if let Some(definition) = self.type_definitions.get(name) {
             let short_name = name.rsplit('.').next()?;
@@ -1540,7 +1575,7 @@ impl ClassRegistry {
         if name.contains('.') {
             snapshot.find_class(name)
         } else {
-            snapshot.classes.get(name)
+            snapshot.classes.get(name).map(|class| &**class)
         }
     }
 

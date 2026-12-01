@@ -33,6 +33,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn source_file_identity(filename: &str) -> PathBuf {
@@ -344,6 +345,9 @@ pub struct CompilationUnit {
     pub(crate) macro_hooks: Vec<(String, crate::macro_system::MacroValue)>,
     pub(crate) global_metadata: Vec<crate::macro_system::compiler_api::GlobalMetadata>,
     pub(crate) initialization_macro_files: Vec<parser::HaxeFile>,
+    pub(crate) macro_modules: initialization_macros::MacroModules,
+    /// Files re-parsed as macro code sees them, by file name.
+    macro_views: RefCell<BTreeMap<String, sources::MacroView>>,
     /// Macro statics before and after each file's first expansion. A file
     /// expanded again (the entry file also reached as an import) replays
     /// from the first state and leaves the second, so its macros take effect
@@ -762,6 +766,8 @@ impl CompilationUnit {
             macro_hooks: Vec::new(),
             global_metadata: Vec::new(),
             initialization_macro_files: Vec::new(),
+            macro_modules: Default::default(),
+            macro_views: Default::default(),
             macro_state_by_file: std::collections::BTreeMap::new(),
             string_interner,
             symbol_table: SymbolTable::new(),
@@ -1521,6 +1527,41 @@ mod tests {
         let runs = std::fs::read_to_string(&log).unwrap().len();
         std::fs::remove_dir_all(&root).unwrap();
         runs
+    }
+
+    #[test]
+    fn registries_take_in_macro_modules_loaded_later() {
+        let mut unit = CompilationUnit::new(CompilationConfig::default());
+        let parse = |name, source| parser::parse_haxe_file(name, source, true).unwrap();
+        unit.initialization_macro_files.push(parse(
+            "First.hx",
+            "class First { public static function one():Int return 1; }",
+        ));
+        let (first, _) = unit.macro_module_registries();
+        unit.initialization_macro_files.push(parse(
+            "Second.hx",
+            "class Second { public static macro function two() return macro 2; }",
+        ));
+        let (second, macros) = unit.macro_module_registries();
+        assert!(first.find_class("First").is_some());
+        assert!(first.find_class("Second").is_none());
+        assert!(second.find_class("First").is_some());
+        assert!(second.find_class("Second").is_some());
+        assert!(macros.get_macro("Second.two").is_some());
+    }
+
+    #[test]
+    fn a_macro_view_follows_its_source() {
+        let unit = CompilationUnit::new(CompilationConfig::default());
+        let source = |value| format!("class V {{\n#if macro\nstatic var v = {value};\n#end\n}}");
+        let file = parser::parse_haxe_file("V.hx", &source(1), true).unwrap();
+        let view = |value| {
+            unit.macro_context_view(&file, Some(&source(value)))
+                .unwrap()
+        };
+        let first = view(1);
+        assert!(Arc::ptr_eq(&first, &view(1)));
+        assert!(!Arc::ptr_eq(&first, &view(2)));
     }
 
     #[test]

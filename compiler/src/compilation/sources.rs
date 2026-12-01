@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// A macro view and what it was parsed from.
+pub(crate) struct MacroView {
+    source: String,
+    config: parser::preprocessor::PreprocessorConfig,
+    view: Option<Arc<parser::HaxeFile>>,
+}
+
 impl CompilationUnit {
     /// Imports and macro source views use the same editor overlay as roots.
     pub(crate) fn read_source(&self, path: impl AsRef<Path>) -> Result<String, std::io::Error> {
@@ -54,7 +61,7 @@ impl CompilationUnit {
         &self,
         file: &parser::HaxeFile,
         source: Option<&str>,
-    ) -> Option<parser::HaxeFile> {
+    ) -> Option<Arc<parser::HaxeFile>> {
         let read;
         let source = match source {
             Some(s) => s,
@@ -75,17 +82,35 @@ impl CompilationUnit {
         }
         let mut config = self.preprocessor_config_for(&file.filename);
         config.defines.insert("macro".to_string());
-        let mut parsed = parser::haxe_parser::parse_haxe_file_with_config(
+        if let Some(held) = self.macro_views.borrow().get(&file.filename)
+            && held.source == source
+            && held.config.defines == config.defines
+            && held.config.values == config.values
+        {
+            return held.view.clone();
+        }
+        let view = parser::haxe_parser::parse_haxe_file_with_config(
             &file.filename,
             source,
             true,
             true,
             &config,
         )
-        .ok()?;
-        crate::tast::ast_lowering::module_statics::desugar(&mut parsed);
-        crate::tast::ast_lowering::coroutines::desugar(&mut parsed);
-        Some(parsed)
+        .ok()
+        .map(|mut parsed| {
+            crate::tast::ast_lowering::module_statics::desugar(&mut parsed);
+            crate::tast::ast_lowering::coroutines::desugar(&mut parsed);
+            Arc::new(parsed)
+        });
+        let held = MacroView {
+            source: source.to_string(),
+            config,
+            view: view.clone(),
+        };
+        self.macro_views
+            .borrow_mut()
+            .insert(file.filename.clone(), held);
+        view
     }
 
     /// Load standard library files
