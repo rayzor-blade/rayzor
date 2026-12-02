@@ -2017,7 +2017,7 @@ thread_local! {
 }
 
 /// The `file_id` of a position in the file `name`, adding it when new.
-fn named_file_id(name: &str) -> u32 {
+pub(crate) fn named_file_id(name: &str) -> u32 {
     NAMED_FILES.with_borrow_mut(|files| {
         let index = match files.indices.get(name).copied() {
             Some(index) => index,

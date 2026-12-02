@@ -1,22 +1,21 @@
 //! A name-keyed map whose earlier entries several registries read without
 //! copying them.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 /// Entries live in `shared`, which other maps may read too, or in `own`, which
 /// takes every write and answers first.
 pub(super) struct SharedMap<V> {
-    shared: Arc<BTreeMap<String, V>>,
-    own: BTreeMap<String, V>,
+    shared: Arc<FxHashMap<String, V>>,
+    own: FxHashMap<String, V>,
 }
 
 impl<V> Default for SharedMap<V> {
     fn default() -> Self {
         Self {
             shared: Default::default(),
-            own: BTreeMap::new(),
+            own: FxHashMap::default(),
         }
     }
 }
@@ -57,20 +56,14 @@ impl<V: Clone> SharedMap<V> {
 
     /// Entries in key order.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
-        let mut own = self.own.iter().peekable();
-        let mut shared = self.shared.iter().peekable();
-        std::iter::from_fn(move || match (own.peek(), shared.peek()) {
-            (Some((a, _)), Some((b, _))) => match a.cmp(b) {
-                Ordering::Less => own.next(),
-                Ordering::Greater => shared.next(),
-                Ordering::Equal => {
-                    shared.next();
-                    own.next()
-                }
-            },
-            (Some(_), None) => own.next(),
-            (None, _) => shared.next(),
-        })
+        let mut entries: Vec<(&String, &V)> = self.own.iter().collect();
+        entries.extend(
+            self.shared
+                .iter()
+                .filter(|(key, _)| !self.own.contains_key(key.as_str())),
+        );
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        entries.into_iter()
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
@@ -90,7 +83,7 @@ impl<V: Clone> SharedMap<V> {
         }
         Self {
             shared: Arc::clone(&self.shared),
-            own: BTreeMap::new(),
+            own: FxHashMap::default(),
         }
     }
 }

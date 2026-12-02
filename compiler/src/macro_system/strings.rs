@@ -67,6 +67,13 @@ impl Characters {
             return None;
         }
         let mut entries = self.0.borrow_mut();
+        // The string read last is read again most often.
+        if let Some(last) = entries
+            .back()
+            .filter(|last| Arc::ptr_eq(&last.source, text))
+        {
+            return Some(query(&last.characters));
+        }
         let entry = match entries
             .iter()
             .position(|entry| Arc::ptr_eq(&entry.source, text))
@@ -132,6 +139,15 @@ mod tests {
         }
         let entries = cache.0.borrow();
         assert!(entries.len() <= MAX_STRINGS);
+        drop(entries);
+        let (first, second): (Arc<str>, Arc<str>) = (Arc::from("ab🙂"), Arc::from("xyz"));
+        for _ in 0..3 {
+            assert_eq!(cache.at(&first, 2), Some('🙂'));
+            assert_eq!(cache.at(&second, 2), Some('z'));
+            assert_eq!(cache.len(&first), 3);
+            assert_eq!(cache.len(&second), 3);
+        }
+        let entries = cache.0.borrow();
         assert!(entries.iter().map(Entry::bytes).sum::<usize>() <= MAX_BYTES);
     }
 }

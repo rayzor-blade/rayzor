@@ -1,4 +1,5 @@
 use super::value::MacroValue;
+use smallvec::{SmallVec, smallvec};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -10,42 +11,50 @@ pub type VariableBinding = Arc<Mutex<MacroValue>>;
 /// are looked up from innermost to outermost scope.
 #[derive(Debug, Clone)]
 pub struct Environment {
-    /// Stack of variable scopes (innermost last)
-    scopes: Vec<BTreeMap<String, VariableBinding>>,
+    /// Every variable of every open scope, outermost scope first.
+    vars: Vec<(String, VariableBinding)>,
+    /// Where each open scope starts in `vars`; the first is the global scope.
+    scopes: SmallVec<[usize; 8]>,
 }
 
 impl Environment {
     /// Create a new environment with a single global scope
     pub fn new() -> Self {
         Self {
-            scopes: vec![BTreeMap::new()],
+            vars: Vec::new(),
+            scopes: smallvec![0],
         }
     }
 
     /// Push a new scope onto the stack (e.g., entering a block or function)
     pub fn push_scope(&mut self) {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(self.vars.len());
     }
 
     /// Pop the innermost scope (e.g., leaving a block or function)
     ///
-    /// Returns the popped scope's variables, or None if only the global scope remains.
-    pub fn pop_scope(&mut self) -> Option<BTreeMap<String, VariableBinding>> {
+    /// Returns false when only the global scope remains.
+    pub fn pop_scope(&mut self) -> bool {
         if self.scopes.len() > 1 {
-            self.scopes.pop()
+            let start = self.scopes.pop().unwrap_or_default();
+            self.vars.truncate(start);
+            true
         } else {
-            None
+            false
         }
+    }
+
+    fn binding(&self, name: &str) -> Option<&VariableBinding> {
+        self.vars
+            .iter()
+            .rev()
+            .find_map(|(held, binding)| (held == name).then_some(binding))
     }
 
     /// Look up a variable by name, searching from innermost to outermost scope
     pub fn get(&self, name: &str) -> Option<MacroValue> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) {
-                return Some(value.lock().expect("macro variable lock poisoned").clone());
-            }
-        }
-        None
+        self.binding(name)
+            .map(|value| value.lock().expect("macro variable lock poisoned").clone())
     }
 
     /// Set an existing variable's value.
@@ -53,13 +62,13 @@ impl Environment {
     /// Searches from innermost to outermost scope, updating the first
     /// occurrence found. Returns true if the variable was found and updated.
     pub fn set(&mut self, name: &str, value: MacroValue) -> bool {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(slot) = scope.get(name) {
+        match self.binding(name) {
+            Some(slot) => {
                 *slot.lock().expect("macro variable lock poisoned") = value;
-                return true;
+                true
             }
+            None => false,
         }
-        false
     }
 
     /// Write a field of a variable's value; a reified expression's new copy
@@ -85,10 +94,19 @@ impl Environment {
         new: &MacroValue,
         updates: &mut super::value::ReferenceUpdates,
     ) {
-        for scope in &mut self.scopes {
-            for binding in scope.values() {
-                updates.replace_binding(binding, old, new);
-            }
+        for (_, binding) in &self.vars {
+            updates.replace_binding(binding, old, new);
+        }
+    }
+
+    fn insert(&mut self, name: String, binding: VariableBinding) {
+        let start = self.scopes.last().copied().unwrap_or_default();
+        match self.vars[start..]
+            .iter_mut()
+            .find(|(held, _)| *held == name)
+        {
+            Some(slot) => slot.1 = binding,
+            None => self.vars.push((name, binding)),
         }
     }
 
@@ -97,9 +115,7 @@ impl Environment {
     /// If a variable with the same name already exists in the current scope,
     /// it will be overwritten (shadowing).
     pub fn define(&mut self, name: &str, value: MacroValue) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), Arc::new(Mutex::new(value)));
-        }
+        self.insert(name.to_string(), Arc::new(Mutex::new(value)));
     }
 
     /// Define a new variable using an already-owned String key.
@@ -107,24 +123,17 @@ impl Environment {
     /// Avoids the `&str` → `to_string()` allocation in `define()` when the caller
     /// already has an owned String (e.g., cloned param names in function calls).
     pub fn define_owned(&mut self, name: String, value: MacroValue) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, Arc::new(Mutex::new(value)));
-        }
+        self.insert(name, Arc::new(Mutex::new(value)));
     }
 
     /// Install the same lexical variable cell when entering a closure.
     pub fn define_binding(&mut self, name: &str, binding: VariableBinding) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), binding);
-        }
+        self.insert(name.to_string(), binding);
     }
 
     /// Check if a variable exists in any scope
     pub fn contains(&self, name: &str) -> bool {
-        self.scopes
-            .iter()
-            .rev()
-            .any(|scope| scope.contains_key(name))
+        self.binding(name).is_some()
     }
 
     /// Get the current scope depth (0 = global only)
@@ -134,16 +143,9 @@ impl Environment {
 
     /// Get all variable names visible in the current scope (for debugging/error messages)
     pub fn visible_names(&self) -> Vec<&str> {
-        let mut names = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for scope in self.scopes.iter().rev() {
-            for name in scope.keys() {
-                if seen.insert(name.as_str()) {
-                    names.push(name.as_str());
-                }
-            }
-        }
+        let mut names: Vec<&str> = self.vars.iter().map(|(name, _)| name.as_str()).collect();
         names.sort();
+        names.dedup();
         names
     }
 
@@ -151,13 +153,11 @@ impl Environment {
     pub fn capture_all(&self) -> BTreeMap<String, MacroValue> {
         let mut captured = BTreeMap::new();
         // From outermost to innermost so inner scopes shadow outer
-        for scope in &self.scopes {
-            for (name, value) in scope {
-                captured.insert(
-                    name.clone(),
-                    value.lock().expect("macro variable lock poisoned").clone(),
-                );
-            }
+        for (name, value) in &self.vars {
+            captured.insert(
+                name.clone(),
+                value.lock().expect("macro variable lock poisoned").clone(),
+            );
         }
         captured
     }
@@ -171,11 +171,9 @@ impl Environment {
     ) -> BTreeMap<String, VariableBinding> {
         let mut captured = BTreeMap::new();
         // From outermost to innermost so inner scopes shadow outer
-        for scope in &self.scopes {
-            for (name, value) in scope {
-                if used_names.contains(name) {
-                    captured.insert(name.clone(), value.clone());
-                }
+        for (name, value) in &self.vars {
+            if used_names.contains(name) {
+                captured.insert(name.clone(), value.clone());
             }
         }
         captured
@@ -334,7 +332,7 @@ mod tests {
     #[test]
     fn test_cannot_pop_global_scope() {
         let mut env = Environment::new();
-        assert!(env.pop_scope().is_none());
+        assert!(!env.pop_scope());
         // Should still work after trying to pop
         env.define("x", MacroValue::Int(1));
         assert_eq!(env.get("x"), Some(MacroValue::Int(1)));

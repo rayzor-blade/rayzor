@@ -223,6 +223,14 @@ impl MacroInterpreter {
                 {
                     return Ok(value);
                 }
+                if path.package.is_empty()
+                    && path.sub.is_none()
+                    && path.name != "Null"
+                    && !matches!(value, MacroValue::Abstract(..))
+                    && self.is_plain_type(path)
+                {
+                    return Ok(value);
+                }
                 let name = self.type_name_path(path);
                 if path.name == "Null" {
                     return match params.first() {
@@ -376,6 +384,43 @@ impl MacroInterpreter {
         }
     }
 
+    /// Whether the type named `path.name` in this scope converts nothing:
+    /// no alias, no `@:structInit` class and no abstract.
+    fn is_plain_type(&self, path: &parser::TypePath) -> bool {
+        let imports = Arc::as_ptr(&self.import_map) as usize;
+        let owner = self.macro_class_stack.last().map_or("", String::as_str);
+        if let Some(known) = self
+            .resolved_class_names
+            .borrow()
+            .get(&imports)
+            .and_then(|known| known.by_owner.get(owner)?.plain_types.get(&path.name))
+        {
+            return *known;
+        }
+        let name = self.type_name_path(path);
+        let plain = self.class_registry.as_ref().is_some_and(|registry| {
+            registry.find_alias(&name).is_none()
+                && !registry.is_struct_init(&name)
+                && registry
+                    .find_executable_class(&name)
+                    .is_none_or(|class| class.abstract_decl.is_none())
+        });
+        self.resolved_class_names
+            .borrow_mut()
+            .entry(imports)
+            .or_insert_with(|| ResolvedNames {
+                _imports: Arc::clone(&self.import_map),
+                by_owner: Default::default(),
+                extensions: Default::default(),
+            })
+            .by_owner
+            .entry(owner.to_string())
+            .or_default()
+            .plain_types
+            .insert(path.name.clone(), plain);
+        plain
+    }
+
     pub(super) fn construct_abstract(
         &mut self,
         owner: &str,
@@ -496,6 +541,54 @@ impl MacroInterpreter {
         MacroValue::Object(literal.clone())
     }
 
+    /// The classes of the `using` modules in scope that declare a static
+    /// method `method`, latest module first, decided once per import scope.
+    fn extension_owners(&self, method: &str) -> Arc<Vec<String>> {
+        let imports = Arc::as_ptr(&self.import_map) as usize;
+        if let Some(known) = self
+            .resolved_class_names
+            .borrow()
+            .get(&imports)
+            .and_then(|known| known.extensions.get(method))
+        {
+            return Arc::clone(known);
+        }
+        let mut owners = Vec::new();
+        if let Some(registry) = &self.class_registry {
+            for module in self
+                .import_map
+                .get(USING_OWNERS_KEY)
+                .into_iter()
+                .flat_map(|modules| modules.split('\n').rev())
+            {
+                let members = registry
+                    .using_members(module)
+                    .cloned()
+                    .unwrap_or_else(|| vec![module.to_string()]);
+                for owner in members {
+                    if registry
+                        .find_executable_class(&owner)
+                        .is_some_and(|class| class.static_methods.contains_key(method))
+                    {
+                        owners.push(owner);
+                    }
+                }
+            }
+        }
+        let owners = Arc::new(owners);
+        self.resolved_class_names
+            .borrow_mut()
+            .entry(imports)
+            .or_insert_with(|| ResolvedNames {
+                _imports: Arc::clone(&self.import_map),
+                by_owner: Default::default(),
+                extensions: Default::default(),
+            })
+            .extensions
+            .insert(method.to_string(), Arc::clone(&owners));
+        owners
+    }
+
     pub(super) fn try_extension(
         &mut self,
         value: &MacroValue,
@@ -503,45 +596,32 @@ impl MacroInterpreter {
         args: &[MacroValue],
         location: SourceLocation,
     ) -> Result<Option<MacroValue>, MacroError> {
-        let owners = self
-            .import_map
-            .get(USING_OWNERS_KEY)
-            .map(|owners| {
-                owners
-                    .split('\n')
-                    .rev()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let owners = self.extension_owners(method);
+        if owners.is_empty() {
+            return Ok(None);
+        }
         let Some(registry) = self.class_registry.clone() else {
             return Ok(None);
         };
-        for module in owners {
-            let owners = registry
-                .using_members(&module)
-                .cloned()
-                .unwrap_or_else(|| vec![module]);
-            for owner in owners {
-                let Some(class) = registry.find_executable_class(&owner) else {
-                    continue;
-                };
-                let Some(candidate) = class.static_methods.get(method) else {
-                    continue;
-                };
-                let previous = std::mem::replace(&mut self.import_map, class.imports.clone());
-                let accepts = candidate.params.first().is_some_and(|param| {
-                    param
-                        .type_hint
-                        .as_ref()
-                        .is_none_or(|ty| self.value_matches_type(value, ty))
-                });
-                self.import_map = previous;
-                if accepts {
-                    let mut all = vec![value.clone()];
-                    all.extend_from_slice(args);
-                    return self.try_registered_static_call(&owner, method, &all, location);
-                }
+        for owner in owners.iter() {
+            let Some(class) = registry.find_executable_class(owner) else {
+                continue;
+            };
+            let Some(candidate) = class.static_methods.get(method) else {
+                continue;
+            };
+            let previous = std::mem::replace(&mut self.import_map, class.imports.clone());
+            let accepts = candidate.params.first().is_some_and(|param| {
+                param
+                    .type_hint
+                    .as_ref()
+                    .is_none_or(|ty| self.value_matches_type(value, ty))
+            });
+            self.import_map = previous;
+            if accepts {
+                let mut all = vec![value.clone()];
+                all.extend_from_slice(args);
+                return self.try_registered_static_call(owner, method, &all, location);
             }
         }
         Ok(None)
@@ -733,31 +813,19 @@ impl MacroInterpreter {
         args: Vec<MacroValue>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
-        let method = self
-            .class_registry
-            .as_ref()
-            .and_then(|registry| registry.find_instance_method(owner, method))
-            .map(|method| {
-                (
-                    method.body.clone(),
-                    method.params.clone(),
-                    method.return_type.clone(),
-                    method.owner.clone(),
-                )
-            })
+        let Some(registry) = self.class_registry.clone() else {
+            return Err(MacroError::UnsupportedOperation {
+                operation: format!("{owner}.{method}"),
+                location,
+            });
+        };
+        let declared = registry
+            .find_instance_method(owner, method)
             .ok_or_else(|| MacroError::UnsupportedOperation {
                 operation: format!("{owner}.{method}"),
                 location,
             })?;
-        self.invoke_declared(
-            &method.3,
-            method.0,
-            &method.1,
-            method.2,
-            args,
-            Some(this),
-            location,
-        )
+        self.invoke_method(declared, args, Some(this), location)
     }
 
     pub(super) fn invoke_declared(

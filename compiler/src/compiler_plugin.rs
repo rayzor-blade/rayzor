@@ -154,10 +154,12 @@ impl CompilerPluginRegistry {
         let mut sorted_plugins: Vec<&Box<dyn CompilerPlugin>> = self.plugins.iter().collect();
         sorted_plugins.sort_by_key(|p| p.priority());
 
-        // Collect all mappings from plugins
-        for plugin in &sorted_plugins {
-            mapping.register_mappings(plugin.method_mappings());
-        }
+        // The index is built once over the mappings of every plugin.
+        mapping.register_mappings(
+            sorted_plugins
+                .iter()
+                .flat_map(|plugin| plugin.method_mappings()),
+        );
 
         Arc::new(mapping)
     }
