@@ -78,6 +78,7 @@ pub mod registry;
 pub mod reification;
 mod strings;
 pub mod value;
+mod xml_parse;
 
 pub use ast_bridge::{apply_binary_op, expr_to_value, value_to_expr};
 pub use build_macros::{

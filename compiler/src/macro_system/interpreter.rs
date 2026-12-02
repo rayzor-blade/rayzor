@@ -2575,6 +2575,68 @@ impl MacroInterpreter {
         shared
     }
 
+    /// The document `Xml.parse` makes of `text`, its nodes made by the
+    /// standard library's own constructors; none where the Haxe parser has
+    /// to run, for input it rejects or has no native reading for.
+    fn parse_xml_natively(
+        &mut self,
+        text: &str,
+        location: SourceLocation,
+    ) -> Result<Option<MacroValue>, MacroError> {
+        let Some(nodes) = super::xml_parse::parse_document(text) else {
+            return Ok(None);
+        };
+        let Some(document) = self.try_static_call("Xml", "createDocument", &[], location)? else {
+            return Ok(None);
+        };
+        for node in &nodes {
+            if !self.attach_xml(&document, node, location)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(document))
+    }
+
+    /// Makes `node` and what it holds, and adds it to `parent`; whether the
+    /// standard library had the constructors to do so.
+    fn attach_xml(
+        &mut self,
+        parent: &MacroValue,
+        node: &super::xml_parse::XmlNode,
+        location: SourceLocation,
+    ) -> Result<bool, MacroError> {
+        use super::xml_parse::XmlNode;
+        let text = |value: &str| MacroValue::String(Arc::from(value));
+        let (constructor, data) = match node {
+            XmlNode::Element { name, .. } => ("createElement", name),
+            XmlNode::PCData(data) => ("createPCData", data),
+            XmlNode::CData(data) => ("createCData", data),
+            XmlNode::Comment(data) => ("createComment", data),
+            XmlNode::DocType(data) => ("createDocType", data),
+            XmlNode::Instruction(data) => ("createProcessingInstruction", data),
+        };
+        let Some(child) = self.try_static_call("Xml", constructor, &[text(data)], location)? else {
+            return Ok(false);
+        };
+        if let XmlNode::Element {
+            attributes,
+            children,
+            ..
+        } = node
+        {
+            for (key, value) in attributes {
+                self.method_call(&child, "set", vec![text(key), text(value)], location)?;
+            }
+            for grandchild in children {
+                if !self.attach_xml(&child, grandchild, location)? {
+                    return Ok(false);
+                }
+            }
+        }
+        self.method_call(parent, "addChild", vec![child], location)?;
+        Ok(true)
+    }
+
     /// `a.b.C.member` or `Class.member` read as a class, a static variable
     /// or an argument-less enum constructor; none when it is neither.
     fn qualified_member(
@@ -3293,6 +3355,14 @@ impl MacroInterpreter {
         let args = unwrapped.as_slice();
         // Resolve bare class names through imports
         let resolved = self.resolve_class_name(class_name);
+        if method == "parse"
+            && matches!(resolved.as_str(), "Xml" | "haxe.xml.Parser")
+            && let [MacroValue::String(text)] | [MacroValue::String(text), MacroValue::Bool(false)] =
+                args
+            && let Some(document) = self.parse_xml_natively(text, location)?
+        {
+            return Ok(Some(document));
+        }
         // An expression macro's local class is the one its call sits in; a
         // build macro's context names the class being built instead.
         let built = self
