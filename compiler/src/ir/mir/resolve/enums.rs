@@ -115,7 +115,12 @@ impl<'a> HirToMirContext<'a> {
         else {
             return None;
         };
-        let params = self.symbol_table.get_class_type_params(*symbol_id)?;
+        // An abstract with no type parameters still wraps the enum's own arguments.
+        let params = self
+            .symbol_table
+            .get_class_type_params(*symbol_id)
+            .cloned()
+            .unwrap_or_default();
         let mut bindings = BTreeMap::new();
         for (&param, &arg) in params.iter().zip(actual) {
             self.bind_type_parameters(param, arg, &mut bindings, 0);

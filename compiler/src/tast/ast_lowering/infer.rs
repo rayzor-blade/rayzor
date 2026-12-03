@@ -385,6 +385,27 @@ impl<'a> AstLowering<'a> {
                     {
                         return Ok(float_type);
                     }
+                    // An enum abstract over Int is its Int in arithmetic (a quotient is
+                    // a Float, as for any two Ints).
+                    let int_type = type_table.int_type();
+                    let enum_over_int = |ty: crate::tast::TypeId| {
+                        over_int(ty)
+                            && matches!(
+                                type_table.get(ty).map(|x| &x.kind),
+                                Some(crate::tast::core::TypeKind::Abstract { symbol_id, .. })
+                                    if self.context.symbol_table.is_enum_abstract(*symbol_id)
+                            )
+                    };
+                    let int_like = |ty: crate::tast::TypeId| ty == int_type || enum_over_int(ty);
+                    if (enum_over_int(left.expr_type) && int_like(right.expr_type))
+                        || (enum_over_int(right.expr_type) && int_like(left.expr_type))
+                    {
+                        return Ok(if matches!(operator, BinaryOperator::Div) {
+                            float_type
+                        } else {
+                            int_type
+                        });
+                    }
                     let lhs_is_user_type = type_table
                         .get(left.expr_type)
                         .map(|t| {
@@ -1160,6 +1181,14 @@ impl<'a> AstLowering<'a> {
                         _ => false,
                     }
                 });
+                // Bool beside a number has no common type but Dynamic.
+                if matches!(
+                    (&then_kind, &else_kind),
+                    (Some(TypeKind::Bool), Some(TypeKind::Int | TypeKind::Float))
+                        | (Some(TypeKind::Int | TypeKind::Float), Some(TypeKind::Bool))
+                ) {
+                    return Ok(self.context.type_table.borrow().dynamic_type());
+                }
                 Ok(unified.unwrap_or(then_t))
             }
             TypedExpressionKind::While { .. }
@@ -1341,11 +1370,34 @@ impl<'a> AstLowering<'a> {
                         {
                             ty = *inner_type;
                         }
-                        matches!(table.get(ty).map(|t| &t.kind), Some(TypeKind::Dynamic))
+                        matches!(
+                            table.get(ty).map(|t| &t.kind),
+                            Some(TypeKind::Dynamic | TypeKind::TypeParameter { .. })
+                        )
                     });
+                    // Bool and a number have no common type but Dynamic.
+                    let kind_is = |ty: TypeId, test: fn(&TypeKind) -> bool| {
+                        table
+                            .get(Self::resolve_alias_chain(&table, ty))
+                            .is_some_and(|t| test(&t.kind))
+                    };
+                    let bool_beside_number = non_void_types
+                        .iter()
+                        .any(|t| kind_is(*t, |k| matches!(k, TypeKind::Bool)))
+                        && non_void_types
+                            .iter()
+                            .any(|t| kind_is(*t, |k| matches!(k, TypeKind::Int | TypeKind::Float)));
+                    // A scalar arm beside one typed by a type parameter, as a
+                    // refined arm of a GADT switch is.
+                    let scalar_beside_parameter = non_void_types.iter().any(|t| scalar(*t))
+                        && non_void_types
+                            .iter()
+                            .any(|t| kind_is(*t, |k| matches!(k, TypeKind::TypeParameter { .. })));
                     wants_dynamic
-                        && non_void_types.iter().any(|t| scalar(*t))
-                        && non_void_types.iter().any(|t| reference(*t))
+                        && ((non_void_types.iter().any(|t| scalar(*t))
+                            && non_void_types.iter().any(|t| reference(*t)))
+                            || bool_beside_number
+                            || scalar_beside_parameter)
                 };
                 Ok(self
                     .join_branches(&branches)

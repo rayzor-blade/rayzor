@@ -454,6 +454,22 @@ impl<'a> TastToHirContext<'a> {
         self.type_table.borrow().void_type()
     }
 
+    /// The scalar a `Null<scalar>` wraps; any other type as it is.
+    fn optional_scalar_inner(&self, ty: TypeId) -> TypeId {
+        let table = self.type_table.borrow();
+        match table.get(ty).map(|t| &t.kind) {
+            Some(TypeKind::Optional { inner_type })
+                if matches!(
+                    table.get(*inner_type).map(|t| &t.kind),
+                    Some(TypeKind::Int | TypeKind::Float | TypeKind::Bool)
+                ) =>
+            {
+                *inner_type
+            }
+            _ => ty,
+        }
+    }
+
     fn get_bool_type(&self) -> TypeId {
         self.type_table.borrow().bool_type()
     }
@@ -2059,6 +2075,8 @@ impl<'a> TastToHirContext<'a> {
                 is_optional,
             } => {
                 if *is_optional {
+                    // The field itself is the scalar; the conditional around it is `Null<scalar>`.
+                    let field_ty = self.optional_scalar_inner(expr.expr_type);
                     // Desugar obj?.field:
                     // - Simple objects (Variable): if (obj != null) obj.field else null
                     //   Safe to reference twice since variables are just register reads.
@@ -2083,7 +2101,7 @@ impl<'a> TastToHirContext<'a> {
                                 object: Box::new(obj_expr),
                                 field: *field_symbol,
                             },
-                            expr.expr_type,
+                            field_ty,
                             self.current_lifetime,
                             expr.source_location,
                         );
@@ -2129,7 +2147,7 @@ impl<'a> TastToHirContext<'a> {
                                 object: Box::new(tmp_var),
                                 field: *field_symbol,
                             },
-                            expr.expr_type,
+                            field_ty,
                             self.current_lifetime,
                             expr.source_location,
                         );

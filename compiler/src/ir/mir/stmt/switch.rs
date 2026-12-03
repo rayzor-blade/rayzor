@@ -60,6 +60,18 @@ impl<'a> HirToMirContext<'a> {
         self.builder.build_bitcast(raw, IrType::I64)
     }
 
+    /// Whether a case pattern only names tag-only constructors, so the
+    /// discriminant is all it reads.
+    fn tests_tag_only_variant(pattern: &HirPattern) -> bool {
+        match pattern {
+            HirPattern::Wildcard | HirPattern::Variable { .. } => true,
+            HirPattern::Constructor { fields, .. } => fields.is_empty(),
+            HirPattern::Or(alternatives) => alternatives.iter().all(Self::tests_tag_only_variant),
+            HirPattern::Guard { pattern, .. } => Self::tests_tag_only_variant(pattern),
+            _ => false,
+        }
+    }
+
     pub(crate) fn lower_switch_statement(&mut self, scrutinee: &HirExpr, cases: &[HirMatchCase]) {
         // Check exhaustiveness (analysis only, no codegen effect)
         self.check_switch_exhaustiveness(scrutinee, cases);
@@ -83,6 +95,33 @@ impl<'a> HirToMirContext<'a> {
                 None => return,
             },
             None => (scrut_val, scrutinee.ty),
+        };
+        // A `Null<E>` of a tag-only enum is a view; its cases test the
+        // discriminant, which the view yields (`NULL_INT` for null).
+        let optional_enum = match self
+            .type_table
+            .get(self.resolve_through_aliases(scrut_ty))
+            .map(|t| &t.kind)
+        {
+            Some(TypeKind::Optional { inner_type }) if self.is_tag_only_enum_type(*inner_type) => {
+                Some(*inner_type)
+            }
+            // Typed as the enum while the register still holds the view.
+            _ if self.is_tag_only_enum_type(scrut_ty) => Some(scrut_ty),
+            _ => None,
+        };
+        let (scrut_val, scrut_ty) = match optional_enum {
+            Some(inner)
+                if cases
+                    .iter()
+                    .all(|case| case.patterns.iter().all(Self::tests_tag_only_variant)) =>
+            {
+                match self.tag_enum_from_optional(scrut_val, scrut_ty, inner) {
+                    Some(tag) => (tag, inner),
+                    None => (scrut_val, scrut_ty),
+                }
+            }
+            _ => (scrut_val, scrut_ty),
         };
         let binding_value = |pattern: &HirPattern| {
             if matches!(pattern, HirPattern::Variable { .. }) {
@@ -364,6 +403,7 @@ impl<'a> HirToMirContext<'a> {
         variant_discriminant: i64,
         fields: &[HirPattern],
         words: &[Option<IrType>],
+        erased: &[bool],
     ) -> Option<IrId> {
         // Load tag at offset 0
         let zero_offset = self.builder.build_int(0, IrType::I64)?;
@@ -412,13 +452,36 @@ impl<'a> HirToMirContext<'a> {
                 .builder
                 .build_bitcast(field_gep, IrType::Ptr(Box::new(IrType::I64)))?;
             let field_val = self.builder.build_load(field_ptr, IrType::I64)?;
+            // A payload of a type not yet bound is still a word: a scalar
+            // literal pattern is that literal's word.
+            let literal_word = match (field_pattern, words.get(i), erased.get(i)) {
+                (
+                    HirPattern::Literal(
+                        lit @ (HirLiteral::Int(_) | HirLiteral::Float(_) | HirLiteral::Bool(_)),
+                    ),
+                    None | Some(None),
+                    Some(true),
+                ) => {
+                    let ty = match lit {
+                        HirLiteral::Float(_) => TypeId::from_raw(2),
+                        HirLiteral::Bool(_) => TypeId::from_raw(3),
+                        _ => TypeId::from_raw(1),
+                    };
+                    self.lower_literal(lit, ty)
+                        .and_then(|literal| self.into_word(literal))
+                }
+                _ => None,
+            };
             // An erased payload is a word; its pattern tests the decoded value.
             let field_val = match words.get(i) {
                 Some(Some(ty)) => self.from_word(field_val, ty)?,
                 _ => field_val,
             };
 
-            let field_match = self.lower_pattern_test(field_val, field_pattern)?;
+            let field_match = match literal_word {
+                Some(word) => self.builder.build_cmp(CompareOp::Eq, field_val, word)?,
+                None => self.lower_pattern_test(field_val, field_pattern)?,
+            };
             all_fields_match = Some(match all_fields_match {
                 Some(prev) => self.builder.build_binop(BinaryOp::And, prev, field_match)?,
                 None => field_match,
@@ -562,9 +625,19 @@ impl<'a> HirToMirContext<'a> {
                 self.builder
                     .build_cond_branch(not_null, tag_block, outer_merge);
                 self.builder.switch_to_block(tag_block);
+                let erased_flags = if crate::debug_flags::erased_words() {
+                    self.enum_variant_erased_fields(effective_enum_type, *variant)
+                } else {
+                    Vec::new()
+                };
                 let words = if crate::debug_flags::erased_words() {
-                    let erased = self.enum_variant_erased_fields(effective_enum_type, *variant);
-                    let types = self.get_enum_variant_field_types(effective_enum_type, *variant);
+                    let erased = erased_flags.clone();
+                    // An abstract over the enum gives its payload the abstract's own
+                    // type arguments.
+                    let payload_enum = scrutinee_type
+                        .filter(|t| self.abstract_enum_instance(*t).is_some())
+                        .unwrap_or(effective_enum_type);
+                    let types = self.get_enum_variant_field_types(payload_enum, *variant);
                     erased
                         .iter()
                         .zip(types)
@@ -580,6 +653,7 @@ impl<'a> HirToMirContext<'a> {
                     variant_discriminant,
                     fields,
                     &words,
+                    &erased_flags,
                 );
                 let inner_exit = self.builder.current_block()?;
                 self.builder.build_branch(outer_merge);

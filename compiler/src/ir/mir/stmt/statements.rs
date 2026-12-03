@@ -649,15 +649,6 @@ impl<'a> HirToMirContext<'a> {
                 // Anon-literal target hint: `typedVar = { ... }` passes the lhs type down so
                 // the writer's slot layout includes optional fields the literal omits.
                 let prev_anon_target = self.object_literal_target_ty.take();
-                if matches!(&rhs.kind, HirExprKind::ObjectLiteral { .. }) {
-                    if let Some(lhs_sym) = lhs_symbol {
-                        if let Some(sym_info) = self.symbol_table.get_symbol(lhs_sym) {
-                            if sym_info.type_id != TypeId::invalid() {
-                                self.object_literal_target_ty = Some(sym_info.type_id);
-                            }
-                        }
-                    }
-                }
                 let slot_ty = match lhs {
                     HirLValue::Variable(symbol) | HirLValue::Field { field: symbol, .. } => self
                         .symbol_table
@@ -666,6 +657,9 @@ impl<'a> HirToMirContext<'a> {
                         .filter(|t| *t != TypeId::invalid()),
                     HirLValue::Index { .. } => None,
                 };
+                if matches!(&rhs.kind, HirExprKind::ObjectLiteral { .. }) {
+                    self.object_literal_target_ty = slot_ty;
+                }
                 let prev_call_target = self.let_target_type_hint.take();
                 if matches!(&rhs.kind, HirExprKind::Call { .. })
                     && slot_ty.is_some_and(|ty| self.resolve_enum_symbol(ty).is_some())
@@ -1411,7 +1405,14 @@ impl<'a> HirToMirContext<'a> {
                             (&val_ir, &ret_ir),
                             (IrType::F64, IrType::F32) | (IrType::F32, IrType::F64)
                         );
-                        if needs_int_to_float || needs_float_to_int || float_width {
+                        // A type parameter returned as a Float converts once the
+                        // parameter is bound, as an assignment to a Float does.
+                        let from_type_var = matches!(
+                            (&val_ir, &ret_ir),
+                            (IrType::TypeVar(_), IrType::F32 | IrType::F64)
+                        );
+                        if needs_int_to_float || needs_float_to_int || float_width || from_type_var
+                        {
                             if let Some(cast_val) = self.builder.build_cast(val, val_ir, ret_ir) {
                                 return Some(cast_val);
                             }

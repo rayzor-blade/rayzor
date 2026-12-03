@@ -197,6 +197,23 @@ impl<'a> AstLowering<'a> {
     }
 
     /// How many `@:op` methods `owner` declares for a binary operator.
+    /// Whether the expected type is an abstract that does not declare exactly
+    /// one `@:op` for `operator`, so its operands are typed without it.
+    pub(crate) fn operand_expectation_blocked(&mut self, operator: BinaryOperator) -> bool {
+        let Some(expected) = self.expected_value_type() else {
+            return false;
+        };
+        let owner = {
+            let table = self.context.type_table.borrow();
+            let ty = Self::resolve_alias_chain(&table, expected);
+            match table.get(ty).map(|t| &t.kind) {
+                Some(TypeKind::Abstract { symbol_id, .. }) => *symbol_id,
+                _ => return false,
+            }
+        };
+        self.binary_operator_method_count(owner, operator) != 1
+    }
+
     fn binary_operator_method_count(&mut self, owner: SymbolId, operator: BinaryOperator) -> usize {
         let Some(index) = self.static_sig_index.as_ref().cloned() else {
             return 0;

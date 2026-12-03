@@ -2068,6 +2068,14 @@ register_symbol!(
     crate::erased_word::haxe_word_from_dynamic
 );
 register_symbol!(
+    "haxe_scalar_or_addr_word",
+    crate::erased_word::haxe_scalar_or_addr_word
+);
+register_symbol!(
+    "haxe_dynamic_to_word_slot",
+    crate::erased_word::haxe_dynamic_to_word_slot
+);
+register_symbol!(
     "haxe_word_to_dynamic",
     crate::erased_word::haxe_word_to_dynamic
 );

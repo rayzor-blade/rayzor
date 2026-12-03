@@ -1604,6 +1604,9 @@ pub struct AstLowering<'a> {
     /// Temporary storage for classes being built (symbol_id -> class methods)
     class_methods: BTreeMap<SymbolId, Vec<(InternedString, SymbolId, bool)>>, // (name, symbol, is_static)
     class_fields: BTreeMap<SymbolId, Vec<(InternedString, SymbolId, bool)>>, // (name, symbol, is_static)
+    /// The instance vars of each `@:structInit` class a literal may name:
+    /// (name, may be omitted, type).
+    struct_init_fields: BTreeMap<SymbolId, Vec<(InternedString, bool, TypeId)>>,
     /// A retry of a file whose last attempt failed: its fields keep the
     /// symbols that attempt declared, which other files already resolved.
     pub(crate) retrying_failed_attempt: bool,

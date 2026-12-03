@@ -394,6 +394,10 @@ process_one() { # process_one <source> <result-file>
 import sys
 src, dst, cls, target_pkgs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 text = open(src, encoding='utf-8', errors='replace').read()
+# Upstream names the static targets one by one where a basic type reads 0
+# instead of null. Rayzor is one (it defines `static`), so the staged copy
+# lists it with them.
+text = text.replace('#if (flash || cpp || jvm || hl)', '#if (flash || cpp || jvm || hl || static)')
 lines = text.split('\n')
 import re
 

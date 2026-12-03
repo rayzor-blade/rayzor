@@ -50,10 +50,6 @@ class Test {
     function assert(?message:String, ?pos:haxe.PosInfos):Void {
         unit.ConfCheck.fail("assert: " + (message == null ? "" : message));
     }
-    function check(v:Bool, ?pos:haxe.PosInfos):Void {
-        unit.ConfCheck.ok();
-        if (!v) { unit.ConfCheck.fail("check: expected true"); }
-    }
     function noAssert(?pos:haxe.PosInfos):Void { unit.ConfCheck.ok(); }
     function unspec(f:Void->Void, ?pos:haxe.PosInfos):Void { unit.ConfCheck.ok(); }
     // Upstream is utest's Assert.contains.

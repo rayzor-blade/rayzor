@@ -488,13 +488,22 @@ impl<'a> Parser<'a> {
                 box_float(f)
             }
         } else {
-            // Integer fast path — value already accumulated
+            // Integer fast path — value already accumulated. An Int is 32 bits, so
+            // a larger integer is the Float the Haxe parser returns for it.
             let i = if neg {
                 -(int_val as i64)
             } else {
                 int_val as i64
             };
-            box_int(i)
+            if i32::try_from(i).is_ok() && int_val <= i64::MAX as u64 {
+                box_int(i)
+            } else {
+                box_float(if neg {
+                    -(int_val as f64)
+                } else {
+                    int_val as f64
+                })
+            }
         }
     }
 

@@ -321,11 +321,111 @@ impl<'a> AstLowering<'a> {
         }
     }
 
+    /// `a?.b.c` skips the rest of the chain with `b`: it is
+    /// `{ var t = a; t == null ? null : t.b.c }`. A `?.` that ends its chain is
+    /// the expression's own safe access, and is left to its lowering.
+    fn desugar_safe_navigation(expression: &Expr) -> Option<Expr> {
+        fn receiver(expr: &Expr) -> Option<&Expr> {
+            match &expr.kind {
+                ExprKind::Field { expr, .. }
+                | ExprKind::Index { expr, .. }
+                | ExprKind::Call { expr, .. } => Some(&**expr),
+                _ => None,
+            }
+        }
+        if receiver(expression).is_none() {
+            return None;
+        }
+        let mut spine = vec![expression];
+        while let Some(next) = receiver(spine[spine.len() - 1]) {
+            spine.push(next);
+        }
+        let optional = |expr: &Expr| {
+            matches!(
+                expr.kind,
+                ExprKind::Field {
+                    is_optional: true,
+                    ..
+                }
+            )
+        };
+        let links = spine.iter().filter(|expr| optional(expr)).count();
+        let innermost = spine.iter().rposition(|expr| optional(expr))?;
+        // The optional link is the expression's own: a field, or the method a
+        // call ends the chain with.
+        if innermost == 0 || (innermost == 1 && matches!(expression.kind, ExprKind::Call { .. })) {
+            return None;
+        }
+        let name = format!("__safe_nav_{}_{links}", expression.span.start);
+        let temp = Expr {
+            kind: ExprKind::Ident(name.clone()),
+            span: expression.span,
+        };
+        fn rebuild(expr: &Expr, levels: usize, temp: &Expr) -> Expr {
+            let kind = match &expr.kind {
+                ExprKind::Field { field, .. } if levels == 0 => ExprKind::Field {
+                    expr: Box::new(temp.clone()),
+                    field: field.clone(),
+                    is_optional: false,
+                },
+                ExprKind::Field {
+                    expr: inner,
+                    field,
+                    is_optional,
+                } => ExprKind::Field {
+                    expr: Box::new(rebuild(inner, levels - 1, temp)),
+                    field: field.clone(),
+                    is_optional: *is_optional,
+                },
+                ExprKind::Index { expr: inner, index } => ExprKind::Index {
+                    expr: Box::new(rebuild(inner, levels - 1, temp)),
+                    index: index.clone(),
+                },
+                ExprKind::Call { expr: inner, args } => ExprKind::Call {
+                    expr: Box::new(rebuild(inner, levels - 1, temp)),
+                    args: args.clone(),
+                },
+                other => other.clone(),
+            };
+            Expr {
+                kind,
+                span: expr.span,
+            }
+        }
+        let chain = rebuild(expression, innermost, &temp);
+        let at = |kind| Expr {
+            kind,
+            span: expression.span,
+        };
+        let declaration = at(ExprKind::Var {
+            name,
+            type_hint: None,
+            expr: Some(Box::new(receiver(spine[innermost])?.clone())),
+            attrs: Default::default(),
+        });
+        let choice = at(ExprKind::Ternary {
+            cond: Box::new(at(ExprKind::Binary {
+                left: Box::new(temp),
+                op: BinaryOp::Eq,
+                right: Box::new(at(ExprKind::Null)),
+            })),
+            then_expr: Box::new(at(ExprKind::Null)),
+            else_expr: Box::new(chain),
+        });
+        Some(at(ExprKind::Block(vec![
+            BlockElement::Expr(declaration),
+            BlockElement::Expr(choice),
+        ])))
+    }
+
     pub(crate) fn lower_expression(
         &mut self,
         expression: &Expr,
     ) -> LoweringResult<TypedExpression> {
         crate::cooperative::checkpoint();
+        if let Some(desugared) = Self::desugar_safe_navigation(expression) {
+            return self.lower_expression(&desugared);
+        }
         if let ExprKind::Meta { meta, expr } = &expression.kind
             && meta.name.trim_start_matches(':') == super::coroutines::BODY_META
         {
@@ -1004,7 +1104,37 @@ impl<'a> AstLowering<'a> {
                     ) {
                         self.try_bind_inferred_array_by_comparison(left, right);
                     }
-                    let left_expr = self.lower_expression(left)?;
+                    // Haxe types the operands of an arithmetic or bitwise operator
+                    // against an expected abstract only when it declares exactly one
+                    // `@:op` for that operator.
+                    let blocks_expected = self.lower_binary_operator(op).is_ok_and(|typed| {
+                        matches!(
+                            typed,
+                            BinaryOperator::Add
+                                | BinaryOperator::Sub
+                                | BinaryOperator::Mul
+                                | BinaryOperator::Div
+                                | BinaryOperator::Mod
+                                | BinaryOperator::BitAnd
+                                | BinaryOperator::BitOr
+                                | BinaryOperator::BitXor
+                                | BinaryOperator::Shl
+                                | BinaryOperator::Shr
+                                | BinaryOperator::Ushr
+                        ) && self.operand_expectation_blocked(typed)
+                    });
+                    let outer_return_type = if blocks_expected {
+                        self.expected_arg_type_stack.push(None);
+                        self.context.expected_return_type.take()
+                    } else {
+                        None
+                    };
+                    let left_result = self.lower_expression(left);
+                    if blocks_expected && left_result.is_err() {
+                        self.expected_arg_type_stack.pop();
+                        self.context.expected_return_type = outer_return_type;
+                    }
+                    let left_expr = left_result?;
                     // For ==/!= and ?? the LHS's static type is the expected
                     // type of the RHS — disambiguates a bare enum-variant
                     // comparand (`v == Red` with `v:ColorA`) and types a
@@ -1033,6 +1163,10 @@ impl<'a> AstLowering<'a> {
                     if is_eq {
                         self.expected_lambda_params_stack.pop();
                         self.expected_arg_type_stack.pop();
+                    }
+                    if blocks_expected {
+                        self.expected_arg_type_stack.pop();
+                        self.context.expected_return_type = outer_return_type;
                     }
                     let right_expr = right_result?;
                     let typed_op = self.lower_binary_operator(op)?;
@@ -1905,6 +2039,13 @@ impl<'a> AstLowering<'a> {
                                 {
                                     type_args = vec![k_ty, hint_args[0]];
                                 }
+                            } else if constructing_map
+                                && hint_args.len() == 2
+                                && self.abstract_takes_map(hint_sym)
+                            {
+                                // The hint is an abstract that converts from
+                                // `Map<K, V>`: its arguments are the map's.
+                                type_args = hint_args;
                             }
                         }
                     }

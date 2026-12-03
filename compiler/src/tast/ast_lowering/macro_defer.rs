@@ -1717,7 +1717,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                 // An unhinted enum abstract value has its abstract's type.
                 if let Some(abs) = self.lowering.enum_abstract_value_type(&typed) {
                     let dynamic = self.lowering.context.type_table.borrow().dynamic_type();
-                    if typed.expr_type == dynamic {
+                    if typed.expr_type == dynamic || typed.expr_type == abs {
                         return Ok(self.with_unknown_arguments(abs));
                     }
                 }

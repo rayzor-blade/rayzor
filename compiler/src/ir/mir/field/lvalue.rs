@@ -1037,7 +1037,8 @@ impl<'a> HirToMirContext<'a> {
             return self.load_erased_array_index(obj_reg, idx_reg, self.type_table.dynamic_type());
         }
         if self.map_index_info(object_ty).is_some() {
-            return self.load_map_index_with_regs(obj_reg, idx_reg, object_ty);
+            let raw = self.load_map_index_with_regs(obj_reg, idx_reg, object_ty)?;
+            return self.narrow_map_slot(raw, object_ty);
         }
         if let Some(class) = self.vec_index_class(object_ty) {
             let elem = element_ty

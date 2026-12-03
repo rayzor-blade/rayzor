@@ -399,6 +399,16 @@ impl MacroRegistry {
                     format!("{owner}.{}", definition.name),
                     qualified_name.clone(),
                 );
+                // A module-private class is named `pack._Module.Class`.
+                let private_owner = if pack.is_empty() {
+                    format!("_{module}.{class}")
+                } else {
+                    format!("{pack}._{module}.{class}")
+                };
+                self.module_aliases.insert(
+                    format!("{private_owner}.{}", definition.name),
+                    qualified_name.clone(),
+                );
             }
             self.macros.insert(qualified_name, definition);
         }

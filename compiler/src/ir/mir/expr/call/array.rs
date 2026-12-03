@@ -429,7 +429,8 @@ impl<'a> HirToMirContext<'a> {
                             IrType::Bool,
                         )
                     }
-                    _ => Some(index),
+                    // `indexOf` and `lastIndexOf` answer an Int.
+                    _ => self.builder.build_cast(index, IrType::I64, IrType::I32),
                 };
             }
         }

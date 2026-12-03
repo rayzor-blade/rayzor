@@ -21,6 +21,8 @@ pub(super) struct GenericClass {
     pack: Vec<String>,
     /// The `pack._Module` prefix Haxe prints for a module-private template.
     private_prefix: Option<String>,
+    /// The private types of the template's module, which a copy must still see.
+    private_scope: Option<Vec<InternedString>>,
 }
 
 #[derive(Clone)]
@@ -28,6 +30,7 @@ pub(super) struct GenericMethod {
     field: ClassField,
     class_params: Vec<String>,
     pack: Vec<String>,
+    private_scope: Option<Vec<InternedString>>,
 }
 
 fn is_generic(meta: &[Metadata]) -> bool {
@@ -54,11 +57,23 @@ impl AstLowering<'_> {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .map(str::to_string);
+        let private_scope = self.private_scope_of(file);
         for declaration in &file.declarations {
             let TypeDeclaration::Class(class) = declaration else {
                 continue;
             };
-            self.seed_generic_methods(class, &pack);
+            let private_prefix = match (&class.access, &module) {
+                (Some(Access::Private), Some(module)) => {
+                    Some(qualified_name(&pack, &format!("_{module}")))
+                }
+                _ => None,
+            };
+            self.seed_generic_methods(
+                class,
+                &pack,
+                private_prefix.as_deref(),
+                private_scope.clone(),
+            );
             if !is_generic(&class.meta)
                 || class.type_params.is_empty()
                 || super::const_generics::is_template(class)
@@ -66,18 +81,13 @@ impl AstLowering<'_> {
             {
                 continue;
             }
-            let private_prefix = match (&class.access, &module) {
-                (Some(Access::Private), Some(module)) => {
-                    Some(qualified_name(&pack, &format!("_{module}")))
-                }
-                _ => None,
-            };
             self.generic_class_templates.insert(
                 qualified_name(&pack, &class.name),
                 GenericClass {
                     class: class.clone(),
                     pack: pack.clone(),
                     private_prefix,
+                    private_scope: private_scope.clone(),
                 },
             );
         }
@@ -85,8 +95,19 @@ impl AstLowering<'_> {
 
     /// A method is specialised only where no override could be dispatched to
     /// instead of the copy.
-    fn seed_generic_methods(&mut self, class: &ClassDecl, pack: &[String]) {
-        let owner = qualified_name(pack, &class.name);
+    fn seed_generic_methods(
+        &mut self,
+        class: &ClassDecl,
+        pack: &[String],
+        private_prefix: Option<&str>,
+        private_scope: Option<Vec<InternedString>>,
+    ) {
+        // Keyed as the class symbol's qualified name reads, which a
+        // module-private class prefixes with `pack._Module`.
+        let owner = match private_prefix {
+            Some(prefix) => format!("{prefix}.{}", class.name),
+            None => qualified_name(pack, &class.name),
+        };
         let class_params: Vec<String> = class.type_params.iter().map(|p| p.name.clone()).collect();
         for field in &class.fields {
             let ClassFieldKind::Function(function) = &field.kind else {
@@ -115,6 +136,7 @@ impl AstLowering<'_> {
                     field: field.clone(),
                     class_params: class_params.clone(),
                     pack: pack.to_vec(),
+                    private_scope: private_scope.clone(),
                 },
             );
         }
@@ -367,7 +389,15 @@ impl AstLowering<'_> {
                     .symbol_table
                     .set_private_type_path(symbol, path);
             }
-            this.seed_generic_methods(class, &generic.pack);
+            // Entered after the copy is registered, which a private scope would
+            // file under the module's private package.
+            this.private_scope = generic.private_scope.clone();
+            this.seed_generic_methods(
+                class,
+                &generic.pack,
+                generic.private_prefix.as_deref(),
+                generic.private_scope.clone(),
+            );
             this.pre_register_class_fields(class)?;
             this.lower_declaration(&declaration).map(Some)
         });
@@ -1072,6 +1102,7 @@ impl AstLowering<'_> {
         let marks = self.error_marks();
         let method_name = self.current_method_name;
         let lowered = self.in_generated_context(&generic.pack, |this| {
+            this.private_scope = generic.private_scope.clone();
             this.context.current_scope = class_scope;
             this.context.class_context_stack.push(class);
             this.context.push_type_parameters(class_params);

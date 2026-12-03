@@ -936,10 +936,12 @@ impl<'a> HirToMirContext<'a> {
             if known_box && !concrete_sibling {
                 continue;
             }
-            let unbox_fn = if known_box {
-                "haxe_dynamic_to_slot"
-            } else {
-                "haxe_unbox_scalar_or_addr"
+            let words = crate::debug_flags::erased_words();
+            let unbox_fn = match (known_box, words) {
+                (true, true) => "haxe_dynamic_to_word_slot",
+                (true, false) => "haxe_dynamic_to_slot",
+                (false, true) => "haxe_scalar_or_addr_word",
+                (false, false) => "haxe_unbox_scalar_or_addr",
             };
             let unbox = self.get_or_register_extern_function(
                 unbox_fn,
@@ -988,6 +990,22 @@ impl<'a> HirToMirContext<'a> {
                 }
                 _ => continue,
             };
+            // A Class or Enum value is an Int-sized handle, 0 for null: an erased
+            // slot holds null as its null word, not as the Int 0.
+            if formal.is_none()
+                && crate::debug_flags::erased_words()
+                && self.builder.get_register_type(*arg_reg) == Some(IrType::I32)
+                && let Some(Some(hir_ty)) = arg_types.get(i).copied()
+                && self.is_type_handle(hir_ty)
+                && let Some(word) = self.into_word(*arg_reg)
+                && let Some(wide) = self.builder.build_cast(*arg_reg, IrType::I32, IrType::I64)
+                && let Some(zero) = self.builder.build_const(IrValue::I64(0))
+                && let Some(is_null) = self.builder.build_cmp(CompareOp::Eq, wide, zero)
+                && let Some(chosen) = self.builder.build_select(is_null, zero, word)
+            {
+                *arg_reg = chosen;
+                continue;
+            }
             // A `NullInt` hands an erased slot its Int sign-extended (null is 0).
             if self.builder.get_register_type(*arg_reg) == Some(IrType::NullInt) {
                 let target = formal.clone().unwrap_or(IrType::I64);
@@ -1042,6 +1060,29 @@ impl<'a> HirToMirContext<'a> {
                     };
                 }
                 continue;
+            }
+            // An erased slot takes a `Null<Bool>` as its word: the box opened to
+            // `true` or `false`, null staying the null word.
+            if formal.is_none()
+                && crate::debug_flags::erased_words()
+                && matches!(
+                    self.type_table.get(inner).map(|t| &t.kind),
+                    Some(TypeKind::Bool)
+                )
+            {
+                let ptr_u8 = IrType::Ptr(Box::new(IrType::U8));
+                let f = self.get_or_register_extern_function(
+                    "haxe_word_from_dynamic",
+                    vec![ptr_u8],
+                    IrType::I64,
+                );
+                if let Some(word) = self
+                    .builder
+                    .build_call_direct(f, vec![*arg_reg], IrType::I64)
+                {
+                    *arg_reg = word;
+                    continue;
+                }
             }
             if !self.optional_inner_is_boxable_primitive(inner) {
                 continue;

@@ -1172,6 +1172,10 @@ impl<'a> AstLowering<'a> {
                 // and locals/params holding a closure value, including one a
                 // lambda captures (a local shadows a same-name method).
                 let mut scope = Some(self.context.current_scope);
+                // The first same-named constructor up the chain may belong to an
+                // unrelated enum, so the expected type picks first and this is
+                // the fallback.
+                let mut constructor_params = None;
                 while let Some(current) = scope {
                     if let Some(sym) = self
                         .context
@@ -1179,7 +1183,10 @@ impl<'a> AstLowering<'a> {
                         .lookup_symbol(current, name_interned)
                     {
                         if let Some(params) = self.function_param_types_from_symbol(sym.id) {
-                            return Some(params);
+                            if sym.kind != crate::tast::symbols::SymbolKind::EnumVariant {
+                                return Some(params);
+                            }
+                            constructor_params = Some(params);
                         }
                         break;
                     }
@@ -1201,6 +1208,9 @@ impl<'a> AstLowering<'a> {
                     .and_then(|(sym, expected)| self.expected_enum_variant(sym, expected))
                 {
                     return self.function_param_types_from_symbol(variant);
+                }
+                if constructor_params.is_some() {
+                    return constructor_params;
                 }
                 // Fall back: an unqualified call inside a class method is a
                 // call to a method of the current class (`run(...)` ==

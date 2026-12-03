@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 impl<'a> HirToMirContext<'a> {
-    fn is_type_handle(&self, ty: TypeId) -> bool {
+    pub(crate) fn is_type_handle(&self, ty: TypeId) -> bool {
         let ty = self.resolve_through_aliases(ty);
         matches!(
             self.type_table.get(ty).map(|ty| &ty.kind),

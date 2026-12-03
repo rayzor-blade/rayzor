@@ -1452,6 +1452,8 @@ impl<'a> HirToMirContext<'a> {
     }
 
     pub(crate) fn lower_index_access(&mut self, obj: IrId, idx: IrId, ty: TypeId) -> Option<IrId> {
+        // The slot kind follows the element's own type, not an alias of it.
+        let ty = self.resolve_through_aliases(ty);
         // The element address is computed inline rather than through an
         // `haxe_array_get_ptr` call: a non-inlinable call per element is an
         // optimization barrier that blocks bounds-check hoisting and loop
@@ -1914,7 +1916,8 @@ impl<'a> HirToMirContext<'a> {
         // extern class) must call the map's get, not GEP into array storage.
         // The element type is the map's value type.
         if self.map_index_info(object.ty).is_some() {
-            return self.load_map_index_with_regs(obj_reg, idx_reg, object.ty);
+            let raw = self.load_map_index_with_regs(obj_reg, idx_reg, object.ty)?;
+            return self.narrow_map_slot(raw, object.ty);
         }
         if let Some(class) = self.vec_index_class(object.ty) {
             return self.load_vec_index_with_regs(&class, obj_reg, idx_reg, expr.ty);
@@ -2270,6 +2273,19 @@ impl<'a> HirToMirContext<'a> {
         self.builder
             .build_cast(idx_reg, idx_ty, IrType::I64)
             .unwrap_or(idx_reg)
+    }
+
+    /// A map slot read as the map's value type: the runtime answers an I64
+    /// slot, which an Int or Bool value narrows.
+    pub(crate) fn narrow_map_slot(&mut self, raw: IrId, object_ty: TypeId) -> Option<IrId> {
+        let (_, _, value_ty) = self.map_index_info(object_ty)?;
+        let target = self.convert_type(value_ty);
+        match (self.builder.get_register_type(raw), &target) {
+            (Some(IrType::I64), IrType::I32 | IrType::Bool) => {
+                self.builder.build_cast(raw, IrType::I64, target)
+            }
+            _ => Some(raw),
+        }
     }
 
     /// Read `obj_reg[idx_reg]` out of a Map, with the receiver and the key

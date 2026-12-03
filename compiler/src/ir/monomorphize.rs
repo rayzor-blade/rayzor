@@ -1388,8 +1388,10 @@ impl Monomorphizer {
                 .substitution_map
                 .get(name)
                 .map(|bound| {
+                    // A value of type `Void` bound to a parameter is a unit slot.
                     if matches!(bound, IrType::Ptr(inner) if matches!(&**inner, IrType::Opaque { name, .. } if name == "__haxe_int64"))
                         || bound.tag_enum_id().is_some()
+                        || matches!(bound, IrType::Void)
                     {
                         IrType::I64
                     } else {

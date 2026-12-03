@@ -417,6 +417,10 @@ impl AstLowering<'_> {
                     .iter()
                     .map(|f| (f.name, f.optional, f.type_id))
                     .collect(),
+                // A `@:structInit` class takes the structure of its vars.
+                Some(TypeKind::Class { symbol_id, .. }) => {
+                    self.struct_init_fields.get(symbol_id)?.to_vec()
+                }
                 _ => return None,
             }
         };

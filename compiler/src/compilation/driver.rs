@@ -1934,20 +1934,50 @@ impl CompilationUnit {
             .fold(
                 (Vec::new(), Vec::new()),
                 |(mut imports, mut usings), ast| {
+                    // A type of the file's own module is not a dependency: loading it
+                    // would compile the file a second time as an import.
+                    let own_module = std::path::Path::new(&ast.filename)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(|stem| {
+                            ast.package
+                                .iter()
+                                .flat_map(|package| package.path.iter().map(String::as_str))
+                                .chain(std::iter::once(stem))
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        });
+                    let in_own_module = |dependency: &str| {
+                        own_module.as_deref().is_some_and(|module| {
+                            dependency == module
+                                || dependency
+                                    .strip_prefix(module)
+                                    .is_some_and(|rest| rest.starts_with('.'))
+                        })
+                    };
                     for import in &ast.imports {
-                        imports.extend(Self::import_dependencies(import));
+                        imports.extend(
+                            Self::import_dependencies(import)
+                                .into_iter()
+                                .filter(|dependency| !in_own_module(dependency)),
+                        );
                     }
                     for using in &ast.using {
-                        if !using.path.is_empty() {
+                        if !using.path.is_empty() && !in_own_module(&using.path.join(".")) {
                             usings.push(using.path.join("."));
                         }
                     }
                     let mut discovered = Vec::new();
                     collect_qualified_type_refs_from_ast(ast, &mut discovered);
-                    imports.extend(discovered);
+                    imports.extend(
+                        discovered
+                            .into_iter()
+                            .filter(|dependency| !in_own_module(dependency)),
+                    );
                     let user_deps: Vec<String> = Self::extract_all_dependencies(ast)
                         .into_iter()
                         .filter(|d| !d.starts_with("new:") && !d.starts_with("ext:"))
+                        .filter(|dependency| !in_own_module(dependency))
                         .collect();
                     imports.extend(Self::enclosing_package_candidates(ast, &user_deps));
                     imports.extend(user_deps);

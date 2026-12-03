@@ -1175,6 +1175,28 @@ impl<'a> AstLowering<'a> {
             None => self.infer_expression_type(&kind)?,
         };
         let expr_type = self.registered_alias_as_array(expr_type);
+        // `a?.b` over a scalar field is that scalar or null.
+        let expr_type = if is_optional {
+            let scalar = {
+                let table = self.context.type_table.borrow();
+                matches!(
+                    table
+                        .get(Self::resolve_alias_chain(&table, expr_type))
+                        .map(|t| &t.kind),
+                    Some(TypeKind::Int | TypeKind::Float | TypeKind::Bool)
+                )
+            };
+            if scalar {
+                self.context
+                    .type_table
+                    .borrow_mut()
+                    .create_optional_type(expr_type)
+            } else {
+                expr_type
+            }
+        } else {
+            expr_type
+        };
         // Dynamic placeholders keep the runtime field lookup representation.
         if is_placeholder && expr_type != self.context.type_table.borrow().dynamic_type() {
             self.context

@@ -2685,6 +2685,64 @@ impl<'a> AstLowering<'a> {
             Vec::new()
         };
         let fixes_result = !fixed.is_empty();
+        // The argument is the conversion's source: where the expected type
+        // binds that parameter to an abstract of its own conversions, the
+        // argument would need a second conversion, which Haxe does not chain.
+        if fixes_result {
+            let source = self
+                .context
+                .symbol_table
+                .get_symbol(method_symbol)
+                .and_then(|symbol| {
+                    let table = self.context.type_table.borrow();
+                    match &table.get(symbol.type_id)?.kind {
+                        TypeKind::Function { params, .. } => params.first().copied(),
+                        _ => None,
+                    }
+                });
+            if let Some(source) = source {
+                let bound = self.substitute_alias_args(source, &fixed);
+                // An abstract over a number takes the numbers that convert to it
+                // (`Single` takes a `Null<Single>`, a Float, an Int): only an
+                // abstract with a conversion of its own would chain.
+                let over_number = |ty: TypeId| {
+                    let table = self.context.type_table.borrow();
+                    match table
+                        .get(Self::resolve_alias_chain(&table, ty))
+                        .map(|t| &t.kind)
+                    {
+                        Some(TypeKind::Abstract {
+                            underlying: Some(underlying),
+                            ..
+                        }) => matches!(
+                            table
+                                .get(Self::resolve_alias_chain(&table, *underlying))
+                                .map(|t| &t.kind),
+                            Some(TypeKind::Int | TypeKind::Float)
+                        ),
+                        _ => false,
+                    }
+                };
+                let argument_type = {
+                    let table = self.context.type_table.borrow();
+                    match table.get(arguments[0].expr_type).map(|t| &t.kind) {
+                        Some(TypeKind::Optional { inner_type }) => *inner_type,
+                        _ => arguments[0].expr_type,
+                    }
+                };
+                if let Some(bound_abstract) = self.abstract_symbol_of(bound)
+                    && bound != source
+                    && !over_number(bound)
+                    && self.abstract_symbol_of(argument_type) != Some(bound_abstract)
+                    && self
+                        .abstract_casts
+                        .get(&bound_abstract)
+                        .is_some_and(|(from, _)| !from.is_empty())
+                {
+                    return arguments.remove(0);
+                }
+            }
+        }
         let type_arguments = self.infer_call_type_arguments_with_result(
             method_symbol,
             &arguments,
@@ -2692,7 +2750,14 @@ impl<'a> AstLowering<'a> {
             fixed,
         );
         if fixes_result {
-            self.coerce_inferred_call_arguments(method_symbol, &type_arguments, &mut arguments);
+            // This argument is already the implicit conversion's source: it
+            // does not take a second one.
+            self.coerce_inferred_call_arguments_with(
+                method_symbol,
+                &type_arguments,
+                &mut arguments,
+                false,
+            );
         }
         // The result the argument infers, which binds a generic formal. A
         // concrete formal that differs from it only by `Null<>` on a type
@@ -3000,6 +3065,39 @@ impl<'a> AstLowering<'a> {
     /// The type a primitive `actual` takes on its way into `abstract_ty`
     /// through a declared `from`: itself, or Float for an Int when only Float
     /// is accepted. None when the abstract takes no such primitive.
+    /// Whether one of the abstract's `@:from` conversions takes a `Map`.
+    pub(crate) fn abstract_takes_map(&self, abstract_symbol: SymbolId) -> bool {
+        use crate::tast::core::TypeKind;
+        let Some((sources, _)) = self.abstract_casts.get(&abstract_symbol) else {
+            return false;
+        };
+        let tt = self.context.type_table.borrow();
+        // `Map<K, V>` lowers to the `IMap<K, V>` its storage is typed as.
+        sources.iter().any(|source| {
+            let ty = Self::resolve_alias_chain(&tt, *source);
+            let symbol = match tt.get(ty).map(|t| &t.kind) {
+                Some(
+                    TypeKind::Abstract { symbol_id, .. }
+                    | TypeKind::Class { symbol_id, .. }
+                    | TypeKind::Interface { symbol_id, .. },
+                ) => Some(*symbol_id),
+                Some(TypeKind::GenericInstance { base_type, .. }) => {
+                    tt.get(*base_type).and_then(|base| match &base.kind {
+                        TypeKind::Abstract { symbol_id, .. }
+                        | TypeKind::Class { symbol_id, .. }
+                        | TypeKind::Interface { symbol_id, .. } => Some(*symbol_id),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            symbol
+                .and_then(|symbol| self.context.symbol_table.get_symbol(symbol))
+                .and_then(|symbol| self.context.string_interner.get(symbol.name))
+                .is_some_and(|name| matches!(name, "Map" | "IMap"))
+        })
+    }
+
     pub(crate) fn abstract_from_source(
         &self,
         abstract_ty: TypeId,
@@ -6422,6 +6520,18 @@ impl<'a> AstLowering<'a> {
         type_arguments: &[TypeId],
         arguments: &mut [TypedExpression],
     ) {
+        self.coerce_inferred_call_arguments_with(callee_symbol, type_arguments, arguments, true);
+    }
+
+    /// `chain_abstract_from` lets a primitive convert through an abstract's
+    /// `@:from` when the binding made its target an abstract.
+    fn coerce_inferred_call_arguments_with(
+        &self,
+        callee_symbol: SymbolId,
+        type_arguments: &[TypeId],
+        arguments: &mut [TypedExpression],
+        chain_abstract_from: bool,
+    ) {
         use crate::tast::core::TypeKind;
         if type_arguments.is_empty() {
             return;
@@ -6480,7 +6590,8 @@ impl<'a> AstLowering<'a> {
             }
             // A primitive for a variable bound to an abstract converts the
             // way `(v:A)` does, Int widening first when only Float is accepted.
-            if target != argument.expr_type
+            if chain_abstract_from
+                && target != argument.expr_type
                 && let Some(source) = self.abstract_from_source(target, argument.expr_type)
             {
                 let mut inner = argument.clone();
@@ -7392,6 +7503,43 @@ impl<'a> AstLowering<'a> {
                         out.extend(bindings);
                         break;
                     }
+                }
+            }
+            // An abstract actual meets a formal of another kind through its `to`
+            // casts: `ReadOnlyArray<Int>` is `Iterable<Int>`.
+            (
+                _,
+                TypeKind::Abstract {
+                    symbol_id,
+                    type_args,
+                    ..
+                },
+            ) => {
+                let Some((_, targets)) = self.abstract_casts.get(symbol_id) else {
+                    return;
+                };
+                let Some(parameters) = self.context.symbol_table.get_class_type_params(*symbol_id)
+                else {
+                    return;
+                };
+                let substitutions: Vec<_> = {
+                    let table = self.context.type_table.borrow();
+                    parameters
+                        .iter()
+                        .zip(type_args)
+                        .filter_map(|(parameter, argument)| {
+                            match table.get(*parameter).map(|ty| &ty.kind) {
+                                Some(TypeKind::TypeParameter { symbol_id, .. }) => {
+                                    Some((*symbol_id, *argument))
+                                }
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                };
+                for target in targets {
+                    let target = self.substitute_alias_args(*target, &substitutions);
+                    self.unify_type_args_inner(declared, target, depth + 1, out, bind_parameters);
                 }
             }
             // An alias against anything else: its structure, with the alias's

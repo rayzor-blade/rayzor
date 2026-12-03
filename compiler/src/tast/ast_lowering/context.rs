@@ -42,6 +42,7 @@ impl<'a> AstLowering<'a> {
             resolution_state: TypeResolutionState::default(),
             class_methods: BTreeMap::new(),
             class_fields: BTreeMap::new(),
+            struct_init_fields: BTreeMap::new(),
             retrying_failed_attempt: false,
             incomplete_classes: std::collections::BTreeSet::new(),
             incomplete_member_owner: None,

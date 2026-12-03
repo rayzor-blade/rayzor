@@ -897,6 +897,31 @@ impl<'a> HirToMirContext<'a> {
                     };
                     return self.builder.build_cmp(cmp, lhs_reg, rhs_reg);
                 }
+                // A `Null<Int>` already held as a Dynamic box (a generic abstract's
+                // `this` over `Null<Int>`) meets the other side as two Dynamics.
+                if tag == rayzor_runtime::type_system::ValueTag::NullInt as i32
+                    && matches!(
+                        self.builder.get_register_type(concrete_reg),
+                        Some(IrType::Ptr(_))
+                    )
+                {
+                    let ptr_u8 = IrType::Ptr(Box::new(IrType::U8));
+                    let lhs = self.builder.build_bitcast(concrete_reg, ptr_u8.clone())?;
+                    let rhs = self.builder.build_bitcast(dyn_reg, ptr_u8.clone())?;
+                    let equals = self.get_or_register_extern_function(
+                        "haxe_dynamic_equals",
+                        vec![ptr_u8.clone(), ptr_u8],
+                        IrType::Bool,
+                    );
+                    let eq =
+                        self.builder
+                            .build_call_direct(equals, vec![lhs, rhs], IrType::Bool)?;
+                    if matches!(op, HirBinaryOp::Eq) {
+                        return Some(eq);
+                    }
+                    let ffalse = self.builder.build_const(IrValue::Bool(false))?;
+                    return self.builder.build_cmp(CompareOp::Eq, eq, ffalse);
+                }
                 // Floats reach the i64 slot by bitcast, as tag 4 reads them back.
                 let concrete_i64 = self.erase_reflect_compare_arg(concrete_reg);
                 let tag = self.builder.build_const(IrValue::I32(tag))?;

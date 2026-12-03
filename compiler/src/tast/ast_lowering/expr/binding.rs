@@ -797,7 +797,33 @@ impl<'a> AstLowering<'a> {
                     _ => None,
                 });
             if let Some((k, v)) = found {
-                uses.insert((name.clone(), init.span.start), (k.clone(), v.clone()));
+                // An operand declared after the map is read off its initializer:
+                // the map's own declaration cannot see it yet.
+                let declared_later = |operand: &Expr| -> Expr {
+                    if let ExprKind::Ident(operand_name) = &operand.kind
+                        && let Some(initializer) =
+                            elements[i + 1..].iter().find_map(|later| match later {
+                                BlockElement::Expr(Expr {
+                                    kind:
+                                        ExprKind::Var {
+                                            name,
+                                            type_hint: None,
+                                            expr: Some(initializer),
+                                            ..
+                                        },
+                                    ..
+                                }) if name == operand_name => Some(initializer),
+                                _ => None,
+                            })
+                    {
+                        return (**initializer).clone();
+                    }
+                    operand.clone()
+                };
+                uses.insert(
+                    (name.clone(), init.span.start),
+                    (declared_later(k), declared_later(v)),
+                );
             }
         }
         uses
@@ -913,7 +939,9 @@ fn is_bare_new_map(e: &Expr) -> bool {
     matches!(
         &e.kind,
         ExprKind::New { type_path, params, args }
-            if type_path.name == "Map" && params.is_empty() && args.is_empty()
+            if matches!(type_path.name.as_str(), "Map" | "ObjectMap")
+                && params.is_empty()
+                && args.is_empty()
     )
 }
 

@@ -417,8 +417,8 @@ fn anon_field_tag(shape_id: u32, name: &str) -> Option<u32> {
     shape.field_types.get(i).copied()
 }
 
-/// A field's bits as the reader's structure holds them: a `Null<Float>` or
-/// `Null<Bool>` slot holds a box, a `Float` or `Bool` slot the raw value.
+/// A field's bits as the reader's structure holds them: a `Null<Float>`,
+/// `Null<Bool>` or `Null<Int>` slot holds a box, a `Float` or `Bool` slot the raw value.
 fn adapt_field_bits(bits: u64, stored: Option<u32>, wanted: u32) -> u64 {
     use crate::type_system::{TYPE_BOOL, TYPE_DYNAMIC_TOKEN, TYPE_FLOAT};
     let Some(stored) = stored else {
@@ -443,6 +443,8 @@ fn adapt_field_bits(bits: u64, stored: Option<u32>, wanted: u32) -> u64 {
         crate::type_system::haxe_box_float_ptr(f64::from_bits(bits)) as u64
     } else if stored == TYPE_BOOL.0 && wanted == boxed {
         crate::type_system::haxe_box_bool_ptr(bits != 0) as u64
+    } else if stored == crate::type_system::TYPE_INT.0 && wanted == boxed {
+        crate::type_system::haxe_box_int_ptr(bits as i32 as i64) as u64
     } else {
         bits
     }

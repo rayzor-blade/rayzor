@@ -149,6 +149,30 @@ pub extern "C" fn haxe_word_from_dynamic(value: *mut u8) -> u64 {
     }
 }
 
+/// The slot an erased argument takes from a Dynamic that another argument's
+/// concrete type binds: a Bool box is its word, anything else its payload.
+#[unsafe(no_mangle)]
+pub extern "C" fn haxe_dynamic_to_word_slot(value: *mut u8) -> i64 {
+    match boxed_scalar(value) {
+        Some((ty, payload)) if ty == TYPE_BOOL => {
+            encode_bool(unsafe { *(payload as *const bool) }) as i64
+        }
+        _ => crate::type_system::haxe_unbox_erased_return(value),
+    }
+}
+
+/// As `haxe_dynamic_to_word_slot` for a register not known to hold a box: a
+/// boxed Bool is its word, any other scalar its value, a reference its address.
+#[unsafe(no_mangle)]
+pub extern "C" fn haxe_scalar_or_addr_word(value: *mut u8) -> i64 {
+    match boxed_scalar(value) {
+        Some((ty, payload)) if ty == TYPE_BOOL => {
+            encode_bool(unsafe { *(payload as *const bool) }) as i64
+        }
+        _ => crate::type_system::haxe_unbox_scalar_or_addr(value),
+    }
+}
+
 /// The Dynamic value for a word: a scalar is boxed, a reference is itself.
 #[unsafe(no_mangle)]
 pub extern "C" fn haxe_word_to_dynamic(word: u64) -> *mut u8 {

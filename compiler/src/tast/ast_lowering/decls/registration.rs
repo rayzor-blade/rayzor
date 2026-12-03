@@ -223,16 +223,20 @@ impl<'a> AstLowering<'a> {
 
     /// Enter `file` for its private types: a user module's live under `pack._Module`.
     pub(crate) fn set_private_scope(&mut self, file: &HaxeFile) {
-        self.private_scope =
-            crate::tast::sig_index::module_private_package(&file.filename).map(|module| {
-                file.package
-                    .iter()
-                    .flat_map(|package| package.path.iter())
-                    .map(String::as_str)
-                    .chain(std::iter::once(module.as_str()))
-                    .map(|segment| self.context.string_interner.intern(segment))
-                    .collect()
-            });
+        self.private_scope = self.private_scope_of(file);
+    }
+
+    /// The private scope `file` enters, as `set_private_scope` would set it.
+    pub(crate) fn private_scope_of(&self, file: &HaxeFile) -> Option<Vec<InternedString>> {
+        crate::tast::sig_index::module_private_package(&file.filename).map(|module| {
+            file.package
+                .iter()
+                .flat_map(|package| package.path.iter())
+                .map(String::as_str)
+                .chain(std::iter::once(module.as_str()))
+                .map(|segment| self.context.string_interner.intern(segment))
+                .collect()
+        })
     }
 
     /// The current module's own private type `name`.
@@ -1296,6 +1300,22 @@ impl<'a> AstLowering<'a> {
                 self.struct_init_optional_field_type(&class_decl.meta, field, field_type);
 
             let interned_name = self.context.intern_string(&field_name);
+            if !is_static
+                && class_decl
+                    .meta
+                    .iter()
+                    .any(|m| m.name.strip_prefix(':').unwrap_or(&m.name) == "structInit")
+            {
+                let omittable = initializer.is_some()
+                    || field
+                        .meta
+                        .iter()
+                        .any(|m| m.name.strip_prefix(':').unwrap_or(&m.name) == "optional");
+                self.struct_init_fields
+                    .entry(class_symbol)
+                    .or_default()
+                    .push((interned_name, omittable, field_type));
+            }
             let field_symbol = self.context.symbol_table.create_variable(interned_name);
 
             // Set the field's type
