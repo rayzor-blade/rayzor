@@ -133,6 +133,13 @@ fn word_to_slot(array: *mut HaxeArray, word: i64) -> i64 {
             WordKind::Int => 3,
             WordKind::Float => 4,
             WordKind::Bool => 2,
+            // An Int64 comes as its box, and a first one makes the array one.
+            WordKind::Reference
+                if unsafe { (*array).len == 0 }
+                    && crate::type_system::is_int64_box(word as *mut u8) =>
+            {
+                9
+            }
             WordKind::Reference => 0,
         };
         haxe_array_mark_elem_kind(array, kind_code);

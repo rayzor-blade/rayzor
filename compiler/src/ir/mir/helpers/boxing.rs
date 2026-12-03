@@ -1256,8 +1256,11 @@ impl<'a> HirToMirContext<'a> {
             self.type_table.get(formal_ty).map(|t| &t.kind),
             Some(TypeKind::TypeParameter { .. })
         );
-        // A `NullInt` hands over its Int sign-extended; null becomes 0.
+        // A `NullInt` hands over its null word, or its Int's word.
         if formal_is_param && self.builder.get_register_type(reg) == Some(IrType::NullInt) {
+            if crate::debug_flags::erased_words() {
+                return self.null_int_to_word(reg);
+            }
             return self.null_int_to_ir(reg, &IrType::I64);
         }
         if !formal_is_param || !matches!(self.builder.get_register_type(reg), Some(IrType::Ptr(_)))
@@ -2862,6 +2865,16 @@ impl<'a> HirToMirContext<'a> {
     /// reads null as 0, an erased i64 slot gets the Int sign-extended (null
     /// becomes 0 there, as before), and a pointer slot gets a Dynamic.
     /// Other targets take the register unchanged.
+    /// A `Null<Int>` as the word an erased slot holds: null is the null
+    /// word, an Int its Int word.
+    pub(crate) fn null_int_to_word(&mut self, reg: IrId) -> Option<IrId> {
+        let is_null = self.null_int_is_null(reg)?;
+        let int = self.builder.build_cast(reg, IrType::NullInt, IrType::I32)?;
+        let word = self.into_word(int)?;
+        let zero = self.builder.build_const(IrValue::I64(0))?;
+        self.builder.build_select(is_null, zero, word)
+    }
+
     pub(crate) fn null_int_to_ir(&mut self, reg: IrId, target: &IrType) -> Option<IrId> {
         let reg = self.to_null_int(reg)?;
         match target {

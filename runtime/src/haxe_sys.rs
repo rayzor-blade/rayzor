@@ -5180,6 +5180,8 @@ pub extern "C" fn haxe_intmap_keys_to_array(
     unsafe {
         let arr = alloc(Layout::new::<HaxeArray>()) as *mut HaxeArray;
         crate::haxe_array::haxe_array_new(arr, 8);
+        // Int slots, so a reader taking words reads each key as an Int.
+        crate::haxe_array::haxe_array_mark_slot_layout(arr, 3);
 
         if !map_ptr.is_null() {
             let map = &*map_ptr;

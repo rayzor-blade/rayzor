@@ -1006,6 +1006,15 @@ impl<'a> HirToMirContext<'a> {
                 *arg_reg = chosen;
                 continue;
             }
+            // A `NullInt` takes an erased slot as its null word, or as its Int's word.
+            if formal.is_none()
+                && crate::debug_flags::erased_words()
+                && self.builder.get_register_type(*arg_reg) == Some(IrType::NullInt)
+                && let Some(word) = self.null_int_to_word(*arg_reg)
+            {
+                *arg_reg = word;
+                continue;
+            }
             // A `NullInt` hands an erased slot its Int sign-extended (null is 0).
             if self.builder.get_register_type(*arg_reg) == Some(IrType::NullInt) {
                 let target = formal.clone().unwrap_or(IrType::I64);

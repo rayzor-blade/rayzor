@@ -2061,6 +2061,10 @@ register_symbol!(
     crate::reflect::haxe_reflect_has_field
 );
 register_symbol!("haxe_reflect_field", crate::reflect::haxe_reflect_field);
+register_symbol!(
+    "haxe_reflect_field_typed",
+    crate::reflect::haxe_reflect_field_typed
+);
 register_symbol!("haxe_dynamic_field", crate::reflect::haxe_dynamic_field);
 register_symbol!("haxe_unbox_if_tag", crate::type_system::haxe_unbox_if_tag);
 register_symbol!(
@@ -2326,6 +2330,22 @@ register_symbol!(
 register_symbol!(
     "rayzor_iter_value_next",
     crate::iter_handle::rayzor_iter_value_next
+);
+register_symbol!(
+    "rayzor_iter_value_next_int",
+    crate::iter_handle::rayzor_iter_value_next_int
+);
+register_symbol!(
+    "rayzor_iter_value_next_int64",
+    crate::iter_handle::rayzor_iter_value_next_int64
+);
+register_symbol!(
+    "rayzor_iter_value_next_float",
+    crate::iter_handle::rayzor_iter_value_next_float
+);
+register_symbol!(
+    "rayzor_iter_value_next_bool",
+    crate::iter_handle::rayzor_iter_value_next_bool
 );
 register_symbol!(
     "rayzor_exception_type_matches",

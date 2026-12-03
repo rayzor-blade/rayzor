@@ -793,7 +793,6 @@ impl<'a> HirToMirContext<'a> {
         let then_block = self.builder.create_block()?;
         let else_block = self.builder.create_block()?;
         let merge_block = self.builder.create_block()?;
-
         let cond_val = self.lower_expression(cond)?;
         let cond_val = self.truth_of(cond_val, cond.ty)?;
 
@@ -1191,6 +1190,44 @@ impl<'a> HirToMirContext<'a> {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Arms of different scalar types under an erased type parameter's
+        // result (a Bool beside an Int, as a refined GADT switch yields) share
+        // no representation, so each is encoded as a word before the merge.
+        if crate::debug_flags::erased_words()
+            && !then_terminated
+            && !else_terminated
+            && result_ty.is_some_and(|t| {
+                matches!(
+                    self.type_table
+                        .get(self.resolve_through_aliases(t))
+                        .map(|ty| &ty.kind),
+                    Some(TypeKind::TypeParameter { .. })
+                )
+            })
+            && let (Some(tv), Some(ev)) = (then_val, else_val)
+        {
+            let scalar = |ty: Option<IrType>| {
+                matches!(
+                    ty,
+                    Some(IrType::I32 | IrType::Bool | IrType::F64 | IrType::F32)
+                )
+            };
+            let (then_ir, else_ir) = (
+                self.builder.get_register_type(tv),
+                self.builder.get_register_type(ev),
+            );
+            if scalar(then_ir.clone()) && scalar(else_ir.clone()) && then_ir != else_ir {
+                self.builder.switch_to_block(then_end_block);
+                if let Some(word) = self.into_word(tv) {
+                    then_val = Some(word);
+                }
+                self.builder.switch_to_block(else_end_block);
+                if let Some(word) = self.into_word(ev) {
+                    else_val = Some(word);
                 }
             }
         }

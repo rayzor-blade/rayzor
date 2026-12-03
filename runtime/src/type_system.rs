@@ -2854,6 +2854,23 @@ unsafe extern "C" fn function_to_string(_value_ptr: *const u8) -> StringPtr {
 }
 
 unsafe extern "C" fn anon_object_to_string(value_ptr: *const u8) -> StringPtr {
+    // A structural type can be given any reference; only a handle from
+    // `rayzor_anon_new` is an object whose fields can be listed.
+    if !crate::anon_object::is_anon_handle(value_ptr as *mut u8) {
+        let text = match crate::iter_handle::handle_array_source(value_ptr as *mut u8) {
+            Some((array, true)) => haxe_std_string_ptr(array),
+            Some((array, false)) => crate::haxe_array::haxe_array_to_string(
+                array as *const crate::haxe_array::HaxeArray,
+            ),
+            None => haxe_std_string_ptr(value_ptr as *mut u8),
+        };
+        return unsafe {
+            StringPtr {
+                ptr: (*text).ptr,
+                len: (*text).len,
+            }
+        };
+    }
     let Some(_guard) = StringifyGuard::enter(value_ptr) else {
         return StringPtr {
             ptr: b"<...>".as_ptr(),
@@ -3807,6 +3824,11 @@ pub extern "C" fn haxe_box_int64_ptr(value: i64) -> *mut u8 {
     let payload =
         Box::into_raw(Box::new([type_id as i64, value >> 32, value as i32 as i64])) as *mut u8;
     haxe_box_reference_ptr(payload, type_id)
+}
+
+/// Whether `p` is a Dynamic box of an Int64.
+pub(crate) fn is_int64_box(p: *mut u8) -> bool {
+    dynamic_box_at(p).is_some_and(|d| d.type_id.0 == stable_class_type_id("haxe.___Int64"))
 }
 
 /// The integer a box holds: an Int, or an Int64 object.

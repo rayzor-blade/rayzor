@@ -3168,13 +3168,23 @@ impl<'a> AstLowering<'a> {
                     .and_then(|p| p.clone());
                 // With no expected signature, an unannotated parameter takes
                 // what its operator uses in the body imply, as Haxe would.
+                let unbound_hint = |slf: &Self, i: usize| {
+                    expected_params
+                        .as_ref()
+                        .and_then(|ps| ps.get(i))
+                        .is_none_or(|ty| slf.is_unbound_callee_parameter(*ty))
+                };
                 let inferred_params = match (&expected_params, &func.body) {
-                    (None, Some(body)) => {
+                    (hint, Some(body))
+                        if hint.is_none()
+                            || (0..func.params.len()).any(|i| unbound_hint(self, i)) =>
+                    {
                         let names: Vec<&str> = func
                             .params
                             .iter()
-                            .filter(|p| p.type_hint.is_none())
-                            .map(|p| p.name.as_str())
+                            .enumerate()
+                            .filter(|(i, p)| p.type_hint.is_none() && unbound_hint(self, *i))
+                            .map(|(_, p)| p.name.as_str())
                             .collect();
                         let mut out = BTreeMap::new();
                         self.apply_param_operator_uses(
@@ -3195,13 +3205,15 @@ impl<'a> AstLowering<'a> {
                 // Lower parameters - they will be automatically registered in the function scope
                 let mut parameters = Vec::new();
                 for (i, param) in func.params.iter().enumerate() {
+                    let key = self.context.intern_string(&param.name);
                     let expected_ty = expected_params
                         .as_ref()
                         .and_then(|ps| ps.get(i).copied())
-                        .or_else(|| {
-                            let key = self.context.intern_string(&param.name);
-                            inferred_params.get(&key).copied()
-                        });
+                        .filter(|ty| {
+                            !self.is_unbound_callee_parameter(*ty)
+                                || !inferred_params.contains_key(&key)
+                        })
+                        .or_else(|| inferred_params.get(&key).copied());
                     let param_result = if param.type_hint.is_none() && expected_ty.is_some() {
                         self.lower_function_param_with_type(param, expected_ty.unwrap())?
                     } else {
@@ -3263,11 +3275,18 @@ impl<'a> AstLowering<'a> {
                     .expected_lambda_params_stack
                     .last()
                     .and_then(|p| p.clone());
-                let inferred_params = if expected_params.is_none() {
+                let unbound_hint = |slf: &Self, i: usize| {
+                    expected_params
+                        .as_ref()
+                        .and_then(|ps| ps.get(i))
+                        .is_none_or(|ty| slf.is_unbound_callee_parameter(*ty))
+                };
+                let inferred_params = if (0..params.len()).any(|i| unbound_hint(self, i)) {
                     let names: Vec<&str> = params
                         .iter()
-                        .filter(|p| p.type_hint.is_none())
-                        .map(|p| p.name.as_str())
+                        .enumerate()
+                        .filter(|(i, p)| p.type_hint.is_none() && unbound_hint(self, *i))
+                        .map(|(_, p)| p.name.as_str())
                         .collect();
                     let mut out = BTreeMap::new();
                     self.apply_param_operator_uses(
@@ -3293,8 +3312,13 @@ impl<'a> AstLowering<'a> {
                     // then the body's operator uses, otherwise fall back to dynamic.
                     let param_type = if let Some(ref type_hint) = param.type_hint {
                         self.lower_type(type_hint)?
-                    } else if let Some(expected) =
-                        expected_params.as_ref().and_then(|ps| ps.get(i).copied())
+                    } else if let Some(expected) = expected_params
+                        .as_ref()
+                        .and_then(|ps| ps.get(i).copied())
+                        .filter(|ty| {
+                            !self.is_unbound_callee_parameter(*ty)
+                                || !inferred_params.contains_key(&param_interned)
+                        })
                     {
                         expected
                     } else if let Some(inferred) = inferred_params.get(&param_interned) {
@@ -4670,6 +4694,20 @@ impl<'a> AstLowering<'a> {
     /// as a hidden optional parameter and binds the declared name on entry,
     /// `var a:T = default; if (__opt_a != null) a = __opt_a;`, so the body
     /// sees `a` with its declared type.
+    /// Whether `ty` is a type parameter of a callee rather than of the code
+    /// being lowered: nothing in scope binds it yet, so it says nothing of
+    /// what a lambda parameter is.
+    fn is_unbound_callee_parameter(&self, ty: TypeId) -> bool {
+        matches!(
+            self.context.type_table.borrow().get(ty).map(|t| &t.kind),
+            Some(TypeKind::TypeParameter { .. })
+        ) && !self
+            .context
+            .type_parameter_stack
+            .iter()
+            .any(|scope| scope.values().any(|bound| *bound == ty))
+    }
+
     fn literal_with_entry_defaults(func: &parser::Function) -> Option<parser::Function> {
         let defaulted = |p: &parser::FunctionParam| {
             p.default_value

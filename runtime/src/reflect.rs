@@ -330,6 +330,28 @@ fn static_field_set(type_id: u32, field: *mut u8, value: *mut u8) {
     }
 }
 
+/// `haxe_reflect_field` of a value bound to a type parameter: the
+/// specialisation's `tag` says what a raw String or Array is, as neither
+/// carries a type of its own.
+#[unsafe(no_mangle)]
+pub extern "C" fn haxe_reflect_field_typed(obj: *mut u8, field: *mut u8, tag: i32) -> *mut u8 {
+    use crate::type_system::ValueTag;
+    let type_id = match ValueTag::from_i32(crate::erased_word::element_tag(tag)) {
+        Some(ValueTag::String) => TYPE_STRING,
+        Some(ValueTag::Array) => TYPE_ARRAY,
+        _ => return haxe_reflect_field(obj, field),
+    };
+    if obj.is_null() || builtin_box(obj).is_some() {
+        return haxe_reflect_field(obj, field);
+    }
+    let mut boxed = DynamicValue {
+        type_id,
+        pad: 0,
+        value_ptr: obj,
+    };
+    haxe_reflect_field((&mut boxed as *mut DynamicValue).cast(), field)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn haxe_reflect_field(obj: *mut u8, field: *mut u8) -> *mut u8 {
     // A scalar word has no fields.

@@ -34,6 +34,50 @@ unsafe fn call_closure(record: u64, args: &[i64]) -> i64 {
     }
 }
 
+/// What a structure's `next` closure returns, as its code gives it back: the
+/// handle's consumer reads a word, so each kind is encoded as one.
+#[derive(Clone, Copy)]
+enum NextKind {
+    Word,
+    Int,
+    Int64,
+    Float,
+    Bool,
+}
+
+/// Calls the closure `record` with no argument, reading its result as `R`.
+unsafe fn call_closure_as<R: Default>(record: u64) -> R {
+    if record < 0x1000 || record & 7 != 0 {
+        return R::default();
+    }
+    let code = unsafe { *(record as *const usize) };
+    let env = unsafe { *(record as *const usize).add(1) } as i64;
+    if code == 0 {
+        return R::default();
+    }
+    let f: extern "C" fn(i64) -> R = unsafe { std::mem::transmute(code) };
+    f(env)
+}
+
+/// The word a structure's `next` closure answers.
+unsafe fn next_word(record: u64, kind: NextKind) -> i64 {
+    unsafe {
+        match kind {
+            NextKind::Word => call_closure(record, &[]),
+            NextKind::Int => crate::erased_word::encode_int(call_closure_as::<i32>(record)) as i64,
+            NextKind::Int64 => {
+                crate::type_system::haxe_box_int64_ptr(call_closure_as::<i64>(record)) as i64
+            }
+            NextKind::Float => {
+                crate::erased_word::encode_float(call_closure_as::<f64>(record)) as i64
+            }
+            NextKind::Bool => {
+                crate::erased_word::encode_bool(call_closure_as::<u8>(record) != 0) as i64
+            }
+        }
+    }
+}
+
 /// Slot 40 of a handle: its object is a raw `HaxeArray`, or a Dynamic box
 /// holding one.
 pub(crate) const ITER_SOURCE_ARRAY: i64 = 1;
@@ -104,9 +148,7 @@ pub extern "C" fn rayzor_iter_value_has_next(it: i64) -> i32 {
     }
 }
 
-/// `next()` of the same iterator value.
-#[unsafe(no_mangle)]
-pub extern "C" fn rayzor_iter_value_next(it: i64) -> i64 {
+fn iter_value_next(it: i64, kind: NextKind) -> i64 {
     if it < 0x1000 {
         return 0;
     }
@@ -119,9 +161,39 @@ pub extern "C" fn rayzor_iter_value_next(it: i64) -> i64 {
         return 0;
     }
     match crate::anon_object::anon_raw_field(it as *mut u8, "next") {
-        Some(f) => unsafe { call_closure(f, &[]) },
+        Some(f) => unsafe { next_word(f, kind) },
         None => 0,
     }
+}
+
+/// `next()` of the same iterator value.
+#[unsafe(no_mangle)]
+pub extern "C" fn rayzor_iter_value_next(it: i64) -> i64 {
+    iter_value_next(it, NextKind::Word)
+}
+
+/// `next()` of an iterator value whose structure answers an Int.
+#[unsafe(no_mangle)]
+pub extern "C" fn rayzor_iter_value_next_int(it: i64) -> i64 {
+    iter_value_next(it, NextKind::Int)
+}
+
+/// `next()` of an iterator value whose structure answers an Int64.
+#[unsafe(no_mangle)]
+pub extern "C" fn rayzor_iter_value_next_int64(it: i64) -> i64 {
+    iter_value_next(it, NextKind::Int64)
+}
+
+/// `next()` of an iterator value whose structure answers a Float.
+#[unsafe(no_mangle)]
+pub extern "C" fn rayzor_iter_value_next_float(it: i64) -> i64 {
+    iter_value_next(it, NextKind::Float)
+}
+
+/// `next()` of an iterator value whose structure answers a Bool.
+#[unsafe(no_mangle)]
+pub extern "C" fn rayzor_iter_value_next_bool(it: i64) -> i64 {
+    iter_value_next(it, NextKind::Bool)
 }
 
 /// A class instance carries its type id in the first word; a structure's

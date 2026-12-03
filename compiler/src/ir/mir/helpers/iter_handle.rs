@@ -30,6 +30,7 @@
 //! collection's length field.
 
 use super::*;
+use crate::tast::core::AnonymousField;
 
 /// Marks an allocation as an iteration handle. Loops read it before trusting any
 /// other slot, so it must not collide with a plausible first word of anything
@@ -52,6 +53,30 @@ pub(crate) enum IterProtocol {
     Iterator,
 }
 
+/// What a structure's `next` closure answers, which fixes how the runtime
+/// hands its result to a consumer that reads words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IterElement {
+    Word,
+    Int,
+    Int64,
+    Float,
+    Bool,
+}
+
+impl IterElement {
+    /// The runtime entry that steps an iterator value of this element type.
+    fn next_entry(self) -> &'static str {
+        match self {
+            Self::Word => "rayzor_iter_value_next",
+            Self::Int => "rayzor_iter_value_next_int",
+            Self::Int64 => "rayzor_iter_value_next_int64",
+            Self::Float => "rayzor_iter_value_next_float",
+            Self::Bool => "rayzor_iter_value_next_bool",
+        }
+    }
+}
+
 /// How a concrete value supplies the protocol.
 #[derive(Debug, Clone)]
 pub(crate) enum IterSource {
@@ -62,6 +87,7 @@ pub(crate) enum IterSource {
     ClassIterable {
         class_sym: SymbolId,
         iterator_class: Option<SymbolId>,
+        element: IterElement,
     },
     /// A class that is itself an iterator.
     ClassIterator { class_sym: SymbolId },
@@ -83,9 +109,12 @@ pub(crate) enum IterSource {
     Dynamic,
     /// A structure `{ iterator: f }`: the runtime reads the closure. When `f`
     /// is declared to return a class, that class's methods step the result.
-    AnonIterable { iterator_class: Option<SymbolId> },
+    AnonIterable {
+        iterator_class: Option<SymbolId>,
+        element: IterElement,
+    },
     /// A structure `{ hasNext: f, next: f }`, stepped through its closures.
-    AnonIterator,
+    AnonIterator { element: IterElement },
 }
 
 impl<'a> HirToMirContext<'a> {
@@ -217,6 +246,9 @@ impl<'a> HirToMirContext<'a> {
                         return Some(IterSource::ClassIterable {
                             class_sym,
                             iterator_class: self.iterator_class_of(class_sym),
+                            element: self
+                                .iterator_method_type(class_sym)
+                                .map_or(IterElement::Word, |ty| self.iterable_element_of(ty)),
                         });
                     }
                     return None;
@@ -227,12 +259,15 @@ impl<'a> HirToMirContext<'a> {
                         fields.iter().any(|f| f.name == interned)
                     };
                     if has("hasNext") && has("next") {
-                        return Some(IterSource::AnonIterator);
+                        return Some(IterSource::AnonIterator {
+                            element: self.next_field_element(fields),
+                        });
                     }
                     let iterator_name = self.string_interner.intern("iterator");
                     if let Some(field) = fields.iter().find(|f| f.name == iterator_name) {
                         return Some(IterSource::AnonIterable {
                             iterator_class: self.returned_iterator_class(field.type_id),
+                            element: self.iterable_element_of(field.type_id),
                         });
                     }
                     return None;
@@ -292,6 +327,112 @@ impl<'a> HirToMirContext<'a> {
             Some(TypeKind::Enum { .. }) => None,
             _ => Some("haxe_objectmap_values_to_array"),
         }
+    }
+
+    /// The element a scalar type names, or `Word`.
+    fn iter_element_of(&self, ty: TypeId) -> IterElement {
+        let mut tid = ty;
+        for _ in 0..8 {
+            let Some(t) = self.type_table.get(tid) else {
+                break;
+            };
+            match &t.kind {
+                TypeKind::Int => return IterElement::Int,
+                TypeKind::Float => return IterElement::Float,
+                TypeKind::Bool => return IterElement::Bool,
+                TypeKind::TypeAlias { target_type, .. } => tid = *target_type,
+                TypeKind::Abstract {
+                    symbol_id,
+                    underlying,
+                    ..
+                } => {
+                    let named = self
+                        .symbol_table
+                        .get_symbol(*symbol_id)
+                        .and_then(|s| self.string_interner.get(s.name));
+                    if named == Some("Int64") {
+                        return IterElement::Int64;
+                    }
+                    match underlying {
+                        Some(u) => tid = *u,
+                        None => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        IterElement::Word
+    }
+
+    /// The element a structure's `next` field answers.
+    fn next_field_element(&self, fields: &[AnonymousField]) -> IterElement {
+        let next_name = self.string_interner.intern("next");
+        fields
+            .iter()
+            .find(|f| f.name == next_name)
+            .and_then(|f| match &self.type_table.get(f.type_id)?.kind {
+                TypeKind::Function { return_type, .. } => Some(self.iter_element_of(*return_type)),
+                _ => None,
+            })
+            .unwrap_or(IterElement::Word)
+    }
+
+    /// The element an `Iterable` field or method of function type `fn_ty`
+    /// hands out: the one its returned iterator steps through.
+    fn iterable_element_of(&self, fn_ty: TypeId) -> IterElement {
+        let Some(TypeKind::Function { return_type, .. }) =
+            self.type_table.get(fn_ty).map(|t| &t.kind)
+        else {
+            return IterElement::Word;
+        };
+        let mut tid = *return_type;
+        for _ in 0..8 {
+            let Some(t) = self.type_table.get(tid) else {
+                break;
+            };
+            match &t.kind {
+                TypeKind::Anonymous { fields } => return self.next_field_element(fields),
+                TypeKind::TypeAlias {
+                    target_type,
+                    type_args,
+                    ..
+                } => match type_args.first() {
+                    Some(arg) if self.iter_protocol_of(tid) == Some(IterProtocol::Iterator) => {
+                        return self.iter_element_of(*arg);
+                    }
+                    _ => tid = *target_type,
+                },
+                TypeKind::GenericInstance {
+                    base_type,
+                    type_args,
+                    ..
+                } => match type_args.first() {
+                    Some(arg)
+                        if self.iter_protocol_of(*base_type) == Some(IterProtocol::Iterator) =>
+                    {
+                        return self.iter_element_of(*arg);
+                    }
+                    _ => tid = *base_type,
+                },
+                _ => break,
+            }
+        }
+        IterElement::Word
+    }
+
+    /// The type of a class's `iterator()` method.
+    fn iterator_method_type(&self, class_sym: SymbolId) -> Option<TypeId> {
+        let iterator_name = self.string_interner.intern("iterator");
+        let method_sym = self
+            .class_method_symbols
+            .get(&(class_sym, iterator_name))
+            .copied()
+            .or_else(|| {
+                self.class_method_by_name
+                    .get(&(class_sym, iterator_name))
+                    .copied()
+            })?;
+        Some(self.symbol_table.get_symbol(method_sym)?.type_id)
     }
 
     /// The class a collection's `iterator()` returns, read off the method's own
@@ -527,6 +668,7 @@ impl<'a> HirToMirContext<'a> {
             IterSource::ClassIterable {
                 class_sym,
                 iterator_class,
+                element,
             } => match *iterator_class {
                 Some(it_class) => (
                     Some(self.iter_thunk_for_class(*class_sym, "iterator")?),
@@ -538,7 +680,7 @@ impl<'a> HirToMirContext<'a> {
                 None => (
                     Some(self.iter_thunk_for_class(*class_sym, "iterator")?),
                     self.iter_thunk_for_runtime("rayzor_iter_value_has_next", false, IrType::I32)?,
-                    self.iter_thunk_for_runtime("rayzor_iter_value_next", false, IrType::I64)?,
+                    self.iter_thunk_for_runtime(element.next_entry(), false, IrType::I64)?,
                 ),
             },
             IterSource::ClassIterator { class_sym } => (
@@ -557,7 +699,10 @@ impl<'a> HirToMirContext<'a> {
                 let nx = self.iter_thunk_for_runtime(&next.clone(), *next_is_mir, IrType::I64)?;
                 (None, hn, nx)
             }
-            IterSource::AnonIterable { iterator_class } => {
+            IterSource::AnonIterable {
+                iterator_class,
+                element,
+            } => {
                 let make = self.iter_thunk_for_runtime(
                     "rayzor_anon_iterable_iterator",
                     false,
@@ -577,15 +722,15 @@ impl<'a> HirToMirContext<'a> {
                             false,
                             IrType::I32,
                         )?,
-                        self.iter_thunk_for_runtime("rayzor_iter_value_next", false, IrType::I64)?,
+                        self.iter_thunk_for_runtime(element.next_entry(), false, IrType::I64)?,
                     ),
                 };
                 (Some(make), has_next, next)
             }
-            IterSource::AnonIterator => (
+            IterSource::AnonIterator { element } => (
                 None,
                 self.iter_thunk_for_runtime("rayzor_iter_value_has_next", false, IrType::I32)?,
-                self.iter_thunk_for_runtime("rayzor_iter_value_next", false, IrType::I64)?,
+                self.iter_thunk_for_runtime(element.next_entry(), false, IrType::I64)?,
             ),
             IterSource::Dynamic => return self.build_iter_handle_from_dynamic(obj_reg),
         };

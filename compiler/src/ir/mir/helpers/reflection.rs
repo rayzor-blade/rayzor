@@ -165,6 +165,19 @@ impl<'a> HirToMirContext<'a> {
         field: SymbolId,
         field_ty: TypeId,
     ) -> Option<IrId> {
+        self.raw_anon_reflect_field_read_in(obj, field, field_ty, None)
+    }
+
+    /// As `raw_anon_reflect_field_read`, for a receiver typed by the type
+    /// parameter `receiver_param`: a specialisation tells the runtime what
+    /// the raw value is, which a String or an Array cannot say itself.
+    pub(crate) fn raw_anon_reflect_field_read_in(
+        &mut self,
+        obj: IrId,
+        field: SymbolId,
+        field_ty: TypeId,
+        receiver_param: Option<String>,
+    ) -> Option<IrId> {
         let field_name_str = self
             .symbol_table
             .get_symbol(field)
@@ -175,16 +188,36 @@ impl<'a> HirToMirContext<'a> {
 
         self.dynamic_member_names.insert(field_name_str.clone());
         let field_name_reg = self.builder.build_const(IrValue::String(field_name_str))?;
-        let reflect_field_id = self.get_or_register_extern_function(
-            "haxe_reflect_field",
-            vec![ptr_u8.clone(), ptr_u8.clone()],
-            ptr_u8.clone(),
-        );
-        let dynamic_result = self.builder.build_call_direct(
-            reflect_field_id,
-            vec![obj, field_name_reg],
-            ptr_u8.clone(),
-        )?;
+        let dynamic_result = match receiver_param {
+            Some(param) => {
+                let tag = self.builder.build_const(IrValue::I32(0))?;
+                if let Some(func) = self.builder.current_function_mut() {
+                    func.type_param_tag_fixups.push((tag, param));
+                }
+                let reflect_field_id = self.get_or_register_extern_function(
+                    "haxe_reflect_field_typed",
+                    vec![ptr_u8.clone(), ptr_u8.clone(), IrType::I32],
+                    ptr_u8.clone(),
+                );
+                self.builder.build_call_direct(
+                    reflect_field_id,
+                    vec![obj, field_name_reg, tag],
+                    ptr_u8.clone(),
+                )?
+            }
+            None => {
+                let reflect_field_id = self.get_or_register_extern_function(
+                    "haxe_reflect_field",
+                    vec![ptr_u8.clone(), ptr_u8.clone()],
+                    ptr_u8.clone(),
+                );
+                self.builder.build_call_direct(
+                    reflect_field_id,
+                    vec![obj, field_name_reg],
+                    ptr_u8.clone(),
+                )?
+            }
+        };
 
         // Unbox based on field_ty; an abstract by the type it stores.
         let type_table = self.type_table;
