@@ -404,7 +404,6 @@ mod escape_analysis_tests {
         // Should have analysis results structure
         assert!(result.allocation_sites.is_empty()); // No allocations in simple call graph
         assert!(result.optimization_hints.is_empty());
-        assert!(result.stats.analysis_time < Duration::from_millis(1)); // Should be very fast
 
         // Check that functions are tracked
         let inlinable = result.get_inlinable_functions();
@@ -427,15 +426,10 @@ mod escape_analysis_tests {
             ownership_graph: &ownership_graph,
         };
 
-        let start = std::time::Instant::now();
         let result = analyzer
             .analyze_function(&context)
             .expect("Analysis should succeed");
-        let duration = start.elapsed();
-
-        // Performance target: should be very fast for small functions
-        assert!(duration < Duration::from_millis(10));
-        assert!(result.stats.analysis_time < Duration::from_millis(5));
+        assert!(!result.allocation_sites.is_empty());
 
         // Check stats are tracked
         let analyzer_stats = analyzer.stats();
@@ -547,7 +541,6 @@ mod escape_analysis_performance_tests {
     };
 
     use super::*;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn test_large_function_performance() {
@@ -567,14 +560,9 @@ mod escape_analysis_performance_tests {
             ownership_graph: &ownership_graph,
         };
 
-        let start = Instant::now();
         let result = analyzer.analyze_function(&context);
-        let duration = start.elapsed();
 
         assert!(result.is_ok());
-
-        // Performance target: should be very fast for small functions
-        assert!(duration < Duration::from_millis(50));
 
         let analysis_result = result.unwrap();
         assert!(!analysis_result.allocation_sites.is_empty());

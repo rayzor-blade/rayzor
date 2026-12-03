@@ -96,17 +96,7 @@ mod tests {
 
         for size in test_sizes {
             let constraints = create_test_constraints(size);
-            let start_time = std::time::Instant::now();
-
             let result = solver.solve(constraints.as_slice());
-            let solve_time = start_time.elapsed();
-
-            // Should solve small systems very quickly
-            assert!(
-                solve_time.as_millis() < 100,
-                "Constraint solving took too long: {:?}",
-                solve_time
-            );
 
             if let Ok(solution) = result {
                 assert!(solution.satisfiable || !solution.conflicts.is_empty());

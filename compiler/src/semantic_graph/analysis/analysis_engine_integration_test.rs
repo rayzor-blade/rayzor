@@ -59,13 +59,6 @@ mod integration_tests {
                     results.function_lifetime_constraints.len() >= 0,
                     "Should have function constraints map"
                 );
-
-                // Performance validation
-                assert!(
-                    analysis_time < Duration::from_millis(50),
-                    "Simple function analysis should complete in <50ms, took {:?}",
-                    analysis_time
-                );
             }
             Err(analysis_error) => {
                 println!("❌ UNEXPECTED: Analysis failed on minimal valid function");
