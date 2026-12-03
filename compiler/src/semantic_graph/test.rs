@@ -731,20 +731,21 @@ mod performance_tests {
             }
         }
 
-        let nested_stmt = create_nested_if(10); // 10 levels deep
+        const DEPTH: usize = 10;
+        let nested_stmt = create_nested_if(DEPTH);
         let function = create_test_function(vec![nested_stmt]);
 
-        let start = Instant::now();
         let cfg = builder.build_function(&function).unwrap();
-        let duration = start.elapsed();
-
-        // Should handle deep nesting efficiently
-        assert!(duration.as_millis() < 50);
         assert!(cfg.validate_with_options(false).is_ok());
 
-        // Should create many blocks for nested structure
+        // Both branches of every `if` are expanded, so the body holds
+        // 2^DEPTH leaf statements. The CFG must stay linear in that size.
+        let leaves = 1usize << DEPTH;
         let stats = cfg.statistics();
-        assert!(stats.block_count > 20); // Lots of branching
+        assert_eq!(stats.statement_count, leaves);
+        assert!(stats.block_count > 20);
+        assert!(stats.block_count <= 4 * leaves);
+        assert!(stats.edge_count <= 5 * leaves);
     }
 }
 
