@@ -1072,6 +1072,8 @@ impl<'a> AstLowering<'a> {
                 .symbol_table
                 .lookup_symbol(ScopeId::first(), name_interned)
                 .filter(|symbol| self.may_target(symbol.id))
+                // An enum constructor or a function of the same name is not the type.
+                .filter(|symbol| symbol.kind.is_type())
                 .filter(|symbol| {
                     // Only a path through a package (`b.Label`) names its owner;
                     // one through an imported module (`Hv.HCol`) does not.
