@@ -227,6 +227,7 @@ fn load_project(root: &Path, explicit_hxml: Option<&str>) -> Settings {
                     .push(value.map_or(name.clone(), |value| format!("{name}={value}")));
             }
         }
+        settings.macros.extend(project.initialization_macros());
         resolve_packages(
             &mut settings,
             project,
@@ -576,6 +577,25 @@ mod tests {
                 .any(|define| define == "hl")
         );
         assert!(!settings.options.hxml_target_missing);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manifest_initialization_macros_follow_the_hxml_ones() {
+        let root =
+            std::env::temp_dir().join(format!("rayzor-manifest-macros-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("rayzor.toml"),
+            "[project]\nname = 'macros'\nhxml = 'build.hxml'\n[build]\nmacros = ['p.Init.register()', 'p.Init.again()']\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("build.hxml"), "--macro p.Init.first()\n").unwrap();
+        let settings = super::load(&root, None).remove(0);
+        assert_eq!(
+            settings.macros,
+            ["p.Init.first()", "p.Init.register()", "p.Init.again()"]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
