@@ -428,9 +428,12 @@ impl LspContext {
                 && session.can_extend(&filename)
         });
         let reused = reusable.is_some();
-        if reusable
-            .is_none_or(|index| !self.sessions[index].unit.borrow().has_typed_file(&filename))
-            && let Some(input_hash) = self.editor_cache.fingerprint(uri, &self.open_files)
+        if reusable.is_none_or(|index| {
+            !self.sessions[index]
+                .unit
+                .borrow()
+                .has_full_typed_file(&filename)
+        }) && let Some(input_hash) = self.editor_cache.fingerprint(uri, &self.open_files)
             && let Ok(Some(snapshot)) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     crate::local_preview::infer(
@@ -505,10 +508,10 @@ impl LspContext {
         let initialization_errors = session.initialization_errors.clone();
         // A source reached as an import already has its types and reference
         // identities in this graph. Index it without compiling its body again.
-        let already_typed = !stale && unit.has_typed_file(&filename);
+        let already_typed = !stale && unit.has_full_typed_file(&filename);
         let lowered = if already_typed {
             Ok(Vec::new())
-        } else if stale {
+        } else if stale || unit.has_typed_file(&filename) {
             unit.relower_editor_entry(&filename, source)
         } else {
             unit.set_editor_entry(&filename);
@@ -717,6 +720,7 @@ impl LspContext {
             user_defines: settings.defines.clone(),
             continue_after_macro_errors: true,
             typecheck_only: true,
+            import_declarations: true,
             source_overrides: std::sync::Arc::new(
                 self.open_files
                     .iter()
@@ -2547,10 +2551,11 @@ mod cache_tests {
     }
     #[test]
     fn opening_an_import_through_its_canonical_path_reuses_its_source_identity() {
+        // The method's type is inferred from its body, so the import keeps the body.
         let workspace = Workspace::new(&[
             (
                 "Shared.hx",
-                "class Shared { public static function value():Int return 1; }",
+                "class Shared { public static function value() return 1; }",
             ),
             (
                 "Main.hx",
@@ -2571,6 +2576,34 @@ mod cache_tests {
         let hover = context.hover_info(&shared, 1, 8).unwrap();
         assert!(hover.contains("class Shared"), "{hover}");
         assert!(!context.document_symbols(&shared).unwrap().is_empty());
+    }
+
+    #[test]
+    fn opening_a_declaration_import_types_its_bodies_once() {
+        let workspace = Workspace::new(&[
+            (
+                "Shared.hx",
+                "class Shared { public static function value():Int return 1; }",
+            ),
+            (
+                "Main.hx",
+                "class Main { static function main() trace(Shared.value()); }",
+            ),
+        ]);
+        let mut context = workspace.context();
+        let main = workspace.compile(&mut context, "Main.hx", None);
+        let graph = context.analyses[&main].unit.clone();
+        let path = workspace.0.join("Shared.hx");
+        let path = path.to_str().unwrap();
+        assert!(graph.borrow().has_typed_file(path));
+        assert!(!graph.borrow().has_full_typed_file(path));
+        let shared = workspace.compile(&mut context, "Shared.hx", None);
+        assert!(Rc::ptr_eq(&graph, &context.analyses[&shared].unit));
+        assert!(graph.borrow().has_full_typed_file(path));
+        assert_eq!(graph.borrow().user_files.len(), 2);
+        let again = workspace.compile(&mut context, "Shared.hx", None);
+        assert_eq!(again, shared);
+        assert_eq!(graph.borrow().user_files.len(), 2);
     }
 
     #[test]

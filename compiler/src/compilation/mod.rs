@@ -405,6 +405,8 @@ pub struct CompilationUnit {
     /// Entry and settled import attempts in a source-validated editor graph.
     editor_entry: Option<PathBuf>,
     settled_editor_imports: BTreeSet<PathBuf>,
+    /// Imports lowered from their declarations alone, which bodies are missing from.
+    declaration_imports: BTreeSet<PathBuf>,
 
     /// Internal compilation pipeline (delegates to HaxeCompilationPipeline)
     pipeline: HaxeCompilationPipeline,
@@ -675,6 +677,11 @@ pub struct CompilationConfig {
     /// read the typed program only.
     pub typecheck_only: bool,
 
+    /// Analyse imports by their declarations: a method with a declared return
+    /// type loses its body, and the modules only such bodies name stay
+    /// unloaded. For editors; the program is not built.
+    pub import_declarations: bool,
+
     /// Extra preprocessor defines (e.g., "wasm" for WASM target builds).
     /// Added to the default set ("rayzor", "sys").
     pub extra_defines: Vec<String>,
@@ -787,6 +794,7 @@ impl CompilationUnit {
             compiled_files: BTreeMap::new(),
             editor_entry: None,
             settled_editor_imports: BTreeSet::new(),
+            declaration_imports: BTreeSet::new(),
             pipeline,
             mir_modules: Vec::new(),
             import_mir_modules: Vec::new(),
@@ -1579,6 +1587,51 @@ mod tests {
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             let made = "package lib; class Made { public var owner:Built; public function new() {} public function one():Int return 1; }";
             assert!(build_macro_naming_a_module(made, "cycle") >= 1);
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_declaration_import_is_typed_again_when_it_becomes_the_entry() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-declaration-imports-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            let helper_source = "package lib; class Helper { public static function size():Int { return Hidden.count; } }";
+            std::fs::write(root.join("lib/Helper.hx"), helper_source).unwrap();
+            std::fs::write(
+                root.join("lib/Hidden.hx"),
+                "package lib; class Hidden { public static var count:Int = 3; }",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig {
+                typecheck_only: true,
+                import_declarations: true,
+                ..Default::default()
+            });
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "import lib.Helper; class Main { static function main() Helper.size(); }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            unit.lower_to_tast().expect("the program compiles");
+            let helper = root.join("lib/Helper.hx");
+            let helper = helper.to_str().unwrap();
+            let hidden = root.join("lib/Hidden.hx");
+            assert!(unit.has_typed_file(helper));
+            assert!(!unit.has_full_typed_file(helper));
+            assert!(
+                !unit.has_typed_file(hidden.to_str().unwrap()),
+                "a module only a dropped body names stays unloaded"
+            );
+            unit.relower_editor_entry(helper, helper_source)
+                .expect("the entry types");
+            assert!(unit.has_full_typed_file(helper));
+            std::fs::remove_dir_all(&root).unwrap();
         });
         test.expect("test thread").join().expect("test body");
     }

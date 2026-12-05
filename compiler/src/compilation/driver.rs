@@ -56,6 +56,15 @@ impl CompilationUnit {
             .contains_key(&source_file_identity(filename))
     }
 
+    /// Whether this graph holds the file lowered with its bodies, which a file
+    /// reached as a declaration-only import is not.
+    pub fn has_full_typed_file(&self, filename: &str) -> bool {
+        self.has_typed_file(filename)
+            && !self
+                .declaration_imports
+                .contains(&source_file_identity(filename))
+    }
+
     /// Select the page of a persistent editor graph. Callers must start a
     /// new unit when any source or compiler setting in that graph changes.
     pub fn set_editor_entry(&mut self, filename: &str) {
@@ -122,6 +131,7 @@ impl CompilationUnit {
             }]
         })?;
         self.compiled_files.remove(&identity);
+        self.declaration_imports.remove(&identity);
         match self
             .user_files
             .iter_mut()

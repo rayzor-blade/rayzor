@@ -897,12 +897,12 @@ impl CompilationUnit {
                 Ok(mut ast) => {
                     crate::tast::ast_lowering::module_statics::desugar(&mut ast);
                     crate::tast::ast_lowering::coroutines::desugar(&mut ast);
-                    if self.editor_preview
+                    if let Some(view) = self.import_view(&filename)
                         && !self.user_files.iter().any(|file| {
                             source_file_identity(&file.filename) == source_file_identity(&filename)
                         })
                     {
-                        super::editor_preview::signatures(&mut ast);
+                        let _ = view(&mut ast);
                     }
                     // Indexed here, before anything lowers: a base class needs
                     // to know which of its methods a later file overrides.
@@ -1475,11 +1475,13 @@ impl CompilationUnit {
         let t_compile_call = profile_timer(self.config.profile_typecheck);
         let resource_offers = self.macro_resources.lock().unwrap().inserts();
         let mut requested = BTreeSet::new();
+        let view = self.import_view(&filename).filter(|_| !is_user_file);
+        let mut reduced = false;
         let compile_outcome = loop {
-            let attempt = if self.editor_preview && !is_user_file {
+            let attempt = if let Some(view) = view {
                 match self.parse_file(&filename, source) {
                     Ok(mut file) => {
-                        super::editor_preview::signatures(&mut file);
+                        reduced |= view(&mut file);
                         self.static_sig_index.borrow_mut().index_file(&file);
                         self.compile_ast_with_shared_state(
                             &filename,
@@ -1536,6 +1538,10 @@ impl CompilationUnit {
         );
         match compile_outcome {
             Ok(typed_file) => {
+                if reduced && !self.editor_preview {
+                    self.declaration_imports
+                        .insert(source_file_identity(&filename));
+                }
                 self.failed_attempts.remove(&filename);
                 if self.config.profile_typecheck {
                     self.typecheck_timings.import_fresh_compiles += 1;

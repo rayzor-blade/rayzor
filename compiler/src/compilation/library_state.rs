@@ -432,6 +432,7 @@ impl CompilationUnit {
             saved_blades: _,
             editor_entry: _,
             settled_editor_imports: _,
+            declaration_imports: _,
             pipeline: _,
             failed_attempts: _,
             last_import_errors: _,
