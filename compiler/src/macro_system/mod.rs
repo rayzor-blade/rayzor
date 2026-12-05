@@ -74,6 +74,7 @@ mod filesystem;
 pub(crate) mod generic_build;
 pub mod interpreter;
 pub mod printer;
+pub mod profile;
 pub mod registry;
 pub mod reification;
 mod strings;

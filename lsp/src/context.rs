@@ -658,6 +658,9 @@ impl LspContext {
         }
         if profiling && !already_typed {
             eprintln!("lsp-typecheck: {:?}", unit.typecheck_timings());
+            if let Some(report) = compiler::macro_system::profile::take_report(40) {
+                eprint!("{report}");
+            }
         }
         session.indexes.insert(uri.to_string(), index.clone());
         drop(unit);

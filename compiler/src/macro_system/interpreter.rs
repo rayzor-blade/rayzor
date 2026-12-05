@@ -2148,6 +2148,7 @@ impl MacroInterpreter {
         if super::budget::exhausted() {
             return Err(MacroError::TimeBudgetExceeded { location });
         }
+        let _profile = super::profile::enter(&func.name);
         if let Some((owner, method)) = &func.static_target {
             let found = match self.try_static_call(owner, method, &args, location)? {
                 Some(value) => Some(value),
@@ -2330,6 +2331,7 @@ impl MacroInterpreter {
         if super::budget::exhausted() {
             return Err(MacroError::TimeBudgetExceeded { location });
         }
+        let _profile = super::profile::enter(&method.name);
         self.call_depth += 1;
         if self.call_depth > self.max_call_depth {
             self.call_depth -= 1;
@@ -2382,7 +2384,7 @@ impl MacroInterpreter {
                 source_file: class.source_file.clone(),
             });
         let prepared = Arc::new(PreparedMethod {
-            name: format!("{}.<method>", method.owner),
+            name: format!("{}.{}", method.owner, method.name),
             class,
             params: method
                 .params
