@@ -1357,6 +1357,61 @@ impl CompilationUnit {
         Ok(())
     }
 
+    /// The imports whose builds were left unrun for a class `names` names,
+    /// by qualified name, or with `loose` by the name alone.
+    fn unbuilt_imports(&self, names: &[String], loose: bool) -> Vec<PathBuf> {
+        let short = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
+        self.lazy_builds
+            .iter()
+            .filter(|(_, classes)| {
+                classes.iter().any(|class| {
+                    names
+                        .iter()
+                        .any(|name| name == class || (loose && short(name) == short(class)))
+                })
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Runs the builds that imports left unrun for the classes `names` names.
+    /// Whether any ran: the file that needed them compiles again.
+    pub(crate) fn demand_builds(&mut self, names: &[String], loose: bool) -> bool {
+        let files = self.unbuilt_imports(names, loose);
+        if files.is_empty() {
+            return false;
+        }
+        self.build_unbuilt_imports(&files);
+        true
+    }
+
+    fn build_unbuilt_imports(&mut self, files: &[PathBuf]) {
+        for identity in files {
+            self.demanded_builds.insert(identity.clone());
+            self.lazy_builds.remove(identity);
+            self.compiled_files.remove(identity);
+            self.settled_editor_imports.remove(identity);
+            let filename = identity.to_string_lossy().to_string();
+            let Ok(source) = self.read_source(identity) else {
+                continue;
+            };
+            let dependencies = self
+                .parse_file(&filename, &source)
+                .map(|ast| Self::extract_all_dependencies(&ast))
+                .unwrap_or_default();
+            // The retry types over the symbols the first compile declared.
+            let retried = self.failed_attempts.insert(filename.clone());
+            let name = Path::new(&filename)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_default();
+            self.try_compile_import(&name, identity, &source, dependencies);
+            if retried {
+                self.failed_attempts.remove(&filename);
+            }
+        }
+    }
+
     /// Try to compile a single import file. Returns true on success, false on failure.
     pub(crate) fn try_compile_import(
         &mut self,
@@ -1406,7 +1461,10 @@ impl CompilationUnit {
             .user_files
             .iter()
             .any(|file| source_file_identity(&file.filename) == identity);
-        let cache_hit = if self.config.enable_cache && !is_user_file {
+        let cache_hit = if self.config.enable_cache
+            && !is_user_file
+            && !self.demanded_builds.contains(&identity)
+        {
             let t_cache_load = profile_timer(self.config.profile_typecheck);
             let hit = self.try_load_import_from_cache(&filename, source);
             add_profile_ms(
@@ -1516,8 +1574,16 @@ impl CompilationUnit {
                         && requested.insert(name.clone())
                 })
                 .collect();
-            if introduced.is_empty() {
+            let unresolved: Vec<String> = errors
+                .iter()
+                .filter_map(|error| Self::extract_unresolved_type_from_error(&error.message))
+                .collect();
+            let demanded = !unresolved.is_empty() && self.demand_builds(&unresolved, false);
+            if introduced.is_empty() && !demanded {
                 break attempt;
+            }
+            if introduced.is_empty() {
+                continue;
             }
             // Discovery may visit this importer before the new dependency.
             for name in &introduced {
@@ -1568,7 +1634,8 @@ impl CompilationUnit {
                 // Move the MIR from mir_modules to import_mir_modules.
                 // A module whose expansion offered a resource must run its
                 // macros again next time, so it is not cached.
-                let cacheable = self.macro_resources.lock().unwrap().inserts() == resource_offers;
+                let cacheable = self.macro_resources.lock().unwrap().inserts() == resource_offers
+                    && !self.lazy_builds.contains_key(&identity);
                 if let Some(mir_arc) = self.mir_modules.pop() {
                     // Save to BLADE cache before renumbering
                     if self.config.enable_cache && cacheable {

@@ -59,10 +59,10 @@ impl CompilationUnit {
     /// Whether this graph holds the file lowered with its bodies, which a file
     /// reached as a declaration-only import is not.
     pub fn has_full_typed_file(&self, filename: &str) -> bool {
+        let identity = source_file_identity(filename);
         self.has_typed_file(filename)
-            && !self
-                .declaration_imports
-                .contains(&source_file_identity(filename))
+            && !self.declaration_imports.contains(&identity)
+            && !self.lazy_builds.contains_key(&identity)
     }
 
     /// Select the page of a persistent editor graph. Callers must start a
@@ -132,6 +132,7 @@ impl CompilationUnit {
         })?;
         self.compiled_files.remove(&identity);
         self.declaration_imports.remove(&identity);
+        self.lazy_builds.remove(&identity);
         match self
             .user_files
             .iter_mut()
@@ -509,30 +510,44 @@ impl CompilationUnit {
             let lock = |s: &crate::macro_system::class_registry::MacroStatics| {
                 s.lock().map(|m| m.clone()).unwrap_or_default()
             };
-            let before = match &replay {
-                Some((before, _)) => {
-                    if let Ok(mut statics) = self.macro_statics.lock() {
-                        *statics = before.clone();
-                    }
-                    before.clone()
+            let before = lock(&self.macro_statics);
+            // A retried file starts from the state its first expansion started
+            // from, in the entries that expansion changed alone: what other
+            // modules left in the meantime stays.
+            if let Some((undo, redo)) = &replay
+                && let Ok(mut statics) = self.macro_statics.lock()
+            {
+                for key in redo.keys() {
+                    match undo.get(key) {
+                        Some(value) => statics.insert(key.clone(), value.clone()),
+                        None => statics.remove(key),
+                    };
                 }
-                None => lock(&self.macro_statics),
-            };
+            }
             let (mut expansion, kept_expander) = crate::macro_system::expander::expand_macros_keep(
                 ast_file.clone(),
                 class_registry,
                 macro_registry,
             );
             match replay {
-                Some((_, after)) => {
+                Some((_, redo)) => {
                     if let Ok(mut statics) = self.macro_statics.lock() {
-                        *statics = after;
+                        statics.extend(redo);
                     }
                     expansion.hooks.clear();
                 }
                 None => {
                     let after = lock(&self.macro_statics);
-                    self.macro_state_by_file.insert(file_key, (before, after));
+                    let redo: BTreeMap<_, _> = after
+                        .iter()
+                        .filter(|(key, value)| before.get(*key) != Some(*value))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
+                    let undo: BTreeMap<_, _> = redo
+                        .keys()
+                        .filter_map(|key| Some((key.clone(), before.get(key)?.clone())))
+                        .collect();
+                    self.macro_state_by_file.insert(file_key, (undo, redo));
                 }
             }
             deferred_macro_calls = expansion.deferred.clone();
@@ -790,6 +805,14 @@ impl CompilationUnit {
         // Only the import loop passes skip_stdlib_merge, and it retries.
         lowering.retryable_import = retryable_import;
         lowering.user_file = user_file;
+        lowering.lazy_builds = self.config.lazy_import_builds
+            && !user_file
+            && !self
+                .user_files
+                .iter()
+                .any(|file| source_file_identity(&file.filename) == identity)
+            && !self.demanded_builds.contains(&identity);
+        lowering.unbuilt_classes = self.lazy_builds.values().flatten().cloned().collect();
 
         // CompilationUnit manages stdlib loading itself via load_stdlib() and the
         // later stdlib MIR merge. Re-loading the stdlib inside AstLowering causes
@@ -849,6 +872,7 @@ impl CompilationUnit {
             });
         }
         let partial = lowering.partial_typed_file.take();
+        let skipped_builds = std::mem::take(&mut lowering.skipped_builds);
         if !lowering.editor_macro_diagnostics.is_empty() {
             self.file_macro_diagnostics
                 .entry(identity.clone())
@@ -918,6 +942,11 @@ impl CompilationUnit {
         // warnings these are not gated by `emit_safety_warnings`. (Last use of
         // `lowering` so its &mut borrow ends before the diagnostics push.)
         let array_warnings = lowering.take_empty_array_warnings();
+        if skipped_builds.is_empty() {
+            self.lazy_builds.remove(&identity);
+        } else {
+            self.lazy_builds.insert(identity.clone(), skipped_builds);
+        }
         self.dedupe_macro_expansions();
         if let Some(partial) = &partial {
             self.record_source_symbols(partial, filename, source);
@@ -1769,6 +1798,39 @@ impl CompilationUnit {
         }
     }
 
+    /// The classes whose builds wait that `file`'s typed tree refers to.
+    fn unbuilt_classes_used_by(&self, file: &TypedFile, filename: &str) -> Vec<String> {
+        if self.lazy_builds.is_empty() {
+            return Vec::new();
+        }
+        let Some(source) = self.file_source_by_filename.get(filename) else {
+            return Vec::new();
+        };
+        let unbuilt: BTreeSet<&String> = self.lazy_builds.values().flatten().collect();
+        let references = crate::tast::references::collect_references(
+            file,
+            source,
+            &self.symbol_table,
+            &self.string_interner,
+            &self.type_table.borrow(),
+        );
+        references
+            .iter()
+            .filter_map(|reference| {
+                let symbol = self.symbol_table.get_symbol(reference.symbol)?;
+                self.string_interner.get(symbol.qualified_name?)
+            })
+            .filter_map(|name| {
+                unbuilt
+                    .iter()
+                    .find(|class| name == class.as_str() || name.starts_with(&format!("{class}.")))
+                    .map(|class| (*class).clone())
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub(crate) fn compile_user_ast_collecting_errors(
         &mut self,
         ast_file: &parser::HaxeFile,
@@ -1776,15 +1838,50 @@ impl CompilationUnit {
         all_errors: &mut Vec<CompilationError>,
     ) {
         let mut requested = BTreeSet::new();
+        // A class the file names is built before the file is typed.
+        if !self.lazy_builds.is_empty() {
+            let named: Vec<String> = Self::extract_all_dependencies(ast_file)
+                .into_iter()
+                .map(|name| {
+                    name.strip_prefix("new:")
+                        .or_else(|| name.strip_prefix("ext:"))
+                        .map(str::to_string)
+                        .unwrap_or(name)
+                })
+                .collect();
+            self.demand_builds(&named, true);
+        }
         loop {
             let errors = match self.compile_pre_parsed_file(ast_file) {
                 Ok(file) => {
+                    // Code a macro wrote can name a class whose build waits.
+                    let used = self.unbuilt_classes_used_by(&file, &ast_file.filename);
+                    if self.demand_builds(&used, false) {
+                        let filename = ast_file.filename.clone();
+                        self.compiled_files.remove(&source_file_identity(&filename));
+                        let retried = self.failed_attempts.insert(filename.clone());
+                        let again = self.compile_pre_parsed_file(ast_file);
+                        if retried {
+                            self.failed_attempts.remove(&filename);
+                        }
+                        match again {
+                            Ok(file) => {
+                                all_typed_files.push(file);
+                                return;
+                            }
+                            Err(errors) => {
+                                all_errors.extend(errors);
+                                return;
+                            }
+                        }
+                    }
                     all_typed_files.push(file);
                     return;
                 }
                 Err(errors) => errors,
             };
             let mut modules = Vec::new();
+            let mut named = Vec::new();
             for error in &errors {
                 if !(error.message.contains("Unresolved type")
                     || error.message.contains("UnresolvedType")
@@ -1795,12 +1892,18 @@ impl CompilationUnit {
                 let Some(name) = self.extract_type_name_from_error(&error.message) else {
                     continue;
                 };
+                named.push(name.clone());
                 if self.failed_type_loads.contains(&name) || !requested.insert(name.clone()) {
                     continue;
                 }
                 modules.push(name);
             }
+            // A class loaded since, with its build left unrun, is asked for again.
+            let demanded = self.demand_builds(&named, false);
             if modules.is_empty() {
+                if demanded {
+                    continue;
+                }
                 all_errors.extend(errors);
                 return;
             }

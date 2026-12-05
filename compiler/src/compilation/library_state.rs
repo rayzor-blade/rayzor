@@ -433,6 +433,8 @@ impl CompilationUnit {
             editor_entry: _,
             settled_editor_imports: _,
             declaration_imports: _,
+            lazy_builds: _,
+            demanded_builds: _,
             pipeline: _,
             failed_attempts: _,
             last_import_errors: _,

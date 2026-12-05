@@ -37,6 +37,7 @@ impl Default for CompilationConfig {
             continue_after_macro_errors: false,
             typecheck_only: false,
             import_declarations: false,
+            lazy_import_builds: false,
             use_library_state: false,
             source_overrides: Default::default(),
             extra_defines: Vec::new(),

@@ -174,6 +174,30 @@ impl AstLowering<'_> {
         if pending.is_empty() {
             return Ok(None);
         }
+        if self.lazy_builds && !self.user_file {
+            let package: Vec<String> = self
+                .context
+                .current_package
+                .and_then(|id| self.context.namespace_resolver.get_package(id))
+                .map(|package| {
+                    package
+                        .full_path
+                        .iter()
+                        .filter_map(|name| {
+                            self.context.string_interner.get(*name).map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.skipped_builds.insert(
+                package
+                    .into_iter()
+                    .chain([declaration.name.clone()])
+                    .collect::<Vec<_>>()
+                    .join("."),
+            );
+            return Ok(None);
+        }
         let engine = self.generic_build_engine.clone().ok_or_else(|| {
             super::LoweringError::SemanticError {
                 message: "deferred build macro has no macro registry".to_owned(),
@@ -2169,6 +2193,18 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             if qualified != name && !module_subtype {
                 return Err(format!("Type not found: {name}"));
             }
+        }
+        // A class whose build was left unrun is built before a macro reads it.
+        if !self.lowering.unbuilt_classes.is_empty()
+            && let Some(qualified) = self
+                .lowering
+                .resolve_type_to_class_symbol(id)
+                .and_then(|s| self.lowering.context.symbol_table.get_symbol(s))
+                .and_then(|s| s.qualified_name)
+                .and_then(|q| self.lowering.context.string_interner.get(q))
+                .filter(|q| self.lowering.unbuilt_classes.contains(*q))
+        {
+            return Err(format!("{qualified} is not built yet"));
         }
         Ok(with_unknown_parameters(
             self.lowering.context.type_table,

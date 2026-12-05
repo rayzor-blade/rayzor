@@ -724,6 +724,7 @@ impl LspContext {
             continue_after_macro_errors: true,
             typecheck_only: true,
             import_declarations: true,
+            lazy_import_builds: true,
             source_overrides: std::sync::Arc::new(
                 self.open_files
                     .iter()

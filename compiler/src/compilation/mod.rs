@@ -348,10 +348,10 @@ pub struct CompilationUnit {
     pub(crate) macro_modules: initialization_macros::MacroModules,
     /// Files re-parsed as macro code sees them, by file name.
     macro_views: RefCell<BTreeMap<String, sources::MacroView>>,
-    /// Macro statics before and after each file's first expansion. A file
-    /// expanded again (the entry file also reached as an import) replays
-    /// from the first state and leaves the second, so its macros take effect
-    /// once.
+    /// The macro statics each file's first expansion changed, as they were
+    /// before it and as it left them. A file expanded again (the entry file
+    /// also reached as an import) puts the first back, then the second, so
+    /// its macros take effect once and what other files left stays.
     pub(crate) macro_state_by_file: std::collections::BTreeMap<
         String,
         (
@@ -407,6 +407,11 @@ pub struct CompilationUnit {
     settled_editor_imports: BTreeSet<PathBuf>,
     /// Imports lowered from their declarations alone, which bodies are missing from.
     declaration_imports: BTreeSet<PathBuf>,
+    /// Imports whose deferred build macros were left unrun, with the classes
+    /// those would build.
+    lazy_builds: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Imports whose builds were asked for, and which compile with them.
+    demanded_builds: BTreeSet<PathBuf>,
 
     /// Internal compilation pipeline (delegates to HaxeCompilationPipeline)
     pipeline: HaxeCompilationPipeline,
@@ -682,6 +687,11 @@ pub struct CompilationConfig {
     /// unloaded. For editors; the program is not built.
     pub import_declarations: bool,
 
+    /// Leave the deferred build macros of imports unrun until something needs
+    /// the class they build: the open file names it, or a macro looks it up.
+    /// For editors; the program is not built.
+    pub lazy_import_builds: bool,
+
     /// Extra preprocessor defines (e.g., "wasm" for WASM target builds).
     /// Added to the default set ("rayzor", "sys").
     pub extra_defines: Vec<String>,
@@ -795,6 +805,8 @@ impl CompilationUnit {
             editor_entry: None,
             settled_editor_imports: BTreeSet::new(),
             declaration_imports: BTreeSet::new(),
+            lazy_builds: BTreeMap::new(),
+            demanded_builds: BTreeSet::new(),
             pipeline,
             mir_modules: Vec::new(),
             import_mir_modules: Vec::new(),
@@ -1587,6 +1599,91 @@ mod tests {
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             let made = "package lib; class Made { public var owner:Built; public function new() {} public function one():Int return 1; }";
             assert!(build_macro_naming_a_module(made, "cycle") >= 1);
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn an_import_builds_its_class_when_the_open_file_names_it() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root =
+                std::env::temp_dir().join(format!("rayzor-lazy-builds-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            let log = root.join("runs.txt");
+            let build = format!(
+                r#"
+                package p;
+                import haxe.macro.Context;
+                import haxe.macro.Expr;
+                class Build {{
+                    public static macro function fields():Array<Field> {{
+                        var log = {:?};
+                        var runs = sys.FileSystem.exists(log) ? sys.io.File.getContent(log) : "";
+                        sys.io.File.saveContent(log, runs + "x");
+                        Context.getType("p.Other");
+                        var fields = Context.getBuildFields();
+                        fields.push({{name: "generated", access: [APublic, AStatic],
+                            kind: FVar(macro :Int, macro 7), pos: Context.currentPos()}});
+                        return fields;
+                    }}
+                }}
+                "#,
+                log.to_str().unwrap()
+            );
+            for (name, source) in [
+                ("p/Build.hx", build.as_str()),
+                (
+                    "p/Auto.hx",
+                    "package p; @:autoBuild(p.Build.fields()) interface Auto {}",
+                ),
+                (
+                    "p/Other.hx",
+                    "package p; class Other { public function new() {} }",
+                ),
+                (
+                    "p/Thing.hx",
+                    "package p; class Thing implements Auto { public function new() {} }",
+                ),
+                (
+                    "p/Holder.hx",
+                    "package p; class Holder { public var thing:Thing; public function new() {} }",
+                ),
+            ] {
+                std::fs::write(root.join(name), source).unwrap();
+            }
+            let runs_after = |main: &str| {
+                let _ = std::fs::remove_file(&log);
+                let mut unit = CompilationUnit::new(CompilationConfig {
+                    typecheck_only: true,
+                    lazy_import_builds: true,
+                    ..Default::default()
+                });
+                unit.load_stdlib().expect("stdlib");
+                unit.add_source_path(root.clone());
+                let file = root.join("Main.hx");
+                unit.add_file(main, file.to_str().unwrap()).expect("source");
+                unit.lower_to_tast().expect("the program compiles");
+                let unbuilt: Vec<String> = unit.lazy_builds.values().flatten().cloned().collect();
+                (
+                    std::fs::read_to_string(&log).map_or(0, |runs| runs.len()),
+                    unbuilt,
+                )
+            };
+            // The macro starts once to find that it needs the typer, which
+            // defers the build; the deferred run is the second.
+            let (waiting_runs, unbuilt) = runs_after(
+                "import p.Holder; class Main { static function main() { var h:Holder = null; } }",
+            );
+            assert_eq!(unbuilt, ["p.Thing"]);
+            let (built_runs, unbuilt) =
+                runs_after("class Main { static function main() { var t = new p.Thing(); } }");
+            assert!(unbuilt.is_empty(), "{unbuilt:?}");
+            assert!(
+                built_runs > waiting_runs,
+                "{built_runs} against {waiting_runs}"
+            );
+            std::fs::remove_dir_all(&root).unwrap();
         });
         test.expect("test thread").join().expect("test body");
     }

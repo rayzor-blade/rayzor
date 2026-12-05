@@ -1617,6 +1617,12 @@ pub struct AstLowering<'a> {
     pub(crate) incomplete_member_owner: Option<String>,
     /// This file is compiled by the import loop, which retries a failed file.
     pub(crate) retryable_import: bool,
+    /// Leave the deferred build macros of this file's classes unrun, noting
+    /// them in `skipped_builds`.
+    pub(crate) lazy_builds: bool,
+    pub(crate) skipped_builds: std::collections::BTreeSet<String>,
+    /// Qualified names of classes in other modules whose builds were skipped.
+    pub(crate) unbuilt_classes: std::collections::BTreeSet<String>,
     /// This file is one the unit compiles for its own sake, not an import:
     /// a qualified type it cannot resolve is reported, so the driver loads
     /// that module and retries.
