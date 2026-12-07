@@ -433,6 +433,7 @@ impl CompilationUnit {
             editor_entry: _,
             settled_editor_imports: _,
             declaration_imports: _,
+            macro_named: _,
             lazy_builds: _,
             demanded_builds: _,
             pipeline: _,

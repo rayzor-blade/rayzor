@@ -770,6 +770,8 @@ impl CompilationUnit {
     pub fn load_imports_efficiently(&mut self, imports: &[String]) -> Result<(), String> {
         use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+        self.macro_named.borrow_mut().clear();
+
         // Step 1: Collect all files and their dependencies by parsing (not compiling)
         // Use BTreeMap for deterministic iteration order
         // and causes non-deterministic import base offsets, leading to different function
@@ -1383,6 +1385,90 @@ impl CompilationUnit {
         }
         self.build_unbuilt_imports(&files);
         true
+    }
+
+    /// The classes the loaded macro hosts name, in strings or in code they
+    /// quote, that have a source file: a macro that names one is likely to
+    /// need it once it runs.
+    pub(crate) fn classes_named_by_macros(&self) -> BTreeSet<String> {
+        let mut named = BTreeSet::new();
+        // The macro modules are parsed as their macros see them. An import is
+        // read that way too, its `#if macro` members included.
+        let hosts = self
+            .initialization_macro_files
+            .iter()
+            .map(|file| (file, false))
+            .chain(
+                self.loaded_import_haxe_files
+                    .iter()
+                    .map(|file| (file, true)),
+            );
+        for (file, imported) in hosts {
+            let paths = self.macro_named.borrow().get(&file.filename).cloned();
+            let paths = paths.unwrap_or_else(|| {
+                let view = imported
+                    .then(|| self.macro_context_view(file, None))
+                    .flatten();
+                let paths = Arc::new(super::macro_names::named_by_macros(
+                    view.as_deref().unwrap_or(file),
+                ));
+                self.macro_named
+                    .borrow_mut()
+                    .insert(file.filename.clone(), Arc::clone(&paths));
+                paths
+            });
+            named.extend(paths.iter().cloned());
+        }
+        named.retain(|path| {
+            self.namespace_resolver
+                .resolve_qualified_path_to_file_force(path)
+                .is_some_and(|file| {
+                    !self
+                        .config
+                        .stdlib_paths
+                        .iter()
+                        .any(|stdlib| file.starts_with(stdlib))
+                })
+        });
+        named
+    }
+
+    /// Builds and loads the classes the loaded macros name, each once, before
+    /// the open file is typed: its macros will ask for them one at a time.
+    pub(crate) fn load_named_by_macros(&mut self, done: &mut BTreeSet<String>) {
+        if !self.config.lazy_import_builds {
+            return;
+        }
+        let named: Vec<String> = self
+            .classes_named_by_macros()
+            .into_iter()
+            .filter(|name| done.insert(name.clone()))
+            .collect();
+        if named.is_empty() {
+            return;
+        }
+        self.demand_builds(&named, false);
+        // The unit's own files are typed as the entry, never as imports.
+        let unloaded: Vec<String> = named
+            .into_iter()
+            .filter(|name| {
+                self.namespace_resolver
+                    .resolve_qualified_path_to_file_force(name)
+                    .is_some_and(|file| {
+                        let identity = source_file_identity(&file.to_string_lossy());
+                        !self.compiled_files.contains_key(&identity)
+                            && !self
+                                .user_files
+                                .iter()
+                                .any(|user| source_file_identity(&user.filename) == identity)
+                    })
+            })
+            .collect();
+        if !unloaded.is_empty()
+            && let Err(error) = self.load_imports_efficiently(&unloaded)
+        {
+            debug!("Loading the classes macros name failed: {error}");
+        }
     }
 
     fn build_unbuilt_imports(&mut self, files: &[PathBuf]) {

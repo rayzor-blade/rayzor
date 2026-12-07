@@ -442,6 +442,10 @@ pub struct CompilationUnit {
     /// `TypedFile` form isn't usable here; macro expansion runs before TAST lowering.
     loaded_import_haxe_files: Vec<HaxeFile>,
 
+    /// The class paths a macro host's source names, by file. Read again when
+    /// imports load.
+    macro_named: RefCell<BTreeMap<String, Arc<Vec<String>>>>,
+
     /// Monotonic file_id counter handed out to each compiled file in
     /// arrival order so per-statement spans can identify their source.
     /// Previously `compile_file_with_shared_state_ex_with_parsed`
@@ -689,7 +693,8 @@ pub struct CompilationConfig {
 
     /// Leave the deferred build macros of imports unrun until something needs
     /// the class they build: the open file names it, or a macro looks it up.
-    /// For editors; the program is not built.
+    /// The classes the loaded macros name are loaded, and built, before the
+    /// open file is typed. For editors; the program is not built.
     pub lazy_import_builds: bool,
 
     /// Extra preprocessor defines (e.g., "wasm" for WASM target builds).
@@ -719,6 +724,7 @@ mod externs;
 mod imports;
 mod initialization_macros;
 mod library_state;
+mod macro_names;
 mod manifest;
 mod ownership;
 mod runtime_metadata;
@@ -814,6 +820,7 @@ impl CompilationUnit {
             import_own_func_ids: std::collections::BTreeSet::new(),
             loaded_stdlib_typed_files: Vec::new(),
             loaded_import_haxe_files: Vec::new(),
+            macro_named: RefCell::new(BTreeMap::new()),
             next_file_id: 0,
             file_id_by_filename: BTreeMap::new(),
             file_source_by_filename: BTreeMap::new(),
@@ -1683,6 +1690,67 @@ mod tests {
                 built_runs > waiting_runs,
                 "{built_runs} against {waiting_runs}"
             );
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_class_a_macro_emits_is_loaded_before_the_file_is_typed() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root =
+                std::env::temp_dir().join(format!("rayzor-named-classes-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            let log = root.join("runs.txt");
+            let macros = format!(
+                r#"
+                package p;
+                import haxe.macro.Context;
+                import haxe.macro.Expr;
+                class M {{
+                    public static macro function make():Expr {{
+                        var log = {:?};
+                        var runs = sys.FileSystem.exists(log) ? sys.io.File.getContent(log) : "";
+                        sys.io.File.saveContent(log, runs + "x");
+                        Context.getType("p.Other");
+                        return macro new p.Made();
+                    }}
+                }}
+                "#,
+                log.to_str().unwrap()
+            );
+            std::fs::write(root.join("p/M.hx"), macros).unwrap();
+            std::fs::write(
+                root.join("p/Made.hx"),
+                "package p; class Made { public function new() {} }",
+            )
+            .unwrap();
+            std::fs::write(root.join("p/Other.hx"), "package p; class Other {}").unwrap();
+            let runs_with = |lazy_import_builds: bool| {
+                let _ = std::fs::remove_file(&log);
+                let mut unit = CompilationUnit::new(CompilationConfig {
+                    typecheck_only: true,
+                    lazy_import_builds,
+                    ..Default::default()
+                });
+                unit.load_stdlib().expect("stdlib");
+                unit.add_source_path(root.clone());
+                let file = root.join("Main.hx");
+                unit.add_file(
+                    "import p.M; class Main { static function main() { var made = M.make(); } }",
+                    file.to_str().unwrap(),
+                )
+                .expect("source");
+                unit.lower_to_tast().expect("the program compiles");
+                std::fs::read_to_string(&log).map_or(0, |runs| runs.len())
+            };
+            // Without the classes, the expansion asks for one and fails, then
+            // emits the other, and runs again as each is loaded.
+            let lazy = runs_with(true);
+            let eager = runs_with(false);
+            assert!(lazy > 0, "the macro ran");
+            assert!(lazy < eager, "{lazy} runs against {eager}");
             std::fs::remove_dir_all(&root).unwrap();
         });
         test.expect("test thread").join().expect("test body");

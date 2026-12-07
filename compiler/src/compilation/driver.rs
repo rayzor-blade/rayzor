@@ -1851,7 +1851,9 @@ impl CompilationUnit {
                 .collect();
             self.demand_builds(&named, true);
         }
+        let mut named_by_macros = BTreeSet::new();
         loop {
+            self.load_named_by_macros(&mut named_by_macros);
             let errors = match self.compile_pre_parsed_file(ast_file) {
                 Ok(file) => {
                     // Code a macro wrote can name a class whose build waits.
