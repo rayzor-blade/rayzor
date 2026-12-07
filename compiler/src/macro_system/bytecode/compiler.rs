@@ -1,1337 +1,682 @@
-//! Bytecode compiler: AST → Chunk.
+//! Bytecode compiler: a function body to a `Chunk`.
 //!
-//! Walks a Haxe `Expr` AST and emits bytecode instructions into a `Chunk`.
-//! Variable names are resolved to local slot indices at compile time for
-//! O(1) access at runtime.
+//! The VM runs control flow, locals and number arithmetic itself. Syntax that
+//! names no local is evaluated by the interpreter, and everything else the VM
+//! runs calls the interpreter's own functions on values. What the compiler
+//! cannot express is refused, and the function stays on the interpreter.
 
-use super::super::value::{MacroParam, MacroValue};
-use super::chunk::{Chunk, CompiledParam, UpvalueDesc};
-use super::opcode::{Emitter, Op};
+use super::chunk::Chunk;
+use super::insn::{Fast, Insn, MathFn, NO_PLACE};
+use super::walk;
+use crate::macro_system::value::{MacroParam, MacroValue};
 use parser::{AssignOp, BinaryOp, BlockElement, Expr, ExprKind, Span, UnaryOp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Error during bytecode compilation.
+/// Why a function stays on the interpreter.
 #[derive(Debug)]
 pub struct CompileError {
     pub message: String,
     pub span: Span,
 }
 
-impl CompileError {
-    fn new(message: impl Into<String>, span: Span) -> Self {
-        Self {
-            message: message.into(),
-            span,
-        }
-    }
-}
+type Compiled<T = ()> = Result<T, CompileError>;
 
-/// Resolves variable names to local slot indices with lexical scoping.
-struct LocalResolver {
-    /// Stack of scopes. Each scope maps name → slot index.
-    scopes: Vec<BTreeMap<String, u16>>,
-    /// Next slot to allocate.
-    next_slot: u16,
-}
-
-impl LocalResolver {
-    fn new() -> Self {
-        Self {
-            scopes: vec![BTreeMap::new()],
-            next_slot: 0,
-        }
-    }
-
-    /// Define a new local variable, returning its slot index.
-    fn define(&mut self, name: &str) -> u16 {
-        let slot = self.next_slot;
-        self.next_slot += 1;
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), slot);
-        }
-        slot
-    }
-
-    /// Resolve a variable name to its slot index.
-    /// Searches from innermost to outermost scope.
-    fn resolve(&self, name: &str) -> Option<u16> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&slot) = scope.get(name) {
-                return Some(slot);
-            }
-        }
-        None
-    }
-
-    fn push_scope(&mut self) {
-        self.scopes.push(BTreeMap::new());
-    }
-
-    fn pop_scope(&mut self) {
-        self.scopes.pop();
-    }
-}
-
-/// Loop context for break/continue jump patching.
 struct LoopContext {
-    /// Byte offset of the loop condition (for Continue → backward jump).
-    condition_offset: usize,
-    /// Byte offsets of Break jump operands that need patching to loop exit.
-    break_patches: Vec<usize>,
+    /// Operand stack depth outside the loop.
+    depth: i32,
+    /// Where `continue` jumps, when it is already known.
+    continue_to: Option<u32>,
+    continues: Vec<usize>,
+    breaks: Vec<usize>,
 }
 
-/// Bytecode compiler that transforms an Expr AST into a Chunk.
 pub struct BytecodeCompiler {
-    emitter: Emitter,
     chunk: Chunk,
-    locals: LocalResolver,
-    loop_stack: Vec<LoopContext>,
+    scopes: Vec<BTreeMap<String, u16>>,
+    next_slot: u16,
+    /// Every name the function binds. Syntax naming none of them reads no local.
+    bound: BTreeSet<String>,
+    loops: Vec<LoopContext>,
+    depth: i32,
+    span: Span,
 }
 
 impl BytecodeCompiler {
-    /// Compile a macro function body into a Chunk.
-    ///
-    /// `params` are the function parameters to bind as the first local slots.
-    /// `body` is the function body expression to compile.
-    pub fn compile(name: &str, params: &[MacroParam], body: &Expr) -> Result<Chunk, CompileError> {
+    pub fn compile(name: &str, params: &[MacroParam], body: &Expr) -> Compiled<Chunk> {
+        let mut bound = walk::facts(body).declared;
+        bound.extend(params.iter().map(|param| param.name.clone()));
         let mut compiler = Self {
-            emitter: Emitter::new(),
             chunk: Chunk::new(name),
-            locals: LocalResolver::new(),
-            loop_stack: Vec::new(),
+            scopes: vec![BTreeMap::new()],
+            next_slot: 0,
+            bound,
+            loops: Vec::new(),
+            depth: 0,
+            span: body.span,
         };
-
-        // Allocate parameter slots
         for param in params {
-            let slot = compiler.locals.define(&param.name);
-            compiler.chunk.register_local_name(slot, param.name.clone());
-            compiler.chunk.params.push(CompiledParam {
-                slot,
-                optional: param.optional,
-                default_chunk: None, // TODO: compile default expressions
-            });
+            compiler.define(&param.name);
         }
-
-        // Compile body
-        compiler.compile_expr(body)?;
-
-        // Ensure there's an implicit return
-        compiler.emitter.emit_op(Op::Return);
-
-        // Finalize
-        compiler.chunk.code = compiler.emitter.code;
-        compiler.chunk.local_count = compiler.locals.next_slot;
+        compiler.chunk.param_count = params.len() as u16;
+        compiler.expr(body)?;
+        compiler.emit(Insn::Return);
+        compiler.chunk.local_count = compiler.next_slot;
         Ok(compiler.chunk)
     }
 
-    /// Compile a class method body into a Chunk.
-    ///
-    /// `this` is bound as local slot 0. Constructor bodies get an implicit
-    /// `LoadLocal(0); Return` appended so they return the constructed object.
-    pub fn compile_method(
-        name: &str,
-        params: &[parser::FunctionParam],
-        body: &Expr,
-        is_constructor: bool,
-    ) -> Result<Chunk, CompileError> {
-        let mut compiler = Self {
-            emitter: Emitter::new(),
-            chunk: Chunk::new(name),
-            locals: LocalResolver::new(),
-            loop_stack: Vec::new(),
-        };
-
-        // Slot 0 = this
-        let this_slot = compiler.locals.define("this");
-        compiler
-            .chunk
-            .register_local_name(this_slot, "this".to_string());
-
-        // Allocate parameter slots
-        for param in params {
-            let slot = compiler.locals.define(&param.name);
-            compiler.chunk.register_local_name(slot, param.name.clone());
-            compiler.chunk.params.push(CompiledParam {
-                slot,
-                optional: param.optional,
-                default_chunk: None,
-            });
-        }
-
-        // Compile body
-        compiler.compile_expr(body)?;
-
-        if is_constructor {
-            // Constructor returns `this`
-            compiler.emitter.emit_op(Op::Pop); // discard body result
-            compiler.emitter.emit_u16(Op::LoadLocal, 0); // push this
-        }
-
-        // Implicit return
-        compiler.emitter.emit_op(Op::Return);
-
-        compiler.chunk.code = compiler.emitter.code;
-        compiler.chunk.local_count = compiler.locals.next_slot;
-        Ok(compiler.chunk)
+    fn refuse<T>(&self, message: impl Into<String>) -> Compiled<T> {
+        Err(CompileError {
+            message: message.into(),
+            span: self.span,
+        })
     }
 
-    /// Compile a standalone expression (for testing).
-    pub fn compile_expr_standalone(expr: &Expr) -> Result<Chunk, CompileError> {
-        Self::compile("<expr>", &[], expr)
+    fn emit(&mut self, insn: Insn) -> usize {
+        self.depth += insn.effect();
+        self.chunk.code.push(insn);
+        self.chunk.spans.push(self.span);
+        self.chunk.code.len() - 1
     }
 
-    /// Compile an expression, leaving its result value on the stack.
-    fn compile_expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
-        self.chunk.add_span(self.emitter.offset(), expr.span);
+    fn here(&self) -> u32 {
+        self.chunk.code.len() as u32
+    }
 
+    /// Point the jump at `at` to the next instruction.
+    fn patch(&mut self, at: usize) {
+        let target = self.here();
+        match &mut self.chunk.code[at] {
+            Insn::Jump(to)
+            | Insn::JumpIfFalse(to)
+            | Insn::AndShort(to)
+            | Insn::OrShort(to)
+            | Insn::IterNext { exit: to, .. } => *to = target,
+            other => unreachable!("patching {other:?}"),
+        }
+    }
+
+    fn define(&mut self, name: &str) -> u16 {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.scopes
+            .last_mut()
+            .expect("a scope")
+            .insert(name.to_string(), slot);
+        slot
+    }
+
+    fn resolve(&self, name: &str) -> Option<u16> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    /// Whether the interpreter can evaluate `expr` alone: it reads no local.
+    fn hosted(&self, expr: &Expr) -> bool {
+        if matches!(
+            expr.kind,
+            ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::String(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Null
+                | ExprKind::Var { .. }
+                | ExprKind::Final { .. }
+                | ExprKind::Return(_)
+                | ExprKind::Break
+                | ExprKind::Continue
+                | ExprKind::Block(_)
+                | ExprKind::If { .. }
+                | ExprKind::While { .. }
+                | ExprKind::DoWhile { .. }
+                | ExprKind::For { .. }
+                | ExprKind::Paren(_)
+                | ExprKind::Inline(_)
+        ) {
+            return false;
+        }
+        let facts = walk::facts(expr);
+        !facts.this && !facts.quoted && !facts.loop_flow && facts.idents.is_disjoint(&self.bound)
+    }
+
+    /// An expression whose value is used, where `{}` is an empty object.
+    fn value(&mut self, expr: &Expr) -> Compiled {
+        if matches!(&expr.kind, ExprKind::Block(items) if items.is_empty()) {
+            self.span = expr.span;
+            return self.refuse("an empty object literal");
+        }
+        self.expr(expr)
+    }
+
+    /// An expression evaluated for its effect.
+    fn effect(&mut self, expr: &Expr) -> Compiled {
+        self.span = expr.span;
         match &expr.kind {
-            // === Literals ===
-            ExprKind::Int(i) => match *i {
-                0 => self.emitter.emit_op(Op::PushInt0),
-                1 => self.emitter.emit_op(Op::PushInt1),
-                _ => {
-                    let idx = self.chunk.add_constant(MacroValue::Int(*i));
-                    self.emitter.emit_u16(Op::Const, idx);
-                }
-            },
-            ExprKind::Float(f) => {
-                let idx = self.chunk.add_constant(MacroValue::Float(*f));
-                self.emitter.emit_u16(Op::Const, idx);
-            }
-            ExprKind::String(s) => {
-                let idx = self
-                    .chunk
-                    .add_constant(MacroValue::String(Arc::from(s.as_str())));
-                self.emitter.emit_u16(Op::Const, idx);
-            }
-            ExprKind::Bool(true) => self.emitter.emit_op(Op::PushTrue),
-            ExprKind::Bool(false) => self.emitter.emit_op(Op::PushFalse),
-            ExprKind::Null => self.emitter.emit_op(Op::PushNull),
-
-            // === This ===
-            ExprKind::This => {
-                if let Some(slot) = self.locals.resolve("this") {
-                    self.emitter.emit_u16(Op::LoadLocal, slot);
-                } else {
-                    return Err(CompileError::new("'this' not defined", expr.span));
-                }
-            }
-
-            // === Identifiers ===
-            ExprKind::Ident(name) => {
-                if let Some(slot) = self.locals.resolve(name) {
-                    self.emitter.emit_u16(Op::LoadLocal, slot);
-                } else {
-                    return Err(CompileError::new(
-                        format!("undefined variable '{}'", name),
-                        expr.span,
-                    ));
-                }
-            }
-
-            // === Variable declarations ===
-            ExprKind::Var {
-                name, expr: init, ..
-            }
-            | ExprKind::Final {
-                name, expr: init, ..
-            } => {
-                if let Some(init_expr) = init {
-                    self.compile_expr(init_expr)?;
-                } else {
-                    self.emitter.emit_op(Op::PushNull);
-                }
-                let slot = self.locals.define(name);
-                self.chunk.register_local_name(slot, name.clone());
-                self.emitter.emit_u16(Op::DefineLocal, slot);
-            }
-
-            // === Assignment ===
-            ExprKind::Assign { left, op, right } => {
-                self.compile_assignment(left, op, right, expr.span)?;
-            }
-
-            // === Binary operations ===
-            ExprKind::Binary { left, op, right } => {
-                match op {
-                    // Short-circuit logical AND
-                    BinaryOp::And => {
-                        self.compile_expr(left)?;
-                        let jump = self.emitter.emit_jump(Op::JumpIfFalseKeep);
-                        self.emitter.emit_op(Op::Pop);
-                        self.compile_expr(right)?;
-                        self.emitter.patch_jump(jump);
-                    }
-                    // Short-circuit logical OR
-                    BinaryOp::Or => {
-                        self.compile_expr(left)?;
-                        let jump = self.emitter.emit_jump(Op::JumpIfTrueKeep);
-                        self.emitter.emit_op(Op::Pop);
-                        self.compile_expr(right)?;
-                        self.emitter.patch_jump(jump);
-                    }
-                    _ => {
-                        self.compile_expr(left)?;
-                        self.compile_expr(right)?;
-                        self.emit_binary_op(op, expr.span)?;
-                    }
-                }
-            }
-
-            // === Unary operations ===
-            ExprKind::Unary { op, expr: inner } => {
-                // Pre-increment/decrement on identifiers need special handling
-                match op {
-                    UnaryOp::PreIncr | UnaryOp::PreDecr => {
-                        self.compile_pre_inc_dec(op, inner, expr.span)?;
-                    }
-                    UnaryOp::PostIncr | UnaryOp::PostDecr => {
-                        self.compile_post_inc_dec(op, inner, expr.span)?;
-                    }
-                    UnaryOp::PostNot => {
-                        return Err(CompileError::new(
-                            "postfix `!` needs an abstract's @:op(A!)",
-                            expr.span,
-                        ));
-                    }
-                    _ => {
-                        self.compile_expr(inner)?;
-                        match op {
-                            UnaryOp::Not => self.emitter.emit_op(Op::Not),
-                            UnaryOp::Neg => self.emitter.emit_op(Op::Neg),
-                            UnaryOp::BitNot => self.emitter.emit_op(Op::BitNot),
-                            _ => unreachable!(),
-                        }
-                    }
-                }
-            }
-
-            // === Ternary ===
-            ExprKind::Ternary {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                self.compile_expr(cond)?;
-                let else_jump = self.emitter.emit_jump(Op::JumpIfFalse);
-                self.compile_expr(then_expr)?;
-                let end_jump = self.emitter.emit_jump(Op::Jump);
-                self.emitter.patch_jump(else_jump);
-                self.compile_expr(else_expr)?;
-                self.emitter.patch_jump(end_jump);
-            }
-
-            // === Parentheses ===
-            ExprKind::Paren(inner) => {
-                self.compile_expr(inner)?;
-            }
-
-            // === Block ===
-            ExprKind::Block(elements) => {
-                self.compile_block(elements, expr.span)?;
-            }
-
-            // === If/else ===
+            ExprKind::Var { .. } | ExprKind::Final { .. } => self.declare(expr, false),
+            ExprKind::Assign { left, op, right } => self.assign(left, op, right, false),
+            ExprKind::Block(items) => self.block(items, false),
+            ExprKind::Paren(inner) | ExprKind::Inline(inner) => self.effect(inner),
             ExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
+            } => self.branch(cond, then_branch, else_branch.as_deref(), false),
+            ExprKind::Unary {
+                op:
+                    op @ (UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr),
+                expr: target,
             } => {
-                self.compile_expr(cond)?;
-                let else_jump = self.emitter.emit_jump(Op::JumpIfFalse);
-                self.compile_expr(then_branch)?;
-                if let Some(else_br) = else_branch {
-                    let end_jump = self.emitter.emit_jump(Op::Jump);
-                    self.emitter.patch_jump(else_jump);
-                    self.compile_expr(else_br)?;
-                    self.emitter.patch_jump(end_jump);
-                } else {
-                    let end_jump = self.emitter.emit_jump(Op::Jump);
-                    self.emitter.patch_jump(else_jump);
-                    self.emitter.emit_op(Op::PushNull);
-                    self.emitter.patch_jump(end_jump);
-                }
+                self.inc_dec(op, target)?;
+                self.emit(Insn::Pop);
+                Ok(())
             }
-
-            // === While loop ===
-            ExprKind::While { cond, body } => {
-                let loop_start = self.emitter.offset();
-                self.loop_stack.push(LoopContext {
-                    condition_offset: loop_start,
-                    break_patches: Vec::new(),
-                });
-
-                self.compile_expr(cond)?;
-                let exit_jump = self.emitter.emit_jump(Op::JumpIfFalse);
-
-                self.compile_expr(body)?;
-                self.emitter.emit_op(Op::Pop); // discard body value
-
-                self.emitter.emit_loop(Op::Jump, loop_start);
-                self.emitter.patch_jump(exit_jump);
-
-                // Patch all break jumps
-                let ctx = self.loop_stack.pop().unwrap();
-                for patch in ctx.break_patches {
-                    self.emitter.patch_jump(patch);
-                }
-
-                self.emitter.emit_op(Op::PushNull); // while evaluates to null
+            _ => {
+                self.expr(expr)?;
+                self.emit(Insn::Pop);
+                Ok(())
             }
+        }
+    }
 
-            // === Do-while loop ===
-            ExprKind::DoWhile { body, cond } => {
-                let loop_start = self.emitter.offset();
-                self.loop_stack.push(LoopContext {
-                    condition_offset: loop_start,
-                    break_patches: Vec::new(),
-                });
+    fn eval_host(&mut self, expr: &Expr) -> Compiled {
+        let index = self.chunk.expr(expr);
+        self.emit(Insn::EvalHost(index));
+        Ok(())
+    }
 
-                self.compile_expr(body)?;
-                self.emitter.emit_op(Op::Pop);
-
-                self.compile_expr(cond)?;
-                // Jump back if truthy
-                let exit_jump = self.emitter.emit_jump(Op::JumpIfFalse);
-                self.emitter.emit_loop(Op::Jump, loop_start);
-                self.emitter.patch_jump(exit_jump);
-
-                let ctx = self.loop_stack.pop().unwrap();
-                for patch in ctx.break_patches {
-                    self.emitter.patch_jump(patch);
-                }
-
-                self.emitter.emit_op(Op::PushNull);
+    /// An expression, leaving its value on the stack.
+    fn expr(&mut self, expr: &Expr) -> Compiled {
+        self.span = expr.span;
+        if self.hosted(expr) {
+            return self.eval_host(expr);
+        }
+        match &expr.kind {
+            ExprKind::Int(value) => {
+                self.emit(Insn::Int(*value));
             }
-
-            // === Return ===
-            ExprKind::Return(value) => {
-                if let Some(val_expr) = value {
-                    self.compile_expr(val_expr)?;
-                    self.emitter.emit_op(Op::Return);
-                } else {
-                    self.emitter.emit_op(Op::ReturnNull);
-                }
+            ExprKind::Float(value) => {
+                let index = self.chunk.constant(MacroValue::Float(*value));
+                self.emit(Insn::Const(index));
             }
-
-            // === Break ===
-            ExprKind::Break => {
-                let patch = self.emitter.emit_jump(Op::Jump);
-                if let Some(ctx) = self.loop_stack.last_mut() {
-                    ctx.break_patches.push(patch);
-                }
+            ExprKind::String(text) => {
+                let index = self
+                    .chunk
+                    .constant(MacroValue::String(Arc::from(text.as_str())));
+                self.emit(Insn::Const(index));
             }
-
-            // === Continue ===
-            ExprKind::Continue => {
-                if let Some(ctx) = self.loop_stack.last() {
-                    let target = ctx.condition_offset;
-                    self.emitter.emit_loop(Op::Jump, target);
-                }
+            ExprKind::Bool(true) => {
+                self.emit(Insn::True);
             }
-
-            // === For-in loop ===
+            ExprKind::Bool(false) => {
+                self.emit(Insn::False);
+            }
+            ExprKind::Null => {
+                self.emit(Insn::Null);
+            }
+            ExprKind::Ident(name) => match self.resolve(name) {
+                Some(slot) => {
+                    self.emit(Insn::Load(slot));
+                }
+                None => return self.refuse(format!("`{name}` is not a local here")),
+            },
+            ExprKind::Paren(inner) | ExprKind::Inline(inner) => self.expr(inner)?,
+            ExprKind::Var { .. } | ExprKind::Final { .. } => self.declare(expr, true)?,
+            ExprKind::Assign { left, op, right } => self.assign(left, op, right, true)?,
+            ExprKind::Binary { left, op, right } => self.binary(left, *op, right)?,
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr => {
+                    self.inc_dec(op, inner)?
+                }
+                _ => {
+                    self.expr(inner)?;
+                    self.span = expr.span;
+                    self.emit(Insn::Unary(*op));
+                }
+            },
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => self.branch(cond, then_expr, Some(else_expr), true)?,
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.branch(cond, then_branch, else_branch.as_deref(), true)?,
+            ExprKind::Block(items) => self.block(items, true)?,
+            ExprKind::While { cond, body } => self.while_loop(cond, body)?,
+            ExprKind::DoWhile { body, cond } => self.do_while(body, cond)?,
             ExprKind::For {
-                var, iter, body, ..
-            } => {
-                self.compile_for_in(var, iter, body, expr.span)?;
-            }
-
-            // === Array literal ===
-            ExprKind::Array(elements) => {
-                for elem in elements {
-                    self.compile_expr(elem)?;
+                var,
+                key_var,
+                iter,
+                body,
+            } => self.for_loop(var, key_var.as_deref(), iter, body)?,
+            ExprKind::Return(value) => {
+                match value {
+                    Some(value) => self.expr(value)?,
+                    None => {
+                        self.emit(Insn::Null);
+                    }
                 }
-                self.emitter.emit_u16(Op::MakeArray, elements.len() as u16);
+                self.span = expr.span;
+                self.emit(Insn::Return);
+                self.emit_dead_value();
             }
-
-            // === Object literal ===
-            ExprKind::Object(fields) => {
-                for field in fields {
-                    let name_idx = self.chunk.intern_string(&field.name);
-                    self.emitter.emit_u16(Op::Const, name_idx);
-                    self.compile_expr(&field.expr)?;
+            ExprKind::Break => {
+                self.jump_out(true)?;
+            }
+            ExprKind::Continue => {
+                self.jump_out(false)?;
+            }
+            ExprKind::Array(items) => {
+                for item in items {
+                    self.value(item)?;
                 }
-                self.emitter.emit_u16(Op::MakeObject, fields.len() as u16);
+                self.span = expr.span;
+                self.emit(Insn::MakeArray(items.len() as u16));
             }
-
-            // === Map literal ===
-            ExprKind::Map(pairs) => {
-                for (key, value) in pairs {
-                    self.compile_expr(key)?;
-                    self.compile_expr(value)?;
-                }
-                self.emitter.emit_u16(Op::MakeMap, pairs.len() as u16);
-            }
-
-            // === String interpolation ===
-            ExprKind::StringInterpolation(parts) => {
-                self.compile_string_interpolation(parts)?;
-            }
-
-            // === Field access ===
             ExprKind::Field {
                 expr: base,
                 field,
                 is_optional,
             } => {
-                self.compile_expr(base)?;
-                let name_idx = self.chunk.intern_string(field);
                 if *is_optional {
-                    self.emitter.emit_u16(Op::GetFieldOpt, name_idx);
-                } else {
-                    self.emitter.emit_u16(Op::GetField, name_idx);
+                    return self.refuse("optional chaining");
                 }
+                self.expr(base)?;
+                self.span = expr.span;
+                let name = self.chunk.string(field);
+                self.emit(Insn::GetField {
+                    name,
+                    length: field == "length",
+                });
             }
-
-            // === Index access ===
-            ExprKind::Index {
-                expr: base, index, ..
-            } => {
-                self.compile_expr(base)?;
-                self.compile_expr(index)?;
-                self.emitter.emit_op(Op::GetIndex);
+            ExprKind::Index { expr: base, index } => {
+                self.expr(base)?;
+                self.expr(index)?;
+                self.span = expr.span;
+                self.emit(Insn::GetIndex);
             }
-
-            // === Function call ===
-            ExprKind::Call { expr: callee, args } => {
-                self.compile_call(callee, args, expr.span)?;
+            ExprKind::Call { expr: callee, args } => self.call(expr, callee, args)?,
+            other => {
+                let debug = format!("{other:?}");
+                let kind = debug.split([' ', '(', '{']).next().unwrap_or_default();
+                return self.refuse(format!("unsupported expression {kind}"));
             }
+        }
+        Ok(())
+    }
 
-            // === New (constructor) ===
-            ExprKind::New {
-                type_path, args, ..
-            } => {
-                let class_name = if type_path.package.is_empty() {
-                    type_path.name.clone()
-                } else {
-                    format!("{}.{}", type_path.package.join("."), type_path.name)
-                };
+    /// Nothing runs after a `return` or `break`, but the code around it counts
+    /// on this expression having produced a value.
+    fn emit_dead_value(&mut self) {
+        self.emit(Insn::Null);
+    }
+
+    fn jump_out(&mut self, is_break: bool) -> Compiled {
+        let Some(context) = self.loops.last() else {
+            return self.refuse("break or continue outside a loop");
+        };
+        let pops = self.depth - context.depth;
+        for _ in 0..pops {
+            self.emit(Insn::Pop);
+        }
+        let at = self.emit(Insn::Jump(0));
+        let context = self.loops.last_mut().expect("a loop");
+        if is_break {
+            context.breaks.push(at);
+        } else {
+            match context.continue_to {
+                Some(target) => {
+                    self.chunk.code[at] = Insn::Jump(target);
+                }
+                None => context.continues.push(at),
+            }
+        }
+        self.depth += pops;
+        self.emit_dead_value();
+        Ok(())
+    }
+
+    fn declare(&mut self, expr: &Expr, wanted: bool) -> Compiled {
+        let (name, type_hint, init) = match &expr.kind {
+            ExprKind::Var {
+                name,
+                type_hint,
+                expr,
+                ..
+            }
+            | ExprKind::Final {
+                name,
+                type_hint,
+                expr,
+                ..
+            } => (name, type_hint, expr),
+            _ => unreachable!(),
+        };
+        match init {
+            Some(init) => {
+                if type_hint.is_some() && self.may_be_bare_constructor(init) {
+                    return self.refuse("a typed variable initialised by a bare constructor");
+                }
+                self.value(init)?;
+            }
+            None => {
+                self.emit(Insn::Null);
+            }
+        }
+        self.span = expr.span;
+        if let Some(ty) = type_hint {
+            let index = self.chunk.ty(ty);
+            self.emit(Insn::Coerce(index));
+        }
+        let slot = self.define(name);
+        if wanted {
+            self.emit(Insn::Dup);
+        }
+        self.emit(Insn::Store(slot));
+        Ok(())
+    }
+
+    /// Whether `init` may be a constructor named without its enum, which the
+    /// interpreter resolves against the declared type of a variable.
+    fn may_be_bare_constructor(&self, init: &Expr) -> bool {
+        match &init.kind {
+            ExprKind::Ident(name) => self.resolve(name).is_none(),
+            ExprKind::Call { expr: callee, .. } => {
+                matches!(&callee.kind, ExprKind::Ident(name) if self.resolve(name).is_none())
+            }
+            ExprKind::Paren(inner) => self.may_be_bare_constructor(inner),
+            ExprKind::Ternary { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Block(_)
+            | ExprKind::Switch { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn assign(&mut self, left: &Expr, op: &AssignOp, right: &Expr, wanted: bool) -> Compiled {
+        let ExprKind::Ident(name) = &left.kind else {
+            return self.refuse("assignment to something other than a local");
+        };
+        let Some(slot) = self.resolve(name) else {
+            return self.refuse(format!("assignment to `{name}`, which is not a local"));
+        };
+        self.value(right)?;
+        self.span = left.span;
+        if *op != AssignOp::Assign {
+            let binary = match op {
+                AssignOp::AddAssign => BinaryOp::Add,
+                AssignOp::SubAssign => BinaryOp::Sub,
+                AssignOp::MulAssign => BinaryOp::Mul,
+                AssignOp::DivAssign => BinaryOp::Div,
+                AssignOp::ModAssign => BinaryOp::Mod,
+                AssignOp::AndAssign => BinaryOp::BitAnd,
+                AssignOp::OrAssign => BinaryOp::BitOr,
+                AssignOp::XorAssign => BinaryOp::BitXor,
+                AssignOp::ShlAssign => BinaryOp::Shl,
+                AssignOp::ShrAssign => BinaryOp::Shr,
+                AssignOp::UshrAssign => BinaryOp::Ushr,
+                AssignOp::Assign => unreachable!(),
+            };
+            self.emit(Insn::Load(slot));
+            self.emit(Insn::Compound(binary));
+        }
+        if wanted {
+            self.emit(Insn::Dup);
+        }
+        self.emit(Insn::Store(slot));
+        Ok(())
+    }
+
+    fn inc_dec(&mut self, op: &UnaryOp, target: &Expr) -> Compiled {
+        let ExprKind::Ident(name) = &target.kind else {
+            return self.refuse("increment of something other than a local");
+        };
+        let Some(slot) = self.resolve(name) else {
+            return self.refuse(format!("increment of `{name}`, which is not a local"));
+        };
+        self.span = target.span;
+        self.emit(Insn::IncDec {
+            slot,
+            incr: matches!(op, UnaryOp::PreIncr | UnaryOp::PostIncr),
+            pre: matches!(op, UnaryOp::PreIncr | UnaryOp::PreDecr),
+        });
+        Ok(())
+    }
+
+    fn binary(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> Compiled {
+        if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+            && matches!(&right.kind, ExprKind::Ident(name) if self.resolve(name).is_none())
+        {
+            return self.refuse("a comparison with a bare name, which may be an enum constructor");
+        }
+        self.value(left)?;
+        let short = match op {
+            BinaryOp::And => Some(self.emit(Insn::AndShort(0))),
+            BinaryOp::Or => Some(self.emit(Insn::OrShort(0))),
+            _ => None,
+        };
+        self.value(right)?;
+        self.span = right.span;
+        self.emit(Insn::Binary(op));
+        if let Some(at) = short {
+            self.patch(at);
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, items: &[BlockElement], wanted: bool) -> Compiled {
+        self.scopes.push(BTreeMap::new());
+        let last = items
+            .iter()
+            .rposition(|item| matches!(item, BlockElement::Expr(_)));
+        let mut produced = false;
+        for (index, item) in items.iter().enumerate() {
+            let BlockElement::Expr(expr) = item else {
+                continue;
+            };
+            if wanted && Some(index) == last {
+                self.expr(expr)?;
+                produced = true;
+            } else {
+                self.effect(expr)?;
+            }
+        }
+        if wanted && !produced {
+            self.emit(Insn::Null);
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn branch(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Expr,
+        else_branch: Option<&Expr>,
+        wanted: bool,
+    ) -> Compiled {
+        self.expr(cond)?;
+        let to_else = self.emit(Insn::JumpIfFalse(0));
+        let depth = self.depth;
+        let run = |this: &mut Self, branch: &Expr| {
+            if wanted {
+                this.expr(branch)
+            } else {
+                this.effect(branch)
+            }
+        };
+        run(self, then_branch)?;
+        match (else_branch, wanted) {
+            (None, false) => self.patch(to_else),
+            (else_branch, _) => {
+                let to_end = self.emit(Insn::Jump(0));
+                self.patch(to_else);
+                self.depth = depth;
+                match else_branch {
+                    Some(branch) => run(self, branch)?,
+                    None => {
+                        self.emit(Insn::Null);
+                    }
+                }
+                self.patch(to_end);
+            }
+        }
+        Ok(())
+    }
+
+    fn loop_start(&mut self, continue_to: Option<u32>) {
+        self.loops.push(LoopContext {
+            depth: self.depth,
+            continue_to,
+            continues: Vec::new(),
+            breaks: Vec::new(),
+        });
+    }
+
+    fn loop_end(&mut self, continue_target: u32) {
+        let context = self.loops.pop().expect("a loop");
+        for at in context.continues {
+            self.chunk.code[at] = Insn::Jump(continue_target);
+        }
+        for at in context.breaks {
+            self.patch(at);
+        }
+    }
+
+    fn while_loop(&mut self, cond: &Expr, body: &Expr) -> Compiled {
+        let start = self.here();
+        self.loop_start(Some(start));
+        self.expr(cond)?;
+        let exit = self.emit(Insn::JumpIfFalse(0));
+        self.effect(body)?;
+        self.emit(Insn::Jump(start));
+        self.patch(exit);
+        self.loop_end(start);
+        self.emit(Insn::Null);
+        Ok(())
+    }
+
+    fn do_while(&mut self, body: &Expr, cond: &Expr) -> Compiled {
+        let start = self.here();
+        self.loop_start(None);
+        self.effect(body)?;
+        let test = self.here();
+        self.expr(cond)?;
+        let exit = self.emit(Insn::JumpIfFalse(0));
+        self.emit(Insn::Jump(start));
+        self.patch(exit);
+        self.loop_end(test);
+        self.emit(Insn::Null);
+        Ok(())
+    }
+
+    fn for_loop(&mut self, var: &str, key_var: Option<&str>, iter: &Expr, body: &Expr) -> Compiled {
+        if key_var.is_some() {
+            return self.refuse("a loop over keys and values");
+        }
+        self.expr(iter)?;
+        self.emit(Insn::IterStart);
+        self.scopes.push(BTreeMap::new());
+        let slot = self.define(var);
+        let next = self.here();
+        self.loop_start(Some(next));
+        let exit = self.emit(Insn::IterNext { var: slot, exit: 0 });
+        self.effect(body)?;
+        self.emit(Insn::Jump(next));
+        self.patch(exit);
+        self.loop_end(next);
+        self.scopes.pop();
+        self.emit(Insn::IterEnd);
+        self.emit(Insn::Null);
+        Ok(())
+    }
+
+    fn call(&mut self, call: &Expr, callee: &Expr, args: &[Expr]) -> Compiled {
+        if args
+            .iter()
+            .any(|arg| matches!(arg.kind, ExprKind::Spread(_)))
+        {
+            return self.refuse("a spread argument");
+        }
+        if let ExprKind::Field { field, .. } = &callee.kind
+            && matches!(field.as_str(), "bind" | "match")
+        {
+            return self.refuse("a call the interpreter reads as syntax");
+        }
+        let nargs =
+            u8::try_from(args.len()).or_else(|_| self.refuse("a call with many arguments"))?;
+        match &callee.kind {
+            ExprKind::Ident(name) if self.resolve(name).is_none() => {
                 for arg in args {
-                    self.compile_expr(arg)?;
+                    self.value(arg)?;
                 }
-                let name_idx = self.chunk.intern_string(&class_name);
-                self.emitter
-                    .emit_u16_u8(Op::NewObject, name_idx, args.len() as u8);
+                self.span = call.span;
+                let callee = self.chunk.expr(callee);
+                self.emit(Insn::CallHost { callee, nargs });
             }
-
-            // === Pass-through expressions ===
-            ExprKind::Cast { expr: inner, .. }
-            | ExprKind::TypeCheck { expr: inner, .. }
-            | ExprKind::Meta { expr: inner, .. }
-            | ExprKind::Untyped(inner)
-            | ExprKind::Inline(inner) => {
-                self.compile_expr(inner)?;
-            }
-
-            // === Throw ===
-            ExprKind::Throw(inner) => {
-                self.compile_expr(inner)?;
-                // Throw is compiled as a special builtin call
-                self.emitter.emit_u16_u8(Op::CallBuiltin, 0xFFFF, 1); // sentinel for throw
-            }
-
-            // === Switch ===
-            ExprKind::Switch {
-                expr: scrutinee,
-                cases,
-                default,
-            } => {
-                self.compile_switch(scrutinee, cases, default.as_deref(), expr.span)?;
-            }
-
-            // === Try/catch/finally ===
-            ExprKind::Try {
-                expr: try_body,
-                catches,
-                finally_block,
-            } => {
-                // Simplified: just compile try body, if it errors fall through
-                // Full exception handling is Phase 6
-                self.compile_expr(try_body)?;
-                // TODO: proper try/catch bytecode in Phase 6
-                let _ = (catches, finally_block);
-            }
-
-            // === Function literal ===
-            ExprKind::Function(func) => {
-                self.compile_function_literal(func, expr.span)?;
-            }
-
-            // === Arrow function ===
-            ExprKind::Arrow { params, expr: body } => {
-                self.compile_arrow(params, body, expr.span)?;
-            }
-
-            // === Macro/Reify/Dollar ===
-            ExprKind::Macro(inner) | ExprKind::Reify(inner) => {
-                self.compile_expr(inner)?;
-                self.emitter.emit_op(Op::Reify);
-            }
-            ExprKind::DollarIdent { name, arg } => {
-                if let Some(arg_expr) = arg {
-                    self.compile_expr(arg_expr)?;
-                    let kind_idx = self.chunk.intern_string(name);
-                    self.emitter.emit_u16(Op::DollarSplice, kind_idx);
-                } else if let Some(slot) = self.locals.resolve(name) {
-                    self.emitter.emit_u16(Op::LoadLocal, slot);
-                } else {
-                    return Err(CompileError::new(
-                        format!("undefined variable '${}'", name),
-                        expr.span,
-                    ));
-                }
-            }
-
-            _ => {
-                return Err(CompileError::new(
-                    format!(
-                        "unsupported expression: {:?}",
-                        std::mem::discriminant(&expr.kind)
-                    ),
-                    expr.span,
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Compile a block of statements.
-    fn compile_block(
-        &mut self,
-        elements: &[BlockElement],
-        _span: Span,
-    ) -> Result<(), CompileError> {
-        self.locals.push_scope();
-
-        if elements.is_empty() {
-            self.emitter.emit_op(Op::PushNull);
-        } else {
-            for (i, elem) in elements.iter().enumerate() {
-                match elem {
-                    BlockElement::Expr(expr) => {
-                        self.compile_expr(expr)?;
-                        // Pop intermediate values, keep the last one
-                        if i < elements.len() - 1 {
-                            self.emitter.emit_op(Op::Pop);
-                        }
-                    }
-                    BlockElement::Import(_) | BlockElement::Using(_) => {
-                        // Skip imports in macro context
-                        if i == elements.len() - 1 {
-                            self.emitter.emit_op(Op::PushNull);
-                        }
-                    }
-                    _ => {
-                        if i == elements.len() - 1 {
-                            self.emitter.emit_op(Op::PushNull);
-                        }
-                    }
-                }
-            }
-        }
-
-        self.locals.pop_scope();
-        Ok(())
-    }
-
-    /// Emit a binary operation opcode.
-    fn emit_binary_op(&mut self, op: &BinaryOp, span: Span) -> Result<(), CompileError> {
-        match op {
-            BinaryOp::Add => self.emitter.emit_op(Op::Add),
-            BinaryOp::Sub => self.emitter.emit_op(Op::Sub),
-            BinaryOp::Mul => self.emitter.emit_op(Op::Mul),
-            BinaryOp::Div => self.emitter.emit_op(Op::Div),
-            BinaryOp::Mod => self.emitter.emit_op(Op::Mod),
-            BinaryOp::Eq => self.emitter.emit_op(Op::Eq),
-            BinaryOp::NotEq => self.emitter.emit_op(Op::NotEq),
-            BinaryOp::Lt => self.emitter.emit_op(Op::Lt),
-            BinaryOp::Le => self.emitter.emit_op(Op::Le),
-            BinaryOp::Gt => self.emitter.emit_op(Op::Gt),
-            BinaryOp::Ge => self.emitter.emit_op(Op::Ge),
-            BinaryOp::BitAnd => self.emitter.emit_op(Op::BitAnd),
-            BinaryOp::BitOr => self.emitter.emit_op(Op::BitOr),
-            BinaryOp::BitXor => self.emitter.emit_op(Op::BitXor),
-            BinaryOp::Shl => self.emitter.emit_op(Op::Shl),
-            BinaryOp::Shr => self.emitter.emit_op(Op::Shr),
-            BinaryOp::Ushr => self.emitter.emit_op(Op::Ushr),
-            BinaryOp::NullCoal => self.emitter.emit_op(Op::NullCoal),
-            BinaryOp::And | BinaryOp::Or => unreachable!("handled via short-circuit"),
-            _ => {
-                return Err(CompileError::new(
-                    format!("unsupported binary op: {:?}", op),
-                    span,
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Compile pre-increment/decrement on an identifier.
-    fn compile_pre_inc_dec(
-        &mut self,
-        op: &UnaryOp,
-        inner: &Expr,
-        span: Span,
-    ) -> Result<(), CompileError> {
-        if let ExprKind::Ident(name) = &inner.kind {
-            if let Some(slot) = self.locals.resolve(name) {
-                self.emitter.emit_u16(Op::LoadLocal, slot);
-                match op {
-                    UnaryOp::PreIncr => self.emitter.emit_op(Op::Incr),
-                    UnaryOp::PreDecr => self.emitter.emit_op(Op::Decr),
-                    _ => unreachable!(),
-                }
-                self.emitter.emit_u16(Op::StoreLocal, slot);
-                // StoreLocal doesn't pop, so the incremented value is on top
-            } else {
-                return Err(CompileError::new(
-                    format!("undefined variable '{}'", name),
-                    span,
-                ));
-            }
-        } else {
-            return Err(CompileError::new("pre-inc/dec requires identifier", span));
-        }
-        Ok(())
-    }
-
-    /// Compile post-increment/decrement on an identifier.
-    fn compile_post_inc_dec(
-        &mut self,
-        op: &UnaryOp,
-        inner: &Expr,
-        span: Span,
-    ) -> Result<(), CompileError> {
-        if let ExprKind::Ident(name) = &inner.kind {
-            if let Some(slot) = self.locals.resolve(name) {
-                self.emitter.emit_u16(Op::LoadLocal, slot); // push original
-                self.emitter.emit_op(Op::Dup); // dup for returning original
-                match op {
-                    UnaryOp::PostIncr => self.emitter.emit_op(Op::Incr),
-                    UnaryOp::PostDecr => self.emitter.emit_op(Op::Decr),
-                    _ => unreachable!(),
-                }
-                self.emitter.emit_u16(Op::StoreLocal, slot); // store incremented
-                self.emitter.emit_op(Op::Pop); // pop the incremented, leaving original
-            } else {
-                return Err(CompileError::new(
-                    format!("undefined variable '{}'", name),
-                    span,
-                ));
-            }
-        } else {
-            return Err(CompileError::new("post-inc/dec requires identifier", span));
-        }
-        Ok(())
-    }
-
-    /// Compile assignment.
-    fn compile_assignment(
-        &mut self,
-        left: &Expr,
-        op: &AssignOp,
-        right: &Expr,
-        span: Span,
-    ) -> Result<(), CompileError> {
-        match &left.kind {
-            ExprKind::Ident(name) => {
-                if *op != AssignOp::Assign {
-                    // Compound assignment: load current value, compute, store
-                    if let Some(slot) = self.locals.resolve(name) {
-                        self.emitter.emit_u16(Op::LoadLocal, slot);
-                        self.compile_expr(right)?;
-                        self.emit_compound_op(op, span)?;
-                        self.emitter.emit_u16(Op::StoreLocal, slot);
-                    } else {
-                        return Err(CompileError::new(
-                            format!("undefined variable '{}'", name),
-                            span,
-                        ));
-                    }
-                } else {
-                    self.compile_expr(right)?;
-                    if let Some(slot) = self.locals.resolve(name) {
-                        self.emitter.emit_u16(Op::StoreLocal, slot);
-                    } else {
-                        // Variable doesn't exist — define it (mimics tree-walker behavior)
-                        let slot = self.locals.define(name);
-                        self.chunk.register_local_name(slot, name.clone());
-                        self.emitter.emit_u16(Op::DefineLocal, slot);
-                    }
-                }
+            ExprKind::Ident(name) if name == "trace" => {
+                return self.refuse("a local named like a builtin");
             }
             ExprKind::Field {
                 expr: base, field, ..
             } => {
-                // Check if base is a local variable — use SetFieldLocal for in-place mutation
-                let local_slot = if let ExprKind::Ident(name) = &base.kind {
-                    self.locals.resolve(name)
-                } else {
-                    None
-                };
-
-                if *op != AssignOp::Assign {
-                    // Compound field assignment
-                    if let Some(slot) = local_slot {
-                        // Optimized path: read from local, compute, write back to local
-                        let name_idx = self.chunk.intern_string(field);
-                        self.emitter.emit_u16(Op::LoadLocal, slot);
-                        self.emitter.emit_u16(Op::GetField, name_idx);
-                        self.compile_expr(right)?;
-                        self.emit_compound_op(op, span)?;
-                        self.emitter.emit_u16_u16(Op::SetFieldLocal, slot, name_idx);
-                    } else {
-                        self.compile_expr(base)?;
-                        self.emitter.emit_op(Op::Dup); // keep base for SetField
-                        let name_idx = self.chunk.intern_string(field);
-                        self.emitter.emit_u16(Op::GetField, name_idx);
-                        self.compile_expr(right)?;
-                        self.emit_compound_op(op, span)?;
-                        self.emitter.emit_u16(Op::SetField, name_idx);
-                    }
-                } else {
-                    let name_idx = self.chunk.intern_string(field);
-                    if let Some(slot) = local_slot {
-                        // Optimized: modify local in-place
-                        self.compile_expr(right)?;
-                        self.emitter.emit_u16_u16(Op::SetFieldLocal, slot, name_idx);
-                    } else {
-                        self.compile_expr(base)?;
-                        self.compile_expr(right)?;
-                        self.emitter.emit_u16(Op::SetField, name_idx);
-                    }
-                }
-            }
-            ExprKind::Index {
-                expr: base, index, ..
-            } => {
-                if *op != AssignOp::Assign {
-                    // Compound index assignment
-                    self.compile_expr(base)?;
-                    self.compile_expr(index)?;
-                    self.emitter.emit_op(Op::Dup); // TODO: need to dup both base and index
-                    // This is simplified; full implementation in Phase 5
-                    self.compile_expr(right)?;
-                    self.emit_compound_op(op, span)?;
-                    self.emitter.emit_op(Op::SetIndex);
-                } else {
-                    self.compile_expr(base)?;
-                    self.compile_expr(index)?;
-                    self.compile_expr(right)?;
-                    self.emitter.emit_op(Op::SetIndex);
-                }
-            }
-            _ => {
-                return Err(CompileError::new("invalid assignment target", span));
-            }
-        }
-        Ok(())
-    }
-
-    /// Emit the binary op for a compound assignment.
-    fn emit_compound_op(&mut self, op: &AssignOp, span: Span) -> Result<(), CompileError> {
-        match op {
-            AssignOp::AddAssign => self.emitter.emit_op(Op::Add),
-            AssignOp::SubAssign => self.emitter.emit_op(Op::Sub),
-            AssignOp::MulAssign => self.emitter.emit_op(Op::Mul),
-            AssignOp::DivAssign => self.emitter.emit_op(Op::Div),
-            AssignOp::ModAssign => self.emitter.emit_op(Op::Mod),
-            AssignOp::AndAssign => self.emitter.emit_op(Op::BitAnd),
-            AssignOp::OrAssign => self.emitter.emit_op(Op::BitOr),
-            AssignOp::XorAssign => self.emitter.emit_op(Op::BitXor),
-            AssignOp::ShlAssign => self.emitter.emit_op(Op::Shl),
-            AssignOp::ShrAssign => self.emitter.emit_op(Op::Shr),
-            AssignOp::Assign => unreachable!(),
-            _ => {
-                return Err(CompileError::new(
-                    format!("unsupported compound op: {:?}", op),
-                    span,
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Compile a for-in loop.
-    fn compile_for_in(
-        &mut self,
-        var: &str,
-        iter: &Expr,
-        body: &Expr,
-        _span: Span,
-    ) -> Result<(), CompileError> {
-        self.locals.push_scope();
-
-        // Evaluate iterable and store to temp
-        self.compile_expr(iter)?;
-        let iter_slot = self.locals.define("__iter");
-        self.emitter.emit_u16(Op::DefineLocal, iter_slot);
-        self.emitter.emit_op(Op::Pop);
-
-        // Get length: iter.length
-        self.emitter.emit_u16(Op::LoadLocal, iter_slot);
-        let length_idx = self.chunk.intern_string("length");
-        self.emitter.emit_u16(Op::GetField, length_idx);
-        let len_slot = self.locals.define("__len");
-        self.emitter.emit_u16(Op::DefineLocal, len_slot);
-        self.emitter.emit_op(Op::Pop);
-
-        // Counter = 0
-        self.emitter.emit_op(Op::PushInt0);
-        let idx_slot = self.locals.define("__idx");
-        self.emitter.emit_u16(Op::DefineLocal, idx_slot);
-        self.emitter.emit_op(Op::Pop);
-
-        // Loop var
-        self.emitter.emit_op(Op::PushNull);
-        let var_slot = self.locals.define(var);
-        self.chunk.register_local_name(var_slot, var.to_string());
-        self.emitter.emit_u16(Op::DefineLocal, var_slot);
-        self.emitter.emit_op(Op::Pop);
-
-        // Loop condition
-        let loop_start = self.emitter.offset();
-        self.loop_stack.push(LoopContext {
-            condition_offset: loop_start,
-            break_patches: Vec::new(),
-        });
-
-        self.emitter.emit_u16(Op::LoadLocal, idx_slot);
-        self.emitter.emit_u16(Op::LoadLocal, len_slot);
-        self.emitter.emit_op(Op::Lt);
-        let exit_jump = self.emitter.emit_jump(Op::JumpIfFalse);
-
-        // iter[idx] → loop var
-        self.emitter.emit_u16(Op::LoadLocal, iter_slot);
-        self.emitter.emit_u16(Op::LoadLocal, idx_slot);
-        self.emitter.emit_op(Op::GetIndex);
-        self.emitter.emit_u16(Op::StoreLocal, var_slot);
-        self.emitter.emit_op(Op::Pop);
-
-        // Body
-        self.compile_expr(body)?;
-        self.emitter.emit_op(Op::Pop);
-
-        // Increment counter
-        self.emitter.emit_u16(Op::LoadLocal, idx_slot);
-        self.emitter.emit_op(Op::Incr);
-        self.emitter.emit_u16(Op::StoreLocal, idx_slot);
-        self.emitter.emit_op(Op::Pop);
-
-        // Back to condition
-        self.emitter.emit_loop(Op::Jump, loop_start);
-        self.emitter.patch_jump(exit_jump);
-
-        let ctx = self.loop_stack.pop().unwrap();
-        for patch in ctx.break_patches {
-            self.emitter.patch_jump(patch);
-        }
-
-        self.locals.pop_scope();
-        self.emitter.emit_op(Op::PushNull);
-        Ok(())
-    }
-
-    /// Compile string interpolation.
-    fn compile_string_interpolation(
-        &mut self,
-        parts: &[parser::StringPart],
-    ) -> Result<(), CompileError> {
-        if parts.is_empty() {
-            let idx = self.chunk.add_constant(MacroValue::String(Arc::from("")));
-            self.emitter.emit_u16(Op::Const, idx);
-            return Ok(());
-        }
-
-        // Compile first part
-        let mut count = 0;
-        for part in parts {
-            match part {
-                parser::StringPart::Literal(s) => {
-                    let idx = self
-                        .chunk
-                        .add_constant(MacroValue::String(Arc::from(s.as_str())));
-                    self.emitter.emit_u16(Op::Const, idx);
-                    count += 1;
-                }
-                parser::StringPart::Interpolation(expr) => {
-                    self.compile_expr(expr)?;
-                    // Will be converted to string via Add semantics
-                    count += 1;
-                }
-            }
-        }
-
-        // Concatenate all parts with Add
-        for _ in 1..count {
-            self.emitter.emit_op(Op::Add);
-        }
-        Ok(())
-    }
-
-    /// Compile a function call.
-    fn compile_call(
-        &mut self,
-        callee: &Expr,
-        args: &[Expr],
-        span: Span,
-    ) -> Result<(), CompileError> {
-        match &callee.kind {
-            // Static method call: Class.method(args)
-            ExprKind::Field {
-                expr: base,
-                field: method,
-                ..
-            } => {
-                if let ExprKind::Ident(class_name) = &base.kind
-                    && self.locals.resolve(class_name).is_none()
-                {
-                    // Check if this is a known static call pattern
-                    let class_idx = self.chunk.intern_string(class_name);
-                    let method_idx = self.chunk.intern_string(method);
-
+                if self.hosted(base) {
+                    let math = match (&base.kind, field.as_str(), args.len()) {
+                        (ExprKind::Ident(name), "min", 2) if name == "Math" => Some(MathFn::Min),
+                        (ExprKind::Ident(name), "max", 2) if name == "Math" => Some(MathFn::Max),
+                        _ => None,
+                    };
                     for arg in args {
-                        self.compile_expr(arg)?;
+                        self.value(arg)?;
                     }
-                    self.emitter.emit_u16_u16_u8(
-                        Op::CallStatic,
-                        class_idx,
-                        method_idx,
-                        args.len() as u8,
-                    );
+                    self.span = call.span;
+                    let callee = self.chunk.expr(callee);
+                    match math {
+                        Some(func) => self.emit(Insn::Math { func, callee }),
+                        None => self.emit(Insn::CallHost { callee, nargs }),
+                    };
                 } else {
-                    // Method call on expression: expr.method(args)
-                    self.compile_expr(base)?;
-                    for arg in args {
-                        self.compile_expr(arg)?;
+                    if matches!(base.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
+                        return self.refuse("a method call on a field or an element");
                     }
-                    let method_idx = self.chunk.intern_string(method);
-                    self.emitter
-                        .emit_u16_u8(Op::CallMethod, method_idx, args.len() as u8);
+                    let place = match &base.kind {
+                        ExprKind::Ident(name) => self.resolve(name).unwrap_or(NO_PLACE),
+                        _ => NO_PLACE,
+                    };
+                    self.expr(base)?;
+                    for arg in args {
+                        self.value(arg)?;
+                    }
+                    self.span = call.span;
+                    let name = self.chunk.string(field);
+                    let fast = match (field.as_str(), nargs) {
+                        ("push", 1) => Fast::ArrayPush,
+                        ("charAt", 1) => Fast::CharAt,
+                        ("charCodeAt", 1) => Fast::CharCodeAt,
+                        _ => Fast::None,
+                    };
+                    self.emit(Insn::CallMethod {
+                        name,
+                        nargs,
+                        place,
+                        fast,
+                    });
                 }
             }
             _ => {
-                // General call: callee(args)
-                self.compile_expr(callee)?;
+                self.expr(callee)?;
                 for arg in args {
-                    self.compile_expr(arg)?;
+                    self.value(arg)?;
                 }
-                self.emitter.emit_u8(Op::Call, args.len() as u8);
+                self.span = call.span;
+                self.emit(Insn::CallValue(nargs));
             }
         }
         Ok(())
-    }
-
-    /// Compile a switch expression.
-    fn compile_switch(
-        &mut self,
-        scrutinee: &Expr,
-        cases: &[parser::Case],
-        default: Option<&Expr>,
-        _span: Span,
-    ) -> Result<(), CompileError> {
-        // Compile scrutinee and store in temp
-        self.compile_expr(scrutinee)?;
-        let temp_slot = self.locals.define("__switch");
-        self.emitter.emit_u16(Op::DefineLocal, temp_slot);
-        self.emitter.emit_op(Op::Pop);
-
-        let mut end_patches = Vec::new();
-
-        for case in cases {
-            // For each pattern in the case
-            let mut next_case_patch = None;
-            for pattern in &case.patterns {
-                match pattern {
-                    parser::Pattern::Const(pat_expr) => {
-                        self.emitter.emit_u16(Op::LoadLocal, temp_slot);
-                        self.compile_expr(pat_expr)?;
-                        self.emitter.emit_op(Op::Eq);
-                        next_case_patch = Some(self.emitter.emit_jump(Op::JumpIfFalse));
-                    }
-                    parser::Pattern::Underscore => {
-                        // Always matches — no test needed
-                    }
-                    parser::Pattern::Var(name) => {
-                        // Bind scrutinee to variable
-                        self.emitter.emit_u16(Op::LoadLocal, temp_slot);
-                        let var_slot = self.locals.define(name);
-                        self.chunk.register_local_name(var_slot, name.clone());
-                        self.emitter.emit_u16(Op::DefineLocal, var_slot);
-                        self.emitter.emit_op(Op::Pop);
-                    }
-                    _ => {
-                        // Unsupported pattern — skip
-                        next_case_patch = Some(self.emitter.emit_jump(Op::Jump));
-                    }
-                }
-            }
-
-            // Compile case body
-            self.compile_expr(&case.body)?;
-            end_patches.push(self.emitter.emit_jump(Op::Jump));
-
-            // Patch the "next case" jump
-            if let Some(patch) = next_case_patch {
-                self.emitter.patch_jump(patch);
-            }
-        }
-
-        // Default case
-        if let Some(default_body) = default {
-            self.compile_expr(default_body)?;
-        } else {
-            self.emitter.emit_op(Op::PushNull);
-        }
-
-        // Patch all end jumps
-        for patch in end_patches {
-            self.emitter.patch_jump(patch);
-        }
-
-        Ok(())
-    }
-
-    /// Compile a function literal.
-    fn compile_function_literal(
-        &mut self,
-        func: &parser::Function,
-        _span: Span,
-    ) -> Result<(), CompileError> {
-        let params: Vec<MacroParam> = func
-            .params
-            .iter()
-            .map(|p| MacroParam {
-                name: p.name.clone(),
-                optional: p.optional,
-                rest: p.rest,
-                default_value: p.default_value.clone(),
-                type_hint: p.type_hint.clone(),
-            })
-            .collect();
-
-        if let Some(body) = &func.body {
-            let chunk = BytecodeCompiler::compile(&func.name, &params, body)
-                .map_err(|e| CompileError::new(e.message, _span))?;
-            let chunk_idx = self.chunk.add_closure(chunk);
-            self.emitter.emit_u16(Op::MakeClosure, chunk_idx);
-        } else {
-            self.emitter.emit_op(Op::PushNull);
-        }
-        Ok(())
-    }
-
-    /// Compile an arrow function.
-    fn compile_arrow(
-        &mut self,
-        params: &[parser::ArrowParam],
-        body: &Expr,
-        span: Span,
-    ) -> Result<(), CompileError> {
-        let macro_params: Vec<MacroParam> = params
-            .iter()
-            .map(|p| MacroParam {
-                name: p.name.clone(),
-                optional: false,
-                rest: false,
-                default_value: None,
-                type_hint: None,
-            })
-            .collect();
-
-        let chunk = BytecodeCompiler::compile("<arrow>", &macro_params, body)
-            .map_err(|e| CompileError::new(e.message, span))?;
-        let chunk_idx = self.chunk.add_closure(chunk);
-        self.emitter.emit_u16(Op::MakeClosure, chunk_idx);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::opcode::Reader;
-    use super::*;
-
-    fn make_expr(kind: ExprKind) -> Expr {
-        Expr {
-            kind,
-            span: Span { start: 0, end: 0 },
-        }
-    }
-
-    #[test]
-    fn test_compile_int_literal() {
-        let expr = make_expr(ExprKind::Int(42));
-        let chunk = BytecodeCompiler::compile_expr_standalone(&expr).unwrap();
-
-        let mut r = Reader::new(&chunk.code);
-        assert_eq!(r.read_op(), Some(Op::Const));
-        let idx = r.read_u16();
-        assert_eq!(chunk.constants[idx as usize], MacroValue::Int(42));
-        assert_eq!(r.read_op(), Some(Op::Return)); // implicit return
-    }
-
-    #[test]
-    fn test_compile_int_zero_one_optimized() {
-        let expr0 = make_expr(ExprKind::Int(0));
-        let chunk0 = BytecodeCompiler::compile_expr_standalone(&expr0).unwrap();
-        assert_eq!(chunk0.code[0], Op::PushInt0 as u8);
-
-        let expr1 = make_expr(ExprKind::Int(1));
-        let chunk1 = BytecodeCompiler::compile_expr_standalone(&expr1).unwrap();
-        assert_eq!(chunk1.code[0], Op::PushInt1 as u8);
-    }
-
-    #[test]
-    fn test_compile_bool_null() {
-        let t = make_expr(ExprKind::Bool(true));
-        let chunk_t = BytecodeCompiler::compile_expr_standalone(&t).unwrap();
-        assert_eq!(chunk_t.code[0], Op::PushTrue as u8);
-
-        let f = make_expr(ExprKind::Bool(false));
-        let chunk_f = BytecodeCompiler::compile_expr_standalone(&f).unwrap();
-        assert_eq!(chunk_f.code[0], Op::PushFalse as u8);
-
-        let n = make_expr(ExprKind::Null);
-        let chunk_n = BytecodeCompiler::compile_expr_standalone(&n).unwrap();
-        assert_eq!(chunk_n.code[0], Op::PushNull as u8);
-    }
-
-    #[test]
-    fn test_compile_binary_add() {
-        // 2 + 3
-        let expr = make_expr(ExprKind::Binary {
-            left: Box::new(make_expr(ExprKind::Int(2))),
-            op: BinaryOp::Add,
-            right: Box::new(make_expr(ExprKind::Int(3))),
-        });
-        let chunk = BytecodeCompiler::compile_expr_standalone(&expr).unwrap();
-
-        let mut r = Reader::new(&chunk.code);
-        // Const(2)
-        assert_eq!(r.read_op(), Some(Op::Const));
-        let idx = r.read_u16();
-        assert_eq!(chunk.constants[idx as usize], MacroValue::Int(2));
-        // Const(3)
-        assert_eq!(r.read_op(), Some(Op::Const));
-        let idx = r.read_u16();
-        assert_eq!(chunk.constants[idx as usize], MacroValue::Int(3));
-        // Add
-        assert_eq!(r.read_op(), Some(Op::Add));
-        // Return
-        assert_eq!(r.read_op(), Some(Op::Return));
-    }
-
-    #[test]
-    fn test_compile_var_decl_and_load() {
-        // { var x = 42; x }
-        let block = make_expr(ExprKind::Block(vec![
-            BlockElement::Expr(make_expr(ExprKind::Var {
-                name: "x".to_string(),
-                type_hint: None,
-                expr: Some(Box::new(make_expr(ExprKind::Int(42)))),
-                attrs: Default::default(),
-            })),
-            BlockElement::Expr(make_expr(ExprKind::Ident("x".to_string()))),
-        ]));
-
-        let chunk = BytecodeCompiler::compile_expr_standalone(&block).unwrap();
-
-        let mut r = Reader::new(&chunk.code);
-        // Const(42)
-        assert_eq!(r.read_op(), Some(Op::Const));
-        let _ = r.read_u16();
-        // DefineLocal(0) -- x is slot 0
-        assert_eq!(r.read_op(), Some(Op::DefineLocal));
-        let slot = r.read_u16();
-        assert_eq!(slot, 0);
-        // Pop (intermediate value from var decl)
-        assert_eq!(r.read_op(), Some(Op::Pop));
-        // LoadLocal(0) -- load x
-        assert_eq!(r.read_op(), Some(Op::LoadLocal));
-        let slot = r.read_u16();
-        assert_eq!(slot, 0);
-        // Return
-        assert_eq!(r.read_op(), Some(Op::Return));
-    }
-
-    #[test]
-    fn test_compile_short_circuit_and() {
-        // true && false
-        let expr = make_expr(ExprKind::Binary {
-            left: Box::new(make_expr(ExprKind::Bool(true))),
-            op: BinaryOp::And,
-            right: Box::new(make_expr(ExprKind::Bool(false))),
-        });
-        let chunk = BytecodeCompiler::compile_expr_standalone(&expr).unwrap();
-
-        let mut r = Reader::new(&chunk.code);
-        assert_eq!(r.read_op(), Some(Op::PushTrue));
-        assert_eq!(r.read_op(), Some(Op::JumpIfFalseKeep));
-        let _offset = r.read_i16();
-        assert_eq!(r.read_op(), Some(Op::Pop));
-        assert_eq!(r.read_op(), Some(Op::PushFalse));
-        assert_eq!(r.read_op(), Some(Op::Return));
-    }
-
-    #[test]
-    fn test_compile_if_else() {
-        // if (true) 1 else 2
-        let expr = make_expr(ExprKind::If {
-            cond: Box::new(make_expr(ExprKind::Bool(true))),
-            then_branch: Box::new(make_expr(ExprKind::Int(1))),
-            else_branch: Some(Box::new(make_expr(ExprKind::Int(2)))),
-        });
-        let chunk = BytecodeCompiler::compile_expr_standalone(&expr).unwrap();
-
-        // Verify it compiles without error and contains jump instructions
-        let code = &chunk.code;
-        assert!(code.contains(&(Op::JumpIfFalse as u8)));
-        assert!(code.contains(&(Op::Jump as u8)));
-    }
-
-    #[test]
-    fn test_compile_return() {
-        let expr = make_expr(ExprKind::Return(Some(Box::new(make_expr(ExprKind::Int(
-            99,
-        ))))));
-        let chunk = BytecodeCompiler::compile_expr_standalone(&expr).unwrap();
-
-        let mut r = Reader::new(&chunk.code);
-        assert_eq!(r.read_op(), Some(Op::Const));
-        let _ = r.read_u16();
-        assert_eq!(r.read_op(), Some(Op::Return));
-    }
-
-    #[test]
-    fn test_compile_unary_neg() {
-        let expr = make_expr(ExprKind::Unary {
-            op: UnaryOp::Neg,
-            expr: Box::new(make_expr(ExprKind::Int(5))),
-        });
-        let chunk = BytecodeCompiler::compile_expr_standalone(&expr).unwrap();
-
-        let mut r = Reader::new(&chunk.code);
-        assert_eq!(r.read_op(), Some(Op::Const));
-        let _ = r.read_u16();
-        assert_eq!(r.read_op(), Some(Op::Neg));
-        assert_eq!(r.read_op(), Some(Op::Return));
-    }
-
-    #[test]
-    fn test_compile_array_literal() {
-        // [1, 2, 3]
-        let expr = make_expr(ExprKind::Array(vec![
-            make_expr(ExprKind::Int(1)),
-            make_expr(ExprKind::Int(2)),
-            make_expr(ExprKind::Int(3)),
-        ]));
-        let chunk = BytecodeCompiler::compile_expr_standalone(&expr).unwrap();
-
-        // Should contain MakeArray(3)
-        assert!(chunk.code.contains(&(Op::MakeArray as u8)));
     }
 }

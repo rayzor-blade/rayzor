@@ -166,11 +166,7 @@ mod tests {
         let definition = registry.get_macro("Host.check").unwrap().clone();
         let mut interpreter = MacroInterpreter::new(registry);
         interpreter.vm = Some(MacroVm::new());
-        interpreter.scheduler = Some(MorselScheduler {
-            call_counts: BTreeMap::new(),
-            threshold: 1,
-            classes_compiled: false,
-        });
+        interpreter.scheduler = Some(MorselScheduler { threshold: 0 });
         for _ in 0..3 {
             assert_eq!(
                 interpreter
@@ -179,7 +175,7 @@ mod tests {
                 MacroValue::Int(7)
             );
         }
-        assert!(interpreter.registry.get_compiled("Host.check").is_some());
+        assert!(interpreter.is_compiled("Host.check"));
     }
 
     #[test]

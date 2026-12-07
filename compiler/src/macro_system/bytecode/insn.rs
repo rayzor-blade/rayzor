@@ -1,0 +1,147 @@
+//! Instructions of the macro bytecode VM.
+//!
+//! A chunk is a flat `Vec<Insn>`; jump targets are indices into it. Locals are
+//! the first `local_count` stack slots and the operand stack grows above them.
+
+use parser::{BinaryOp, UnaryOp};
+
+/// Marks a method call whose receiver is not a local.
+pub const NO_PLACE: u16 = u16::MAX;
+
+/// A method the VM runs itself when the receiver has the type that has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fast {
+    None,
+    /// `array.push(x)`
+    ArrayPush,
+    /// `string.charAt(i)`
+    CharAt,
+    /// `string.charCodeAt(i)`
+    CharCodeAt,
+}
+
+/// A `Math` function the VM runs itself on numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathFn {
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Insn {
+    /// Push `constants[i]`.
+    Const(u16),
+    Null,
+    True,
+    False,
+    Int(i64),
+    Pop,
+    Dup,
+    /// Push local `slot`.
+    Load(u16),
+    /// Pop into local `slot`.
+    Store(u16),
+    /// Pop right and left, push `left op right`.
+    Binary(BinaryOp),
+    /// `current op= right` on `[right, current]`.
+    Compound(BinaryOp),
+    /// Pop one value, push `op value`; never an increment or decrement.
+    Unary(UnaryOp),
+    /// `++x`, `x--`, ... on a local; pushes the expression's value.
+    IncDec {
+        slot: u16,
+        incr: bool,
+        pre: bool,
+    },
+    Jump(u32),
+    /// Pop; jump when the value is falsy.
+    JumpIfFalse(u32),
+    /// `&&`: when the left operand is a falsy Bool or Null, replace it with
+    /// `false` and jump; otherwise leave it.
+    AndShort(u32),
+    /// `||`: when the left operand is a truthy Bool or Null, replace it with
+    /// `true` and jump; otherwise leave it.
+    OrShort(u32),
+    /// Pop the result and leave the chunk.
+    Return,
+    /// Pop `nargs` arguments and the callee, call it.
+    CallValue(u8),
+    /// Pop `nargs` arguments and the receiver; call a method. `place` is the
+    /// receiver's local, which an abstract method may reassign.
+    CallMethod {
+        name: u16,
+        nargs: u8,
+        place: u16,
+        fast: Fast,
+    },
+    /// Pop `nargs` arguments, call the callee `exprs[callee]` names.
+    CallHost {
+        callee: u16,
+        nargs: u8,
+    },
+    /// Push the value of `exprs[i]`, evaluated by the interpreter.
+    EvalHost(u16),
+    /// `base.name`; `length` marks a field named `length`.
+    GetField {
+        name: u16,
+        length: bool,
+    },
+    /// `Math.f(a, b)`, or the call `exprs[callee]` where `Math` is not the standard one.
+    Math {
+        func: MathFn,
+        callee: u16,
+    },
+    GetIndex,
+    /// Pop `n` values into an Array.
+    MakeArray(u16),
+    /// Convert the top value to `types[i]`.
+    Coerce(u16),
+    /// Pop an iterable and start iterating it.
+    IterStart,
+    /// Store the next item in `var`, or jump to `exit` when there is none.
+    IterNext {
+        var: u16,
+        exit: u32,
+    },
+    /// Drop the innermost iteration.
+    IterEnd,
+}
+
+impl Insn {
+    /// How the instruction changes the operand stack depth.
+    pub fn effect(self) -> i32 {
+        use Insn::*;
+        match self {
+            Const(_)
+            | Null
+            | True
+            | False
+            | Int(_)
+            | Dup
+            | Load(_)
+            | IncDec { .. }
+            | EvalHost(_) => 1,
+            Pop
+            | Store(_)
+            | Binary(_)
+            | Compound(_)
+            | JumpIfFalse(_)
+            | Return
+            | GetIndex
+            | IterStart
+            | Math { .. } => -1,
+            Unary(_)
+            | Jump(_)
+            | AndShort(_)
+            | OrShort(_)
+            | GetField { .. }
+            | Coerce(_)
+            | IterNext { .. }
+            | IterEnd => 0,
+            CallValue(nargs) => -(nargs as i32),
+            CallMethod { nargs, .. } => -(nargs as i32),
+            CallHost { nargs, .. } => 1 - nargs as i32,
+            MakeArray(count) => 1 - count as i32,
+        }
+    }
+}

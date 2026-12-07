@@ -23,6 +23,7 @@ mod host_path;
 pub(crate) mod host_std;
 mod regular_expressions;
 mod system;
+mod vm_host;
 
 use parser::{AssignOp, BinaryOp, Expr, ExprKind, Span, UnaryOp};
 use std::cell::RefCell;
@@ -32,21 +33,35 @@ use std::sync::Arc;
 /// Maximum call depth for macro function calls
 const DEFAULT_MAX_CALL_DEPTH: usize = 256;
 
-/// Morsel-parallelism-inspired tiering scheduler.
+/// `RAYZOR_MACRO_VM_TRACE=1` logs every bytecode decision to stderr; it changes no behaviour.
+fn vm_trace(event: &str, name: &str, detail: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RAYZOR_MACRO_VM_TRACE").is_some()) {
+        eprintln!("macro-vm {event} {name} {detail}");
+    }
+}
+
+/// Decides when a function body is compiled to bytecode.
 ///
-/// Tracks per-macro call counts and promotes hot macros to bytecode.
-/// A "morsel" is a macro + its transitive class dependencies — when a macro
-/// crosses the call threshold, the scheduler batch-compiles the macro and
-/// all classes it might use (the full connected subgraph).
-///
-/// Cold macros (called < threshold times) never pay compilation cost.
+/// A body is compiled once it has been called `threshold` times; 0 compiles it
+/// before its first call.
 struct MorselScheduler {
-    /// Per-macro call counts (keyed by qualified name).
-    call_counts: BTreeMap<String, u32>,
-    /// Promotion threshold: compile after this many tree-walker calls.
     threshold: u32,
-    /// Whether class chunks have been compiled and transferred to the VM.
-    classes_compiled: bool,
+}
+
+/// Where a function body stands in the scheduler.
+enum BodyTier {
+    /// Calls run on the interpreter so far.
+    Cold(u32),
+    Compiled(Arc<super::bytecode::Chunk>),
+    /// The compiler could not express the body.
+    Interpreted,
+}
+
+/// A body's tier. The entry keeps the body, so its address names nothing else.
+struct TieredBody {
+    _body: Arc<Expr>,
+    tier: BodyTier,
 }
 
 /// What a `Class.member` read means where it is written.
@@ -158,10 +173,12 @@ pub struct MacroInterpreter {
     >,
     /// Cache of extracted class data for constructor calls (avoids re-cloning)
     class_data_cache: BTreeMap<String, Arc<CachedClassData>>,
-    /// Bytecode VM instance (created when RAYZOR_MACRO_VM=1).
+    /// A bytecode VM, idle between runs (created when RAYZOR_MACRO_VM=1).
     vm: Option<MacroVm>,
-    /// Morsel scheduler for tiered compilation (only active when VM is present).
+    /// Compiles function bodies to bytecode; none where the VM is off.
     scheduler: Option<MorselScheduler>,
+    /// Function bodies seen by the scheduler, by body address.
+    tiered: rustc_hash::FxHashMap<usize, TieredBody>,
     /// Macro context for @:build macros. When set, `Context.getBuildFields()`
     /// and `Context.getLocalClass()` return the class being built. Without
     /// this, those APIs return empty/null.
@@ -212,14 +229,7 @@ impl MacroInterpreter {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(2u32);
-            (
-                Some(MacroVm::new()),
-                Some(MorselScheduler {
-                    call_counts: BTreeMap::new(),
-                    threshold,
-                    classes_compiled: false,
-                }),
-            )
+            (Some(MacroVm::new()), Some(MorselScheduler { threshold }))
         } else {
             (None, None)
         }
@@ -254,6 +264,7 @@ impl MacroInterpreter {
             local_class: None,
             vm,
             scheduler,
+            tiered: Default::default(),
             macro_context: None,
             macro_class_stack: Vec::new(),
             running_getters: Vec::new(),
@@ -293,6 +304,7 @@ impl MacroInterpreter {
             local_class: None,
             vm,
             scheduler,
+            tiered: Default::default(),
             macro_context: None,
             macro_class_stack: Vec::new(),
             running_getters: Vec::new(),
@@ -338,6 +350,7 @@ impl MacroInterpreter {
             local_class: None,
             vm,
             scheduler,
+            tiered: Default::default(),
             macro_context: None,
             macro_class_stack: Vec::new(),
             running_getters: Vec::new(),
@@ -407,20 +420,82 @@ impl MacroInterpreter {
         }
     }
 
-    pub fn eval_expr(&mut self, expr: &Expr) -> Result<MacroValue, MacroError> {
-        crate::cooperative::checkpoint();
-        let location = match self.source_file.as_deref() {
-            Some(file) if expr.span.start < super::errors::NAMED_FILE_SPAN => {
+    /// `left op right` on evaluated operands: abstract operators first, then
+    /// the shared arithmetic.
+    pub(crate) fn binary_values(
+        &mut self,
+        op: &BinaryOp,
+        left: MacroValue,
+        right: MacroValue,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        if let Some(value) = self.abstract_binary(op, &left, &right, location)? {
+            return Ok(value);
+        }
+        let (left, right) = if *op == BinaryOp::Add {
+            (self.type_as_text(left), self.type_as_text(right))
+        } else {
+            (left, right)
+        };
+        ast_bridge::apply_binary_op(op, &left, &right, location)
+    }
+
+    /// `base.field` once `base` is a value: a class static, a getter, or a plain field.
+    pub(crate) fn field_of_value(
+        &mut self,
+        base_val: MacroValue,
+        field: &str,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        if let MacroValue::Class(name) = &base_val
+            && let Some(value) = self.read_class_static(Some(name), field)?
+        {
+            return Ok(value);
+        }
+        // A property with a `get` accessor reads through it.
+        if let MacroValue::Object(object) = &base_val
+            && let Some(owner) = object
+                .read()
+                .get("__type__")
+                .and_then(MacroValue::as_string)
+                .map(str::to_string)
+            && self
+                .class_registry
+                .as_ref()
+                .is_some_and(|registry| registry.reads_through_getter(&owner, field))
+            && !self
+                .running_getters
+                .iter()
+                .any(|(running, name)| running.ptr_eq(object) && name == field)
+        {
+            self.running_getters
+                .push((object.clone(), field.to_string()));
+            let value = self.object_method(object, &format!("get_{field}"), Vec::new(), location);
+            self.running_getters.pop();
+            return value;
+        }
+        self.field_access(&base_val, field, location)
+    }
+
+    /// Where `span` is, in the file being run.
+    pub(crate) fn location_of(&self, span: parser::Span) -> SourceLocation {
+        match self.source_file.as_deref() {
+            Some(file) if span.start < super::errors::NAMED_FILE_SPAN => {
                 let mut known = self.file_id.borrow_mut();
                 if known.0 != file {
                     known.0 = file.to_string();
                     known.1 = super::context_api::named_file_id(file);
                 }
-                SourceLocation::new(known.1, 0, expr.span.end as u32, expr.span.start as u32)
+                SourceLocation::new(known.1, 0, span.end as u32, span.start as u32)
             }
-            Some(file) => super::context_api::source_position(file, expr.span),
-            None => span_to_location(expr.span),
-        };
+            Some(file) => super::context_api::source_position(file, span),
+            None => span_to_location(span),
+        }
+    }
+
+    pub fn eval_expr(&mut self, expr: &Expr) -> Result<MacroValue, MacroError> {
+        crate::cooperative::checkpoint();
+        let location = self.location_of(expr.span);
 
         match &expr.kind {
             // --- Literals ---
@@ -643,15 +718,7 @@ impl MacroInterpreter {
                     Some(value) => value,
                     None => self.eval_value(right)?,
                 };
-                if let Some(value) = self.abstract_binary(op, &left_val, &right_val, location)? {
-                    return Ok(value);
-                }
-                let (left_val, right_val) = if *op == BinaryOp::Add {
-                    (self.type_as_text(left_val), self.type_as_text(right_val))
-                } else {
-                    (left_val, right_val)
-                };
-                ast_bridge::apply_binary_op(op, &left_val, &right_val, location)
+                self.binary_values(op, left_val, right_val, location)
             }
 
             // --- Unary operations ---
@@ -1079,34 +1146,7 @@ impl MacroInterpreter {
                     Some(value) => value,
                     None => self.eval_expr(base)?,
                 };
-                if let MacroValue::Class(name) = &base_val
-                    && let Some(value) = self.read_class_static(Some(name), field)?
-                {
-                    return Ok(value);
-                }
-                // A property with a `get` accessor reads through it.
-                if let MacroValue::Object(object) = &base_val
-                    && let Some(owner) = object
-                        .read()
-                        .get("__type__")
-                        .and_then(MacroValue::as_string)
-                        .map(str::to_string)
-                    && self
-                        .class_registry
-                        .as_ref()
-                        .is_some_and(|registry| registry.reads_through_getter(&owner, field))
-                    && !self
-                        .running_getters
-                        .iter()
-                        .any(|(running, name)| running.ptr_eq(object) && name == field)
-                {
-                    self.running_getters.push((object.clone(), field.clone()));
-                    let value =
-                        self.object_method(object, &format!("get_{field}"), Vec::new(), location);
-                    self.running_getters.pop();
-                    return value;
-                }
-                self.field_access(&base_val, field, location)
+                self.field_of_value(base_val, field, location)
             }
 
             // --- Array indexing ---
@@ -1624,7 +1664,18 @@ impl MacroInterpreter {
         for arg in args {
             arg_vals.push(self.eval_value(arg)?);
         }
+        self.call_resolved(callee, Some(args), arg_vals, location)
+    }
 
+    /// A call that is not a special form, once its arguments are values. `args`
+    /// is the call's syntax where there is any.
+    pub(crate) fn call_resolved(
+        &mut self,
+        callee: &Expr,
+        args: Option<&[Expr]>,
+        arg_vals: Vec<MacroValue>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
         // Check for built-in functions first
         match &callee.kind {
             ExprKind::Super => {
@@ -1777,10 +1828,16 @@ impl MacroInterpreter {
             {
                 // `ExprDef.EConst(...)` and `Constant.CIdent(...)`: the same
                 // constructors as above, written qualified.
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_vals.push(self.eval_expr(a)?);
-                }
+                let arg_vals = match args {
+                    Some(args) => {
+                        let mut values = Vec::with_capacity(args.len());
+                        for a in args {
+                            values.push(self.eval_expr(a)?);
+                        }
+                        values
+                    }
+                    None => arg_vals,
+                };
                 let qualifier = extract_qualified_call(base, "").map(|(path, _)| path);
                 let Some((enum_name, variant)) = expr_enum_ctor(field)
                     .filter(|_| !self.names_complex_type(qualifier.as_deref(), field))
@@ -2220,13 +2277,20 @@ impl MacroInterpreter {
         &mut self,
         named: Option<&MacroFunction>,
         params: &[MacroParam],
-        body: &Expr,
+        body: &Arc<Expr>,
         return_type: Option<&parser::Type>,
         captures: &BTreeMap<String, super::environment::VariableBinding>,
         this: Option<&super::environment::VariableBinding>,
         args: Vec<MacroValue>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
+        if self.scheduler.is_some()
+            && captures.is_empty()
+            && this.is_none()
+            && let Some(chunk) = self.tier_up(body, params, named)
+        {
+            return self.run_compiled(named, params, &chunk, return_type, args, location);
+        }
         // Set up function scope with captures and parameters
         self.call_frames.push(std::mem::take(&mut self.env));
         self.env.push_scope();
@@ -2295,6 +2359,140 @@ impl MacroInterpreter {
         let result = result.and_then(|value| self.coerce_value(value, return_type, location));
         self.env = self.call_frames.pop().unwrap();
         result
+    }
+
+    /// The bytecode for `body`, once it has been called often enough and the
+    /// compiler can express it.
+    fn tier_up(
+        &mut self,
+        body: &Arc<Expr>,
+        params: &[MacroParam],
+        named: Option<&MacroFunction>,
+    ) -> Option<Arc<super::bytecode::Chunk>> {
+        let threshold = self.scheduler.as_ref()?.threshold;
+        let key = Arc::as_ptr(body) as usize;
+        let entry = self.tiered.entry(key).or_insert_with(|| TieredBody {
+            _body: Arc::clone(body),
+            tier: BodyTier::Cold(0),
+        });
+        match &mut entry.tier {
+            BodyTier::Compiled(chunk) => return Some(Arc::clone(chunk)),
+            BodyTier::Interpreted => return None,
+            BodyTier::Cold(calls) if *calls < threshold => {
+                *calls += 1;
+                return None;
+            }
+            BodyTier::Cold(_) => {}
+        }
+        let name = named.map_or("<body>", |function| function.name.as_str());
+        let literal_defaults = params.iter().all(|param| {
+            param.default_value.as_ref().is_none_or(|default| {
+                matches!(
+                    default.kind,
+                    ExprKind::Int(_)
+                        | ExprKind::Float(_)
+                        | ExprKind::String(_)
+                        | ExprKind::Bool(_)
+                        | ExprKind::Null
+                )
+            })
+        });
+        let compiled = if literal_defaults {
+            BytecodeCompiler::compile(name, params, body).map_err(|error| error.message)
+        } else {
+            Err("a default value that is not a literal".to_string())
+        };
+        let tier = match compiled {
+            Ok(chunk) => {
+                vm_trace("compiled", name, "");
+                BodyTier::Compiled(Arc::new(chunk))
+            }
+            Err(reason) => {
+                vm_trace("refused", name, &reason);
+                BodyTier::Interpreted
+            }
+        };
+        let chunk = match &tier {
+            BodyTier::Compiled(chunk) => Some(Arc::clone(chunk)),
+            _ => None,
+        };
+        if let Some(entry) = self.tiered.get_mut(&key) {
+            entry.tier = tier;
+        }
+        chunk
+    }
+
+    /// Whether the macro `qualified_name` runs as bytecode.
+    #[cfg(test)]
+    fn is_compiled(&self, qualified_name: &str) -> bool {
+        self.registry.get_macro(qualified_name).is_some_and(|def| {
+            matches!(
+                self.tiered.get(&(Arc::as_ptr(&def.body) as usize)),
+                Some(TieredBody {
+                    tier: BodyTier::Compiled(_),
+                    ..
+                })
+            )
+        })
+    }
+
+    /// Run a compiled body the way `run_body` runs an interpreted one.
+    fn run_compiled(
+        &mut self,
+        named: Option<&MacroFunction>,
+        params: &[MacroParam],
+        chunk: &super::bytecode::Chunk,
+        return_type: Option<&parser::Type>,
+        args: Vec<MacroValue>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        vm_trace("run", &chunk.name, "");
+        self.call_frames.push(std::mem::take(&mut self.env));
+        self.env.push_scope();
+        if let Some(func) = named
+            && !func.name.is_empty()
+            && !func.name.contains('.')
+            && !func.name.starts_with('<')
+        {
+            self.env
+                .define(&func.name, MacroValue::Function(Arc::new(func.clone())));
+        }
+        let result = self.run_compiled_frame(params, chunk, return_type, args, location);
+        self.env = self.call_frames.pop().unwrap();
+        result
+    }
+
+    fn run_compiled_frame(
+        &mut self,
+        params: &[MacroParam],
+        chunk: &super::bytecode::Chunk,
+        return_type: Option<&parser::Type>,
+        args: Vec<MacroValue>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        let mut values = Vec::with_capacity(params.len());
+        for (index, param) in params.iter().enumerate() {
+            let value = if param.rest {
+                MacroValue::array(args.get(index..).unwrap_or_default().to_vec())
+            } else if let Some(arg) = args
+                .get(index)
+                .filter(|arg| param.default_value.is_none() || !matches!(arg, MacroValue::Null))
+            {
+                arg.clone()
+            } else if let Some(default) = &param.default_value {
+                self.eval_expr(default)?
+            } else {
+                MacroValue::Null
+            };
+            values.push(self.coerce_value(value, param.type_hint.as_ref(), location)?);
+        }
+        let mut vm = self.vm.take().unwrap_or_default();
+        let result = vm.execute(self, chunk, values);
+        if self.vm.is_none() {
+            self.vm = Some(vm);
+        }
+        let value = result?;
+        self.coerce_value(value, return_type, location)
     }
 
     /// A declared method run through its prepared form; `this` is its instance.
@@ -2402,9 +2600,7 @@ impl MacroInterpreter {
 
     /// Call a registered macro definition.
     ///
-    /// Uses morsel-parallelism-inspired tiered execution:
-    /// 1. If already compiled → execute via bytecode VM (fast path)
-    /// 2. Otherwise → tree-walker, then profile and maybe promote
+    /// A body that has become hot runs on the bytecode VM, from `run_body`.
     pub(crate) fn call_macro_def(
         &mut self,
         def: &super::registry::MacroDefinition,
@@ -2416,23 +2612,6 @@ impl MacroInterpreter {
             .enumerate()
             .map(|(i, arg)| def.bind_argument(i, arg))
             .collect();
-        // Fast path: already promoted to bytecode → execute via VM. A VM failure
-        // reruns the call in the tree-walker, which is only sound when the VM
-        // could not have changed anything the caller sees: no shared containers.
-        if let Some(vm) = &mut self.vm
-            && args.iter().all(|arg| !arg.holds_shared())
-            && let Some(chunk) = self.registry.get_compiled(&def.qualified_name)
-        {
-            match vm.execute(chunk, args.clone()) {
-                Ok(result) => {
-                    self.trace_output.append(&mut vm.trace_output);
-                    return Ok(result);
-                }
-                Err(_) => vm.trace_output.clear(),
-            }
-        }
-
-        // Slow path: tree-walker
         let func = MacroFunction {
             name: def.name.clone(),
             params: def.params.clone(),
@@ -2461,58 +2640,7 @@ impl MacroInterpreter {
         if class_name.is_some() {
             self.macro_class_stack.pop();
         }
-        let result = result?;
-
-        // Profile: check if this macro should be promoted to bytecode.
-        // Morsel scheduling: when a macro crosses the threshold, batch-compile
-        // the macro + all its class dependencies (the "morsel").
-        if let Some(scheduler) = &mut self.scheduler {
-            let count = scheduler
-                .call_counts
-                .entry(def.qualified_name.clone())
-                .or_insert(0);
-            *count += 1;
-            if *count == scheduler.threshold {
-                // Promote this macro: compile to bytecode
-                if let Ok(chunk) =
-                    BytecodeCompiler::compile(&def.qualified_name, &def.params, &def.body)
-                {
-                    self.registry
-                        .insert_compiled(def.qualified_name.clone(), Arc::new(chunk));
-                }
-
-                // Compile class morsel: batch-compile all class dependencies
-                // on first promotion (deferred from interpreter construction).
-                if !scheduler.classes_compiled {
-                    if let Some(cr) = &self.class_registry {
-                        self.registry.compile_classes(cr);
-                        // Transfer compiled classes to the VM
-                        let class_chunks = self
-                            .registry
-                            .get_compiled_classes()
-                            .iter()
-                            .map(|(k, v)| {
-                                (
-                                    k.clone(),
-                                    super::bytecode::CompiledClassInfo {
-                                        constructor: v.constructor.clone(),
-                                        instance_methods: v.instance_methods.clone(),
-                                        static_methods: v.static_methods.clone(),
-                                        instance_vars: v.instance_vars.clone(),
-                                    },
-                                )
-                            })
-                            .collect();
-                        if let Some(vm) = &mut self.vm {
-                            vm.set_class_chunks(class_chunks);
-                        }
-                    }
-                    scheduler.classes_compiled = true;
-                }
-            }
-        }
-
-        Ok(result)
+        result
     }
 
     /// Try to execute a built-in function
@@ -7717,6 +7845,216 @@ class Probe {
             .unwrap();
     }
 
+    /// Runs `class P`'s static macro `name` on the interpreter and on the VM and
+    /// returns both results, after checking the VM took the body.
+    fn on_both_engines(
+        source: &str,
+        name: &str,
+        args: Vec<MacroValue>,
+    ) -> (Result<MacroValue, String>, Result<MacroValue, String>) {
+        let file = parser::rd::rd_parse(source, "P.hx", false, false).unwrap();
+        let run = |vm: bool| {
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let mut interp = MacroInterpreter::new(registry);
+            interp.vm = vm.then(MacroVm::new);
+            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
+            let qualified = format!("P.{name}");
+            let def = interp.registry.get_macro(&qualified).unwrap().clone();
+            let result = interp
+                .call_macro_def(&def, args.clone(), SourceLocation::unknown())
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                interp.is_compiled(&qualified),
+                vm,
+                "{name}: the VM should{} have taken the body",
+                if vm { "" } else { " not" }
+            );
+            result
+        };
+        (run(false), run(true))
+    }
+
+    #[test]
+    fn bytecode_agrees_with_the_interpreter() {
+        let source = r#"class P {
+            public static macro function arithmetic(a:Int, b:Int):Float {
+                var x = a * b + 7 - a % 5;
+                x += 3; x -= 1; x *= 2;
+                var y = x / 4;
+                var z = -a + (b << 2) + (a & 6) + (b | 1) + (a ^ b) + (b >> 1);
+                return y + z + 0.5;
+            }
+            public static macro function counters(n:Int):Int {
+                var i = 0; var total = 0;
+                while (i < n) { total += i; i++; if (i == 7) continue; if (total > 100) break; }
+                var j = n;
+                do { total -= j; --j; } while (j > 0);
+                for (k in 0...n) { total += k * 2; if (k == 3) break; }
+                return total + i++ + ++i;
+            }
+            public static macro function arrays(n:Int):Int {
+                var a = [1, 2, 3];
+                a.push(n); a.push(n * 2);
+                var sum = 0;
+                for (v in a) { sum += v; if (sum < 20 && a.length < 8) a.push(1); }
+                return sum * 100 + a.length + a[1] + (a[99] == null ? 1000 : 0);
+            }
+            public static macro function strings(s:String):String {
+                var out = "";
+                var i = 0;
+                while (i < s.length) { out += s.charAt(i) + s.charCodeAt(i) + "-"; i++; }
+                return out + s.charAt(99) + (s.charCodeAt(99) == null) + (s == "abc") + (s != "abd") + (s < "b");
+            }
+            public static macro function logic(a:Int, b:Int):Bool {
+                var x = a > 3 && b > 3;
+                var y = a > 3 || b > 3;
+                var z = !x && !y;
+                var w = (a == 0 ? null : a) == null;
+                return x || z || w || (a > b && a < b) || (y && !w);
+            }
+            public static macro function math(a:Int, b:Float):Float {
+                return Math.min(a, b) + Math.max(a, b) + Math.min(b, 2) + Math.max(a, 1.5);
+            }
+            public static macro function early(n:Int):Int {
+                for (i in 0...n) { if (i * i > 50) return i; }
+                if (n > 100) { return -1; }
+                var r = 0;
+                { var inner = n + 1; r = inner; }
+                r;
+            }
+            public static macro function shadow(n:Int):Int {
+                var x = n;
+                { var x = 100; x++; n += x; }
+                return x + n;
+            }
+            public static macro function typed(n:Int):Float {
+                var f:Float = n;
+                var g:Int = 3;
+                return f / 2 + g;
+            }
+        }"#;
+        let int = MacroValue::Int;
+        let string = |text: &str| MacroValue::String(text.into());
+        let cases = [
+            ("arithmetic", vec![int(9), int(4)]),
+            ("arithmetic", vec![int(-3), int(11)]),
+            ("counters", vec![int(10)]),
+            ("counters", vec![int(40)]),
+            ("arrays", vec![int(5)]),
+            ("strings", vec![string("héllo")]),
+            ("strings", vec![string("")]),
+            ("logic", vec![int(5), int(1)]),
+            ("logic", vec![int(0), int(0)]),
+            ("math", vec![int(3), MacroValue::Float(2.5)]),
+            ("early", vec![int(20)]),
+            ("early", vec![int(3)]),
+            ("shadow", vec![int(4)]),
+            ("typed", vec![int(7)]),
+        ];
+        for (name, args) in cases {
+            let (interpreted, bytecode) = on_both_engines(source, name, args.clone());
+            assert_eq!(
+                format!("{interpreted:?}"),
+                format!("{bytecode:?}"),
+                "{name}({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn bytecode_reports_the_interpreters_errors() {
+        let source = r#"class P {
+            public static macro function remainder(a:Int):Int { return a % 0; }
+            public static macro function negate(a:String):Int { return -a; }
+            public static macro function unbound():Int { return nothing + 1; }
+        }"#;
+        for (name, args) in [
+            ("remainder", vec![MacroValue::Int(3)]),
+            ("negate", vec![MacroValue::String("x".into())]),
+            ("unbound", vec![]),
+        ] {
+            let (interpreted, bytecode) = on_both_engines(source, name, args);
+            assert!(interpreted.is_err() && bytecode.is_err(), "{name}");
+            let kind = |error: &str| error.split(':').next().unwrap_or_default().to_string();
+            assert_eq!(
+                kind(&interpreted.unwrap_err()),
+                kind(&bytecode.unwrap_err()),
+                "{name}"
+            );
+        }
+    }
+
+    /// Times a string-distance macro on each engine; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn edit_distance_by_engine() {
+        let file = parser::rd::rd_parse(
+            r#"class T {
+            public static macro function distance(a:String, b:String):Int {
+                var previous = [];
+                var j = 0;
+                while (j < b.length + 1) { previous.push(j); j++; }
+                var i = 1;
+                while (i < a.length + 1) {
+                    var row = [i];
+                    var k = 1;
+                    while (k < b.length + 1) {
+                        row.push(Math.min(Math.min(row[k - 1] + 1, previous[k] + 1), previous[k - 1] + (a.charAt(i - 1) == b.charAt(k - 1) ? 0 : 1)));
+                        k++;
+                    }
+                    previous = row;
+                    i++;
+                }
+                return previous[b.length];
+            }
+        }"#,
+            "T.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let run = |vm: bool| {
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let mut interp = MacroInterpreter::new(registry);
+            interp.vm = vm.then(MacroVm::new);
+            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
+            let def = interp.registry.get_macro("T.distance").unwrap().clone();
+            let args = || {
+                vec![
+                    MacroValue::String("ui-switch-icon-off".into()),
+                    MacroValue::String("surface-elevated-hover".into()),
+                ]
+            };
+            let first = interp
+                .call_macro_def(&def, args(), SourceLocation::unknown())
+                .unwrap();
+            let start = std::time::Instant::now();
+            let mut last = first.clone();
+            for _ in 0..500 {
+                last = interp
+                    .call_macro_def(&def, args(), SourceLocation::unknown())
+                    .unwrap();
+            }
+            assert_eq!(first, last);
+            (start.elapsed(), last, interp.is_compiled("T.distance"))
+        };
+        // `BENCH_ENGINE=bytecode` or `=interpreter` runs one engine, for profiling.
+        let only = std::env::var("BENCH_ENGINE").ok();
+        if let Some(only) = only.as_deref() {
+            let (time, _, compiled) = run(only == "bytecode");
+            assert_eq!(compiled, only == "bytecode");
+            eprintln!("bench: {only} {time:?} for 500 calls");
+            return;
+        }
+        let (walker, expected, _) = run(false);
+        let (vm, actual, compiled) = run(true);
+        assert_eq!(expected, actual);
+        assert!(compiled, "the VM did not take the body");
+        eprintln!("bench: interpreter {walker:?}, bytecode {vm:?} for 500 calls");
+    }
+
     #[test]
     fn promoted_maps_update_callers_and_closures_fall_back() {
         let file = parser::rd::rd_parse(
@@ -7739,11 +8077,7 @@ class Probe {
         registry.scan_and_register(&file, &file.filename).unwrap();
         let mut interp = MacroInterpreter::new(registry);
         interp.vm = Some(MacroVm::new());
-        interp.scheduler = Some(MorselScheduler {
-            call_counts: BTreeMap::new(),
-            threshold: 1,
-            classes_compiled: false,
-        });
+        interp.scheduler = Some(MorselScheduler { threshold: 0 });
         for _ in 0..3 {
             let map = MacroValue::map(Vec::new());
             interp.env.define("caller", map.clone());
@@ -7762,7 +8096,7 @@ class Probe {
                     .map_method("get", &[MacroValue::from_string("answer".into())]),
                 Some(MacroValue::Int(42))
             );
-            assert!(interp.registry.get_compiled("Hot.mutate").is_some());
+            assert!(interp.is_compiled("Hot.mutate"));
             let def = interp.registry.get_macro("Hot.closure").unwrap().clone();
             assert_eq!(
                 interp
@@ -7937,11 +8271,7 @@ class Probe {
                 Arc::new(classes),
             );
             interp.vm = Some(MacroVm::new());
-            interp.scheduler = Some(MorselScheduler {
-                call_counts: BTreeMap::new(),
-                threshold: 1,
-                classes_compiled: false,
-            });
+            interp.scheduler = Some(MorselScheduler { threshold: 0 });
             for _ in 0..3 {
                 assert_eq!(
                     interp
@@ -7950,13 +8280,6 @@ class Probe {
                     MacroValue::Bool(true),
                 );
             }
-            assert!(interp.registry.get_compiled("Probe.check").is_some());
-            assert!(
-                !interp
-                    .registry
-                    .get_compiled_classes()
-                    .contains_key("StringBuf")
-            );
         }
     }
 

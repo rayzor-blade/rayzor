@@ -62,6 +62,11 @@ impl MacroParam {
 pub struct Shared<T>(Arc<Mutex<Arc<T>>>);
 
 impl<T> Shared<T> {
+    /// Whether nothing else refers to this container.
+    pub(crate) fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
     pub fn new(value: T) -> Self {
         Self(Arc::new(Mutex::new(Arc::new(value))))
     }
