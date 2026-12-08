@@ -94,6 +94,25 @@ pub enum Insn {
     GetIndex,
     /// Pop `n` values into an Array.
     MakeArray(u16),
+    /// Pop `count` values into an Object whose field names are `shapes[shape]`.
+    MakeObject {
+        shape: u16,
+        count: u16,
+    },
+    /// Pop `n` key/value pairs (value on top of its key) into a Map.
+    MakeMap(u16),
+    /// Match the top value, which stays, against `patterns[i]`: store what the
+    /// pattern captures in its locals, or jump to `miss`.
+    Match {
+        pattern: u16,
+        miss: u32,
+    },
+    /// Push the value of `exprs[expr]`, which the interpreter evaluates with
+    /// the locals of `scopes[scope]` copied in, and copies back out.
+    EvalScoped {
+        expr: u16,
+        scope: u16,
+    },
     /// Convert the top value to `types[i]`.
     Coerce(u16),
     /// Pop an iterable and start iterating it.
@@ -120,7 +139,8 @@ impl Insn {
             | Dup
             | Load(_)
             | IncDec { .. }
-            | EvalHost(_) => 1,
+            | EvalHost(_)
+            | EvalScoped { .. } => 1,
             Pop
             | Store(_)
             | Binary(_)
@@ -136,12 +156,15 @@ impl Insn {
             | OrShort(_)
             | GetField { .. }
             | Coerce(_)
+            | Match { .. }
             | IterNext { .. }
             | IterEnd => 0,
             CallValue(nargs) => -(nargs as i32),
             CallMethod { nargs, .. } => -(nargs as i32),
             CallHost { nargs, .. } => 1 - nargs as i32,
             MakeArray(count) => 1 - count as i32,
+            MakeObject { count, .. } => 1 - count as i32,
+            MakeMap(pairs) => 1 - 2 * pairs as i32,
         }
     }
 }

@@ -287,6 +287,22 @@ impl MacroVm {
                         Err(error) => return Err(error),
                     }
                 }
+                Insn::EvalScoped { expr, scope } => {
+                    tick!();
+                    let scope = &chunk.scopes[scope as usize];
+                    match host.vm_eval_scoped(
+                        &chunk.exprs[expr as usize],
+                        scope,
+                        &mut self.stack,
+                        location!(),
+                    ) {
+                        Ok(value) => self.stack.push(value),
+                        Err(MacroError::Return { value }) => {
+                            return Ok(value.map(|value| *value).unwrap_or(MacroValue::Null));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 Insn::GetField { name, length } => {
                     let base = self.pop();
                     let value = match (&base, length) {
@@ -347,6 +363,39 @@ impl MacroVm {
                     let at = self.stack.len() - count as usize;
                     let items: Vec<MacroValue> = self.stack.drain(at..).collect();
                     self.stack.push(MacroValue::array(items));
+                }
+                Insn::Match { pattern, miss } => {
+                    let (pattern, captures) = &chunk.patterns[pattern as usize];
+                    let value = self.stack.last().expect("VM stack underflow");
+                    match host.vm_match(value, pattern, captures, location!())? {
+                        Some(values) => {
+                            for ((_, slot), value) in captures.iter().zip(values) {
+                                self.stack[*slot as usize] = value;
+                            }
+                        }
+                        None => ip = miss as usize,
+                    }
+                }
+                Insn::MakeObject { shape, count } => {
+                    let at = self.stack.len() - count as usize;
+                    let mut fields = std::collections::BTreeMap::new();
+                    for (name, value) in chunk.shapes[shape as usize]
+                        .iter()
+                        .zip(self.stack.drain(at..))
+                    {
+                        fields.insert(name.clone(), value);
+                    }
+                    self.stack.push(MacroValue::object(fields));
+                }
+                Insn::MakeMap(pairs) => {
+                    let at = self.stack.len() - 2 * pairs as usize;
+                    let mut entries = Vec::with_capacity(pairs as usize);
+                    let mut flat = self.stack.drain(at..);
+                    while let (Some(key), Some(value)) = (flat.next(), flat.next()) {
+                        MacroValue::insert_map_entry(&mut entries, key, value);
+                    }
+                    drop(flat);
+                    self.stack.push(MacroValue::map(entries));
                 }
                 Insn::Coerce(index) => {
                     let value = self.pop();

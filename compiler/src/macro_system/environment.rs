@@ -44,6 +44,24 @@ impl Environment {
         }
     }
 
+    /// Close the innermost scope and return what it defined.
+    pub(crate) fn take_scope(&mut self) -> Vec<(String, MacroValue)> {
+        if self.scopes.len() <= 1 {
+            return Vec::new();
+        }
+        let start = self.scopes.pop().unwrap_or_default();
+        self.vars
+            .drain(start..)
+            .map(|(name, binding)| {
+                let value = binding
+                    .lock()
+                    .expect("macro variable lock poisoned")
+                    .clone();
+                (name, value)
+            })
+            .collect()
+    }
+
     fn binding(&self, name: &str) -> Option<&VariableBinding> {
         self.vars
             .iter()

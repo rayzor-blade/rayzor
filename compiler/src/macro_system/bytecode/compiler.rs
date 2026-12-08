@@ -5,11 +5,12 @@
 //! runs calls the interpreter's own functions on values. What the compiler
 //! cannot express is refused, and the function stays on the interpreter.
 
-use super::chunk::Chunk;
+use super::chunk::{Chunk, ScopedLocal};
 use super::insn::{Fast, Insn, MathFn, NO_PLACE};
 use super::walk;
+use crate::macro_system::interpreter::{expr_enum_value, pattern_of_expr};
 use crate::macro_system::value::{MacroParam, MacroValue};
-use parser::{AssignOp, BinaryOp, BlockElement, Expr, ExprKind, Span, UnaryOp};
+use parser::{AssignOp, BinaryOp, BlockElement, Case, Expr, ExprKind, Pattern, Span, UnaryOp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -18,9 +19,31 @@ use std::sync::Arc;
 pub struct CompileError {
     pub message: String,
     pub span: Span,
+    /// The message already says why the interpreter could not take the syntax either.
+    scoped: bool,
+}
+
+impl CompileError {
+    /// `native` refused the syntax, and so did handing it to the interpreter.
+    fn also_scoped(mut self, scoped: CompileError) -> Self {
+        if !self.scoped {
+            self.message = format!("{} ({})", self.message, scoped.message);
+            self.scoped = true;
+        }
+        self
+    }
 }
 
 type Compiled<T = ()> = Result<T, CompileError>;
+
+/// The compiler's position, to return to when syntax is handed to the interpreter.
+struct Mark {
+    code: usize,
+    depth: i32,
+    scopes: usize,
+    loops: usize,
+    span: Span,
+}
 
 struct LoopContext {
     /// Operand stack depth outside the loop.
@@ -37,6 +60,9 @@ pub struct BytecodeCompiler {
     next_slot: u16,
     /// Every name the function binds. Syntax naming none of them reads no local.
     bound: BTreeSet<String>,
+    /// Names assigned anywhere in the function, and names methods are called on.
+    assigned: BTreeSet<String>,
+    receivers: BTreeSet<String>,
     loops: Vec<LoopContext>,
     depth: i32,
     span: Span,
@@ -44,13 +70,16 @@ pub struct BytecodeCompiler {
 
 impl BytecodeCompiler {
     pub fn compile(name: &str, params: &[MacroParam], body: &Expr) -> Compiled<Chunk> {
-        let mut bound = walk::facts(body).declared;
+        let facts = walk::facts(body);
+        let mut bound = facts.declared;
         bound.extend(params.iter().map(|param| param.name.clone()));
         let mut compiler = Self {
             chunk: Chunk::new(name),
             scopes: vec![BTreeMap::new()],
             next_slot: 0,
             bound,
+            assigned: facts.assigned,
+            receivers: facts.receivers,
             loops: Vec::new(),
             depth: 0,
             span: body.span,
@@ -59,7 +88,9 @@ impl BytecodeCompiler {
             compiler.define(&param.name);
         }
         compiler.chunk.param_count = params.len() as u16;
-        compiler.expr(body)?;
+        // The whole body is never handed to the interpreter: that is the
+        // function staying on it.
+        compiler.expr_native(body)?;
         compiler.emit(Insn::Return);
         compiler.chunk.local_count = compiler.next_slot;
         Ok(compiler.chunk)
@@ -69,6 +100,7 @@ impl BytecodeCompiler {
         Err(CompileError {
             message: message.into(),
             span: self.span,
+            scoped: false,
         })
     }
 
@@ -91,6 +123,7 @@ impl BytecodeCompiler {
             | Insn::JumpIfFalse(to)
             | Insn::AndShort(to)
             | Insn::OrShort(to)
+            | Insn::Match { miss: to, .. }
             | Insn::IterNext { exit: to, .. } => *to = target,
             other => unreachable!("patching {other:?}"),
         }
@@ -145,13 +178,28 @@ impl BytecodeCompiler {
     fn value(&mut self, expr: &Expr) -> Compiled {
         if matches!(&expr.kind, ExprKind::Block(items) if items.is_empty()) {
             self.span = expr.span;
-            return self.refuse("an empty object literal");
+            let shape = self.chunk.shape(Vec::new());
+            self.emit(Insn::MakeObject { shape, count: 0 });
+            return Ok(());
         }
         self.expr(expr)
     }
 
     /// An expression evaluated for its effect.
     fn effect(&mut self, expr: &Expr) -> Compiled {
+        let mark = self.mark();
+        match self.effect_native(expr) {
+            Err(refusal) if Self::scopable(expr) => {
+                self.rewind(&mark);
+                self.scoped(expr).map_err(|why| refusal.also_scoped(why))?;
+                self.emit(Insn::Pop);
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn effect_native(&mut self, expr: &Expr) -> Compiled {
         self.span = expr.span;
         match &expr.kind {
             ExprKind::Var { .. } | ExprKind::Final { .. } => self.declare(expr, false),
@@ -188,6 +236,84 @@ impl BytecodeCompiler {
 
     /// An expression, leaving its value on the stack.
     fn expr(&mut self, expr: &Expr) -> Compiled {
+        let mark = self.mark();
+        match self.expr_native(expr) {
+            Err(refusal) if Self::scopable(expr) => {
+                self.rewind(&mark);
+                self.scoped(expr).map_err(|why| refusal.also_scoped(why))
+            }
+            result => result,
+        }
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            code: self.chunk.code.len(),
+            depth: self.depth,
+            scopes: self.scopes.len(),
+            loops: self.loops.len(),
+            span: self.span,
+        }
+    }
+
+    fn rewind(&mut self, mark: &Mark) {
+        self.chunk.code.truncate(mark.code);
+        self.chunk.spans.truncate(mark.code);
+        self.depth = mark.depth;
+        self.scopes.truncate(mark.scopes);
+        self.loops.truncate(mark.loops);
+        self.span = mark.span;
+    }
+
+    /// Syntax that can be handed whole to the interpreter when the VM cannot
+    /// compile it: anything that declares no local of the function itself.
+    fn scopable(expr: &Expr) -> bool {
+        !matches!(
+            expr.kind,
+            ExprKind::Var { .. }
+                | ExprKind::Final { .. }
+                | ExprKind::Ident(_)
+                | ExprKind::Break
+                | ExprKind::Continue
+                | ExprKind::Return(_)
+        )
+    }
+
+    /// Evaluate `expr` in the interpreter with the locals it names copied into
+    /// its environment, and copied back out. A function it builds keeps those
+    /// copies, so it may only name locals nothing assigns.
+    fn scoped(&mut self, expr: &Expr) -> Compiled {
+        let facts = walk::facts(expr);
+        if facts.this || facts.opaque || facts.loop_flow {
+            return self.refuse("syntax that reads the scope or leaves the expression");
+        }
+        let mut locals = Vec::new();
+        for name in &facts.idents {
+            let Some(slot) = self
+                .bound
+                .contains(name)
+                .then(|| self.resolve(name))
+                .flatten()
+            else {
+                continue;
+            };
+            if facts.retains && self.assigned.contains(name) {
+                return self.refuse(format!("a function that names `{name}`, which is assigned"));
+            }
+            locals.push(ScopedLocal {
+                name: name.clone(),
+                slot,
+                receiver: self.receivers.contains(name),
+            });
+        }
+        self.span = expr.span;
+        let expr = self.chunk.expr(expr);
+        let scope = self.chunk.scope(locals, facts.retains);
+        self.emit(Insn::EvalScoped { expr, scope });
+        Ok(())
+    }
+
+    fn expr_native(&mut self, expr: &Expr) -> Compiled {
         self.span = expr.span;
         if self.hosted(expr) {
             return self.eval_host(expr);
@@ -277,6 +403,32 @@ impl BytecodeCompiler {
                 }
                 self.span = expr.span;
                 self.emit(Insn::MakeArray(items.len() as u16));
+            }
+            ExprKind::Switch {
+                expr: scrutinee,
+                cases,
+                default,
+            } => self.switch(scrutinee, cases, default.as_deref())?,
+            ExprKind::Object(fields) => {
+                for field in fields {
+                    self.value(&field.expr)?;
+                }
+                self.span = expr.span;
+                let shape = self
+                    .chunk
+                    .shape(fields.iter().map(|field| field.name.clone()).collect());
+                self.emit(Insn::MakeObject {
+                    shape,
+                    count: fields.len() as u16,
+                });
+            }
+            ExprKind::Map(entries) => {
+                for (key, value) in entries {
+                    self.expr(key)?;
+                    self.expr(value)?;
+                }
+                self.span = expr.span;
+                self.emit(Insn::MakeMap(entries.len() as u16));
             }
             ExprKind::Field {
                 expr: base,
@@ -525,6 +677,154 @@ impl BytecodeCompiler {
                 }
                 self.patch(to_end);
             }
+        }
+        Ok(())
+    }
+
+    /// `switch`: each case's patterns are matched by the interpreter's matcher,
+    /// and what they capture is stored in locals the case's guard and body read.
+    fn switch(&mut self, scrutinee: &Expr, cases: &[Case], default: Option<&Expr>) -> Compiled {
+        self.expr(scrutinee)?;
+        let held = self.depth;
+        let mut ends = Vec::new();
+        for case in cases {
+            self.scopes.push(BTreeMap::new());
+            let mut owned: Vec<Vec<String>> = Vec::new();
+            let mut all: Vec<String> = Vec::new();
+            for pattern in &case.patterns {
+                let mut own = Vec::new();
+                self.captures(pattern, &mut own)?;
+                for name in &own {
+                    if !all.contains(name) {
+                        all.push(name.clone());
+                    }
+                }
+                owned.push(own);
+            }
+            let slots: Vec<(String, u16)> = all
+                .iter()
+                .map(|name| {
+                    self.bound.insert(name.clone());
+                    (name.clone(), self.define(name))
+                })
+                .collect();
+            let mut to_body = Vec::new();
+            for (pattern, own) in case.patterns.iter().zip(&owned) {
+                let captured = slots
+                    .iter()
+                    .filter(|(name, _)| own.contains(name))
+                    .cloned()
+                    .collect();
+                let index = self.chunk.pattern(pattern, captured);
+                self.span = case.span;
+                let miss = self.emit(Insn::Match {
+                    pattern: index,
+                    miss: 0,
+                });
+                if let Some(guard) = &case.guard {
+                    self.expr(guard)?;
+                    let failed = self.emit(Insn::JumpIfFalse(0));
+                    to_body.push(self.emit(Insn::Jump(0)));
+                    self.patch(failed);
+                } else {
+                    to_body.push(self.emit(Insn::Jump(0)));
+                }
+                self.patch(miss);
+                self.depth = held;
+            }
+            let next = self.emit(Insn::Jump(0));
+            for at in to_body {
+                self.patch(at);
+            }
+            self.emit(Insn::Pop);
+            self.expr(&case.body)?;
+            ends.push(self.emit(Insn::Jump(0)));
+            self.patch(next);
+            self.depth = held;
+            self.scopes.pop();
+        }
+        self.emit(Insn::Pop);
+        match default {
+            Some(default) => self.expr(default)?,
+            None => {
+                self.emit(Insn::Null);
+            }
+        }
+        for at in ends {
+            self.patch(at);
+        }
+        Ok(())
+    }
+
+    /// The names `pattern` captures, as the interpreter's matcher binds them.
+    /// A capitalised name is a constructor, so it is not declared; a pattern
+    /// that binds one anyway is an error when it runs.
+    fn captures(&self, pattern: &Pattern, out: &mut Vec<String>) -> Compiled {
+        fn add(out: &mut Vec<String>, name: &str) {
+            if !out.iter().any(|known| known == name) {
+                out.push(name.to_string());
+            }
+        }
+        match pattern {
+            Pattern::Const(expr) => match &expr.kind {
+                ExprKind::Macro(_) => return self.refuse("a quoted pattern"),
+                ExprKind::Object(fields) => {
+                    for field in fields {
+                        self.captures(&pattern_of_expr(&field.expr), out)?;
+                    }
+                }
+                ExprKind::Binary {
+                    op: BinaryOp::BitOr,
+                    ..
+                } => self.captures(&pattern_of_expr(expr), out)?,
+                _ => {
+                    let facts = walk::facts(expr);
+                    if facts.this || facts.quoted || !facts.idents.is_disjoint(&self.bound) {
+                        return self.refuse("a pattern that reads a local");
+                    }
+                }
+            },
+            Pattern::Var(name) => {
+                let capturable = name.starts_with(|c: char| c.is_lowercase() || c == '_');
+                if capturable && expr_enum_value(name).is_none() {
+                    add(out, name);
+                }
+            }
+            Pattern::Underscore | Pattern::Null => {}
+            Pattern::Constructor { params, .. } => {
+                for param in params {
+                    self.captures(param, out)?;
+                }
+            }
+            Pattern::Or(alternatives) => {
+                for alternative in alternatives {
+                    self.captures(alternative, out)?;
+                }
+            }
+            Pattern::Array(items) => {
+                for item in items {
+                    self.captures(item, out)?;
+                }
+            }
+            Pattern::ArrayRest { elements, rest } => {
+                for element in elements {
+                    self.captures(element, out)?;
+                }
+                if let Some(rest) = rest {
+                    add(out, rest);
+                }
+            }
+            Pattern::Object { fields } => {
+                for (_, field) in fields {
+                    self.captures(field, out)?;
+                }
+            }
+            Pattern::Type { var, .. } => add(out, var),
+            Pattern::Bind { name, pattern } => {
+                self.captures(pattern, out)?;
+                add(out, name);
+            }
+            Pattern::Extractor { .. } => return self.refuse("an extractor pattern"),
         }
         Ok(())
     }

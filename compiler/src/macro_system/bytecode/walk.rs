@@ -1,7 +1,7 @@
 //! What a piece of syntax names and binds, for deciding what the VM compiles
 //! itself and what the interpreter evaluates.
 
-use parser::{BlockElement, Expr, ExprKind, Pattern, StringPart};
+use parser::{BlockElement, Expr, ExprKind, Pattern, StringPart, UnaryOp};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -12,10 +12,31 @@ pub struct Facts {
     /// catch variables and pattern variables.
     pub declared: BTreeSet<String>,
     pub this: bool,
-    /// Reification, type declarations and the like, which read the scope.
+    /// Reification, which reads the variables its splices name.
     pub quoted: bool,
+    /// Type declarations and the like, which read the scope in ways the
+    /// syntax does not show.
+    pub opaque: bool,
     /// A `break` or `continue`, which belongs to a loop around the syntax.
     pub loop_flow: bool,
+    /// Variables assigned, incremented or decremented, or whose fields or
+    /// elements are assigned.
+    pub assigned: BTreeSet<String>,
+    /// Variables a method is called on: `name.method(...)`.
+    pub receivers: BTreeSet<String>,
+    /// A function literal, which keeps the variables it names after it is built.
+    pub retains: bool,
+}
+
+/// The variable at the root of `target`: `a` in `a`, `a.b` and `a[i].c`.
+fn root(target: &Expr) -> Option<&str> {
+    match &target.kind {
+        ExprKind::Ident(name) => Some(name),
+        ExprKind::Field { expr, .. } | ExprKind::Index { expr, .. } | ExprKind::Paren(expr) => {
+            root(expr)
+        }
+        _ => None,
+    }
 }
 
 pub fn facts(expr: &Expr) -> Facts {
@@ -93,7 +114,10 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
         Ident(name) => {
             facts.idents.insert(name.clone());
         }
-        MacroType(_) | TypeDecl(_) | CompilerSpecific { .. } => facts.quoted = true,
+        MacroType(_) | TypeDecl(_) | CompilerSpecific { .. } => {
+            facts.quoted = true;
+            facts.opaque = true;
+        }
         Macro(inner) | Reify(inner) => {
             facts.quoted = true;
             expr_facts(inner, facts);
@@ -112,22 +136,42 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             }
             expr_facts(expr, facts);
         }
-        Unary { expr, .. }
-        | Spread(expr)
+        Unary { op, expr } => {
+            if matches!(
+                op,
+                UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
+            ) && let Some(name) = root(expr)
+            {
+                facts.assigned.insert(name.to_string());
+            }
+            expr_facts(expr, facts);
+        }
+        Spread(expr)
         | Throw(expr)
         | Cast { expr, .. }
         | TypeCheck { expr, .. }
         | Untyped(expr)
-        | Meta { expr, .. }
         | Paren(expr)
         | Inline(expr) => expr_facts(expr, facts),
+        Meta { meta, expr } => {
+            for param in &meta.params {
+                expr_facts(param, facts);
+            }
+            expr_facts(expr, facts);
+        }
         Arrow { params, expr } => {
+            facts.retains = true;
             facts
                 .declared
                 .extend(params.iter().map(|param| param.name.clone()));
             expr_facts(expr, facts);
         }
         Call { expr, args } => {
+            if let Field { expr: base, .. } = &expr.kind
+                && let Ident(name) = &base.kind
+            {
+                facts.receivers.insert(name.clone());
+            }
             expr_facts(expr, facts);
             for arg in args {
                 expr_facts(arg, facts);
@@ -142,7 +186,14 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
                 expr_facts(arg, facts);
             }
         }
-        Binary { left, right, .. } | Assign { left, right, .. } => {
+        Binary { left, right, .. } => {
+            expr_facts(left, facts);
+            expr_facts(right, facts);
+        }
+        Assign { left, right, .. } => {
+            if let Some(name) = root(left) {
+                facts.assigned.insert(name.to_string());
+            }
             expr_facts(left, facts);
             expr_facts(right, facts);
         }
@@ -186,6 +237,7 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             }
         }
         Function(function) => {
+            facts.retains = true;
             facts
                 .declared
                 .extend(function.params.iter().map(|param| param.name.clone()));

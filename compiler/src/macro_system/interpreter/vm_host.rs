@@ -25,6 +25,81 @@ impl MacroInterpreter {
         Ok((result, updated))
     }
 
+    /// Match `value` against `pattern` with the interpreter's matcher. Returns
+    /// the value of each of `names`, or `None` when the pattern does not match.
+    /// A pattern that binds other names than the compiler declared is an error.
+    pub(crate) fn vm_match(
+        &mut self,
+        value: &MacroValue,
+        pattern: &parser::Pattern,
+        names: &[(String, u16)],
+        location: SourceLocation,
+    ) -> Result<Option<Vec<MacroValue>>, MacroError> {
+        self.env.push_scope();
+        let matched = self.match_pattern(value, pattern);
+        let bound = self.env.take_scope();
+        if !matched? {
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(names.len());
+        for (name, _) in names {
+            match bound.iter().find(|(held, _)| held == name) {
+                Some((_, value)) => values.push(value.clone()),
+                None => return Err(Self::pattern_binding_error(name, location)),
+            }
+        }
+        if let Some((name, _)) = bound
+            .iter()
+            .find(|(held, _)| !names.iter().any(|(name, _)| name == held))
+        {
+            return Err(Self::pattern_binding_error(name, location));
+        }
+        Ok(Some(values))
+    }
+
+    fn pattern_binding_error(name: &str, location: SourceLocation) -> MacroError {
+        MacroError::RuntimeError {
+            message: format!("pattern variable `{name}` is not a capture in this switch"),
+            location,
+        }
+    }
+
+    /// Evaluate `expr` with the locals of `scope` defined in the environment,
+    /// and store their values back afterwards. The definitions stay until the
+    /// function's frame is closed, which names declared by `expr` rely on.
+    pub(crate) fn vm_eval_scoped(
+        &mut self,
+        expr: &Expr,
+        scope: &crate::macro_system::bytecode::Scope,
+        stack: &mut [MacroValue],
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        if scope.retains
+            && let Some(local) = scope.locals.iter().find(|local| {
+                local.receiver && matches!(stack[local.slot as usize], MacroValue::Abstract(..))
+            })
+        {
+            return Err(MacroError::RuntimeError {
+                message: format!(
+                    "a function keeps abstract value `{}`, which the bytecode VM cannot share with it",
+                    local.name
+                ),
+                location,
+            });
+        }
+        for local in &scope.locals {
+            self.env
+                .define(&local.name, stack[local.slot as usize].clone());
+        }
+        let result = self.eval_expr(expr)?;
+        for local in &scope.locals {
+            if let Some(value) = self.env.get(&local.name) {
+                stack[local.slot as usize] = value;
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) fn vm_index(
         &mut self,
         base: &MacroValue,

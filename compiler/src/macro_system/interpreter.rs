@@ -7933,6 +7933,48 @@ class Probe {
                 var g:Int = 3;
                 return f / 2 + g;
             }
+            public static macro function objects(n:Int):Int {
+                var o = {a: n, b: n * 2};
+                var p = {x: o, y: [n, n + 1], z: "s" + n};
+                return o.a + o.b + p.x.a + p.y[1];
+            }
+            public static macro function shape(n:Int):Dynamic {
+                var s = "k";
+                return {first: n, second: [n, s], third: {inner: n * n}};
+            }
+            public static macro function empties(n:Int):Dynamic {
+                var e = {};
+                var list = [{}, {a: {}}];
+                return [e, list, {k: {}}, n];
+            }
+            public static macro function switches(n:Int):Dynamic {
+                var out = [];
+                for (i in 0...n) {
+                    var tag = switch (i) {
+                        case 0: "zero";
+                        case 1 | 2: "small" + i;
+                        case x if (x > 5): "big" + (x + n);
+                        case y: "mid" + y + n;
+                    };
+                    out.push(tag);
+                }
+                return out;
+            }
+            public static macro function patterns(v:Dynamic, n:Int):String {
+                var r = switch (v) {
+                    case null: "null";
+                    case [a, 9]: "nine" + a;
+                    case [a, b]: "pair" + a + b + n;
+                    case {x: px, y: 2}: "obj" + px + n;
+                    case "s": "str" + n;
+                    default: "other" + n;
+                };
+                return r;
+            }
+            public static macro function maps(n:Int):Int {
+                var m = [n => 1, n + 1 => 2, n => 3];
+                return m[n] + m[n + 1] + (m[99] == null ? 100 : 0);
+            }
         }"#;
         let int = MacroValue::Int;
         let string = |text: &str| MacroValue::String(text.into());
@@ -7951,6 +7993,35 @@ class Probe {
             ("early", vec![int(3)]),
             ("shadow", vec![int(4)]),
             ("typed", vec![int(7)]),
+            ("objects", vec![int(5)]),
+            ("shape", vec![int(6)]),
+            ("empties", vec![int(3)]),
+            ("maps", vec![int(2)]),
+            ("switches", vec![int(9)]),
+            ("patterns", vec![MacroValue::Null, int(1)]),
+            (
+                "patterns",
+                vec![MacroValue::array(vec![int(1), int(9)]), int(2)],
+            ),
+            (
+                "patterns",
+                vec![MacroValue::array(vec![int(1), int(2)]), int(3)],
+            ),
+            (
+                "patterns",
+                vec![MacroValue::array(vec![int(1), int(2), int(3)]), int(4)],
+            ),
+            ("patterns", vec![string("s"), int(5)]),
+            ("patterns", vec![string("t"), int(6)]),
+            (
+                "patterns",
+                vec![
+                    MacroValue::object(
+                        [("x".to_string(), int(5)), ("y".to_string(), int(2))].into(),
+                    ),
+                    int(7),
+                ],
+            ),
         ];
         for (name, args) in cases {
             let (interpreted, bytecode) = on_both_engines(source, name, args.clone());
@@ -7960,6 +8031,126 @@ class Probe {
                 "{name}({args:?})"
             );
         }
+    }
+
+    #[test]
+    fn bytecode_hands_syntax_it_cannot_compile_to_the_interpreter() {
+        let source = r#"class P {
+            public static macro function closures(n:Int):Dynamic {
+                var base = n * 2;
+                var add = function(x) return x + base;
+                var out = [];
+                for (i in 0...4) { out.push(add(i)); }
+                var doubled = [1, 2, 3].map(function(v) return v * n);
+                return [out, doubled];
+            }
+            public static macro function loopfns(n:Int):Int {
+                var fns = [];
+                for (i in 0...n) { var k = i * 3; fns.push(function() return k + i); }
+                var total = 0;
+                for (f in fns) { total += f(); }
+                return total;
+            }
+            public static macro function interpolation(n:Int):String {
+                var s = "x";
+                return 'n=${n} s=$s sum=${n + 1}';
+            }
+            public static macro function tries(n:Int):String {
+                var log = "";
+                try { log += "a"; if (n > 2) throw "big" + n; log += "b"; }
+                catch (e:Dynamic) { log += "[" + e + "]"; }
+                return log + n;
+            }
+            public static macro function fieldset(n:Int):Dynamic {
+                var o = {a: 1, b: [n]};
+                o.a = n + 5;
+                o.b.push(n);
+                o.a += 1;
+                var arr = [0, 0];
+                arr[1] = n;
+                return [o, arr];
+            }
+            public static macro function newobj(n:Int):Int {
+                var sb = new StringBuf();
+                sb.add("a" + n);
+                sb.add(n);
+                return sb.toString().length;
+            }
+        }"#;
+        let int = MacroValue::Int;
+        for (name, args) in [
+            ("closures", vec![int(3)]),
+            ("loopfns", vec![int(5)]),
+            ("interpolation", vec![int(4)]),
+            ("tries", vec![int(1)]),
+            ("tries", vec![int(7)]),
+            ("fieldset", vec![int(2)]),
+            ("newobj", vec![int(12)]),
+        ] {
+            let (interpreted, bytecode) = on_both_engines(source, name, args.clone());
+            assert_eq!(
+                format!("{interpreted:?}"),
+                format!("{bytecode:?}"),
+                "{name}({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn bytecode_reifies_with_its_locals() {
+        let source = r#"class P {
+            public static macro function quoted(n:Int):Expr {
+                var e = macro $v{n} + 1;
+                var f = macro $e * 2;
+                return macro { var a = $f; a - 1; };
+            }
+            public static macro function spliced(n:Int):Expr {
+                var items = [];
+                for (i in 0...n) items.push(macro $v{i});
+                return macro [$a{items}];
+            }
+            public static macro function positioned(n:Int):Expr {
+                var at = n + 1;
+                var e = macro $v{n};
+                return macro @:pos(at) Builder.make($e);
+            }
+        }"#;
+        for (name, args) in [
+            ("quoted", vec![MacroValue::Int(3)]),
+            ("spliced", vec![MacroValue::Int(4)]),
+            ("positioned", vec![MacroValue::Int(5)]),
+        ] {
+            let (interpreted, bytecode) = on_both_engines(source, name, args.clone());
+            assert_eq!(
+                format!("{interpreted:?}"),
+                format!("{bytecode:?}"),
+                "{name}({args:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn bytecode_leaves_a_closure_over_an_assigned_local_to_the_interpreter() {
+        let source = r#"class P {
+            public static macro function counter(n:Int):Int {
+                var count = 0;
+                var inc = function() { count++; };
+                inc(); inc();
+                return count + n;
+            }
+        }"#;
+        let file = parser::rd::rd_parse(source, "P.hx", false, false).unwrap();
+        let mut registry = MacroRegistry::new();
+        registry.scan_and_register(&file, &file.filename).unwrap();
+        let mut interp = MacroInterpreter::new(registry);
+        interp.vm = Some(MacroVm::new());
+        interp.scheduler = Some(MorselScheduler { threshold: 0 });
+        let def = interp.registry.get_macro("P.counter").unwrap().clone();
+        let result = interp
+            .call_macro_def(&def, vec![MacroValue::Int(10)], SourceLocation::unknown())
+            .unwrap();
+        assert_eq!(result, MacroValue::Int(12));
+        assert!(!interp.is_compiled("P.counter"));
     }
 
     #[test]
@@ -8951,7 +9142,7 @@ class Probe {
 }
 
 /// An expression written where a pattern goes, read as that pattern.
-fn pattern_of_expr(expr: &Expr) -> parser::Pattern {
+pub(crate) fn pattern_of_expr(expr: &Expr) -> parser::Pattern {
     use parser::Pattern as P;
     match &expr.kind {
         ExprKind::Ident(n) if n == "_" => P::Underscore,
@@ -8989,7 +9180,7 @@ fn pattern_of_expr(expr: &Expr) -> parser::Pattern {
 
 /// The haxe.macro enums whose constructors take no arguments, as values:
 /// `SingleQuotes`, `OpAdd`, `APublic`...
-fn expr_enum_value(name: &str) -> Option<&'static str> {
+pub(crate) fn expr_enum_value(name: &str) -> Option<&'static str> {
     Some(match name {
         "DoubleQuotes" | "SingleQuotes" => "StringLiteralKind",
         "OpAdd" | "OpMult" | "OpDiv" | "OpSub" | "OpAssign" | "OpEq" | "OpNotEq" | "OpGt"
