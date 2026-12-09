@@ -1245,7 +1245,7 @@ impl MacroContext {
                             super::assets::bytes_value(bytes.clone()),
                         )
                     })
-                    .collect(),
+                    .collect::<Vec<_>>(),
             )),
             "error" => {
                 let msg = arg_as_string(args, 0, "error", location)?;

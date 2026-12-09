@@ -830,7 +830,7 @@ impl MacroInterpreter {
                 key,
                 value,
             } => {
-                let mut out = Vec::new();
+                let mut out = super::map_entries::MapEntries::new();
                 self.eval_comprehension(for_parts, &mut |slf| {
                     let mut key = key.as_ref();
                     while let ExprKind::If {
@@ -875,7 +875,7 @@ impl MacroInterpreter {
                 }
                 let items = if key_var.is_some() {
                     match &iter_val {
-                        MacroValue::Map(entries) => entries.read().as_ref().clone(),
+                        MacroValue::Map(entries) => entries.read().to_vec(),
                         _ => self
                             .get_iterable(&iter_val, location)?
                             .into_iter()
@@ -1177,7 +1177,7 @@ impl MacroInterpreter {
 
             // --- Map literal ---
             ExprKind::Map(entries) => {
-                let mut map = Vec::with_capacity(entries.len());
+                let mut map = super::map_entries::MapEntries::new();
                 for (key, value) in entries {
                     let k = self.eval_expr(key)?;
                     let v = self.eval_expr(value)?;
@@ -8222,6 +8222,30 @@ class Probe {
             result
         };
         let (interpreted, bytecode) = (run(false), run(true));
+        assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
+        assert!(bytecode.is_ok(), "{bytecode:?}");
+    }
+
+    #[test]
+    fn bytecode_maps_agree_with_the_interpreter_at_scale() {
+        let source = r#"class P {
+            public static macro function big(n:Int):Dynamic {
+                var m = new Map();
+                for (i in 0...n) m.set("k" + i, i);
+                var hits = 0;
+                for (i in 0...n) if (m.exists("k" + (i * 2))) hits++;
+                m.remove("k3");
+                m.set("k5", 500);
+                var numbers = new Map();
+                numbers.set(1, "a");
+                numbers.set(2.0, "b");
+                numbers.set(2, "c");
+                var keys = [];
+                for (key in m.keys()) if (keys.length < 4) keys.push(key);
+                return [hits, m.get("k5"), m.exists("k3"), m.get("k4"), numbers.get(2), numbers.get(1.0), keys];
+            }
+        }"#;
+        let (interpreted, bytecode) = on_both_engines(source, "big", vec![MacroValue::Int(300)]);
         assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
         assert!(bytecode.is_ok(), "{bytecode:?}");
     }

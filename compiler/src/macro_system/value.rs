@@ -127,7 +127,7 @@ impl<T: PartialEq> PartialEq for Shared<T> {
 }
 
 pub type ObjectFields = BTreeMap<String, MacroValue>;
-pub type MapEntries = Vec<(MacroValue, MacroValue)>;
+pub use super::map_entries::MapEntries;
 
 /// Runtime values used during macro interpretation.
 ///
@@ -259,8 +259,8 @@ impl MacroValue {
         Self::Object(Shared::new(fields))
     }
 
-    pub fn map(entries: MapEntries) -> Self {
-        Self::Map(Shared::new(entries))
+    pub fn map(entries: impl Into<MapEntries>) -> Self {
+        Self::Map(Shared::new(entries.into()))
     }
 
     pub(crate) fn underlying(&self) -> &Self {
@@ -305,22 +305,11 @@ impl MacroValue {
     }
 
     pub(crate) fn insert_map_entry(entries: &mut MapEntries, key: Self, value: Self) {
-        if let Some((_, stored)) = entries
-            .iter_mut()
-            .find(|(stored, _)| stored.map_key_eq(&key))
-        {
-            *stored = value;
-        } else {
-            entries.push((key, value));
-        }
+        entries.insert(key, value);
     }
 
-    pub(crate) fn map_get(entries: &[(Self, Self)], key: &Self) -> Self {
-        entries
-            .iter()
-            .find(|(stored, _)| stored.map_key_eq(key))
-            .map(|(_, value)| value.clone())
-            .unwrap_or(Self::Null)
+    pub(crate) fn map_get(entries: &MapEntries, key: &Self) -> Self {
+        entries.get(key).cloned().unwrap_or(Self::Null)
     }
 
     pub(crate) fn map_method(&self, method: &str, args: &[Self]) -> Option<Self> {
@@ -330,11 +319,7 @@ impl MacroValue {
         let entries = map.read();
         Some(match method {
             "get" => Self::map_get(&entries, args.first()?),
-            "exists" => Self::Bool(
-                entries
-                    .iter()
-                    .any(|(key, _)| key.map_key_eq(args.first().unwrap_or(&Self::Null))),
-            ),
+            "exists" => Self::Bool(entries.contains(args.first().unwrap_or(&Self::Null))),
             "keys" => Self::array_iterator(Self::array(
                 entries.iter().map(|(key, _)| key.clone()).collect(),
             )),
@@ -481,12 +466,7 @@ impl MacroValue {
             }
             "remove" => {
                 let key = args.first()?;
-                Self::Bool(entries.write(|entries| {
-                    let index = entries
-                        .iter()
-                        .position(|(stored, _)| stored.map_key_eq(key));
-                    index.map(|index| entries.remove(index)).is_some()
-                }))
+                Self::Bool(entries.write(|entries| entries.remove(key)))
             }
             "clear" => {
                 entries.write(|entries| entries.clear());
@@ -585,7 +565,7 @@ impl MacroValue {
             Self::Map(entries) => {
                 if updates.visited.insert(entries.address()) {
                     updates.retained.push(Self::Map(entries.clone()));
-                    let mut replacement = entries.read().as_ref().clone();
+                    let mut replacement = entries.read().to_vec();
                     let mut changed = false;
                     for (i, (key, value)) in replacement.iter_mut().enumerate() {
                         scan_checkpoint(i);
@@ -593,7 +573,7 @@ impl MacroValue {
                         changed |= value.replace_reference(old, new, updates);
                     }
                     if changed {
-                        entries.set(replacement);
+                        entries.set(replacement.into());
                     }
                 }
                 false

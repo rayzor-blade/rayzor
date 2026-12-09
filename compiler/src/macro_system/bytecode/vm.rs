@@ -505,7 +505,7 @@ impl MacroVm {
                 }
                 Insn::MakeMap(pairs) => {
                     let at = self.stack.len() - 2 * pairs as usize;
-                    let mut entries = Vec::with_capacity(pairs as usize);
+                    let mut entries = crate::macro_system::map_entries::MapEntries::new();
                     let mut flat = self.stack.drain(at..);
                     while let (Some(key), Some(value)) = (flat.next(), flat.next()) {
                         MacroValue::insert_map_entry(&mut entries, key, value);

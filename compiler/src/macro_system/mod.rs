@@ -73,6 +73,7 @@ pub mod expr_adt;
 mod filesystem;
 pub(crate) mod generic_build;
 pub mod interpreter;
+pub mod map_entries;
 pub mod printer;
 pub mod profile;
 pub mod registry;

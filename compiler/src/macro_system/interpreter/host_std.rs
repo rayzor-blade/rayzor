@@ -558,7 +558,7 @@ impl MacroInterpreter {
                                 MacroValue::from_string(value),
                             )
                         })
-                        .collect(),
+                        .collect::<Vec<_>>(),
                 )
             }
             // A macro runs inside the compiler, which has no program arguments to give it.

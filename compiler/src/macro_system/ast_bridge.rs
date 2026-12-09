@@ -43,7 +43,7 @@ pub fn expr_to_value(expr: &Expr) -> Result<MacroValue, MacroError> {
         }
 
         ExprKind::Map(entries) => {
-            let mut map = Vec::with_capacity(entries.len());
+            let mut map = super::map_entries::MapEntries::new();
             for (key, value) in entries {
                 MacroValue::insert_map_entry(&mut map, expr_to_value(key)?, expr_to_value(value)?);
             }
