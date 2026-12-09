@@ -19,13 +19,16 @@ pub struct Facts {
     pub opaque: bool,
     /// A `break` or `continue`, which belongs to a loop around the syntax.
     pub loop_flow: bool,
-    /// Variables assigned, incremented or decremented, or whose fields or
-    /// elements are assigned.
+    /// Variables bound again: assigned, incremented or decremented.
     pub assigned: BTreeSet<String>,
-    /// Variables a method is called on: `name.method(...)`.
+    /// Variables changed in place: a method called on them, or a field or
+    /// element assigned.
     pub receivers: BTreeSet<String>,
     /// A function literal, which keeps the variables it names after it is built.
     pub retains: bool,
+    /// How many reifications enclose the syntax being read. Inside one, `this`,
+    /// `break`, function literals and assignments are the syntax being built.
+    quote: u32,
 }
 
 /// The variable at the root of `target`: `a` in `a`, `a.b` and `a[i].c`.
@@ -36,6 +39,24 @@ fn root(target: &Expr) -> Option<&str> {
             root(expr)
         }
         _ => None,
+    }
+}
+
+impl Facts {
+    /// `target` is assigned, incremented or decremented.
+    fn write(&mut self, target: &Expr) {
+        if self.quote > 0 {
+            return;
+        }
+        let mut direct = target;
+        while let ExprKind::Paren(inner) = &direct.kind {
+            direct = inner;
+        }
+        match (&direct.kind, root(target)) {
+            (ExprKind::Ident(name), _) => self.assigned.insert(name.clone()),
+            (_, Some(name)) => self.receivers.insert(name.to_string()),
+            _ => false,
+        };
     }
 }
 
@@ -109,24 +130,30 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
     use ExprKind::*;
     match &expr.kind {
         Int(_) | Float(_) | String(_) | Bool(_) | Null | Regex { .. } => {}
-        This | Super => facts.this = true,
-        Break | Continue => facts.loop_flow = true,
+        This | Super => facts.this |= facts.quote == 0,
+        Break | Continue => facts.loop_flow |= facts.quote == 0,
         Ident(name) => {
             facts.idents.insert(name.clone());
         }
-        MacroType(_) | TypeDecl(_) | CompilerSpecific { .. } => {
+        MacroType(_) => facts.quoted = true,
+        TypeDecl(_) | CompilerSpecific { .. } => {
             facts.quoted = true;
-            facts.opaque = true;
+            facts.opaque |= facts.quote == 0;
         }
         Macro(inner) | Reify(inner) => {
             facts.quoted = true;
+            facts.quote += 1;
             expr_facts(inner, facts);
+            facts.quote -= 1;
         }
         DollarIdent { name, arg } => {
             facts.quoted = true;
             facts.idents.insert(name.clone());
             if let Some(arg) = arg {
+                // A splice argument is code that runs, not syntax being built.
+                let quote = std::mem::take(&mut facts.quote);
                 expr_facts(arg, facts);
+                facts.quote = quote;
             }
         }
         Field { expr, field, .. } => {
@@ -140,9 +167,8 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             if matches!(
                 op,
                 UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr
-            ) && let Some(name) = root(expr)
-            {
-                facts.assigned.insert(name.to_string());
+            ) {
+                facts.write(expr);
             }
             expr_facts(expr, facts);
         }
@@ -160,7 +186,7 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             expr_facts(expr, facts);
         }
         Arrow { params, expr } => {
-            facts.retains = true;
+            facts.retains |= facts.quote == 0;
             facts
                 .declared
                 .extend(params.iter().map(|param| param.name.clone()));
@@ -169,6 +195,7 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
         Call { expr, args } => {
             if let Field { expr: base, .. } = &expr.kind
                 && let Ident(name) = &base.kind
+                && facts.quote == 0
             {
                 facts.receivers.insert(name.clone());
             }
@@ -191,9 +218,7 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             expr_facts(right, facts);
         }
         Assign { left, right, .. } => {
-            if let Some(name) = root(left) {
-                facts.assigned.insert(name.to_string());
-            }
+            facts.write(left);
             expr_facts(left, facts);
             expr_facts(right, facts);
         }
@@ -237,7 +262,7 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             }
         }
         Function(function) => {
-            facts.retains = true;
+            facts.retains |= facts.quote == 0;
             facts
                 .declared
                 .extend(function.params.iter().map(|param| param.name.clone()));

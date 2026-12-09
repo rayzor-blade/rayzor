@@ -60,7 +60,7 @@ pub struct BytecodeCompiler {
     next_slot: u16,
     /// Every name the function binds. Syntax naming none of them reads no local.
     bound: BTreeSet<String>,
-    /// Names assigned anywhere in the function, and names methods are called on.
+    /// Names bound again anywhere in the function, and names changed in place.
     assigned: BTreeSet<String>,
     receivers: BTreeSet<String>,
     loops: Vec<LoopContext>,
@@ -284,11 +284,23 @@ impl BytecodeCompiler {
     /// copies, so it may only name locals nothing assigns.
     fn scoped(&mut self, expr: &Expr) -> Compiled {
         let facts = walk::facts(expr);
-        if facts.this || facts.opaque || facts.loop_flow {
-            return self.refuse("syntax that reads the scope or leaves the expression");
+        if facts.this {
+            return self.refuse("syntax that reads `this`");
         }
+        if facts.opaque {
+            return self.refuse("a type declaration or compiler-specific code");
+        }
+        if facts.loop_flow {
+            return self.refuse("a `break` or `continue` that leaves the expression");
+        }
+        // A splice can name any local, so reification sees them all.
+        let names: BTreeSet<&String> = if facts.quoted {
+            facts.idents.iter().chain(&self.bound).collect()
+        } else {
+            facts.idents.iter().collect()
+        };
         let mut locals = Vec::new();
-        for name in &facts.idents {
+        for name in names {
             let Some(slot) = self
                 .bound
                 .contains(name)
@@ -297,7 +309,7 @@ impl BytecodeCompiler {
             else {
                 continue;
             };
-            if facts.retains && self.assigned.contains(name) {
+            if facts.retains && facts.idents.contains(name) && self.assigned.contains(name) {
                 return self.refuse(format!("a function that names `{name}`, which is assigned"));
             }
             locals.push(ScopedLocal {

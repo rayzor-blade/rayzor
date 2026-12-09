@@ -2398,17 +2398,22 @@ impl MacroInterpreter {
             })
         });
         let compiled = if literal_defaults {
-            BytecodeCompiler::compile(name, params, body).map_err(|error| error.message)
+            BytecodeCompiler::compile(name, params, body)
+                .map_err(|error| (error.message, error.span))
         } else {
-            Err("a default value that is not a literal".to_string())
+            Err((
+                "a default value that is not a literal".to_string(),
+                body.span,
+            ))
         };
         let tier = match compiled {
             Ok(chunk) => {
                 vm_trace("compiled", name, "");
                 BodyTier::Compiled(Arc::new(chunk))
             }
-            Err(reason) => {
-                vm_trace("refused", name, &reason);
+            Err((reason, span)) => {
+                let file = self.source_file.as_deref().unwrap_or("?");
+                vm_trace("refused", &format!("{name}@{file}:{}", span.start), &reason);
                 BodyTier::Interpreted
             }
         };
@@ -8114,11 +8119,25 @@ class Probe {
                 var e = macro $v{n};
                 return macro @:pos(at) Builder.make($e);
             }
+            public static macro function typed(n:Int):Expr {
+                var name = "number";
+                var hint = macro : Int;
+                return macro ($name:$hint) -> $i{name} + $v{n};
+            }
+            public static macro function syntax(n:Int):Expr {
+                var out = [];
+                for (i in 0...n) {
+                    out.push(macro { for (x in [1, 2]) { if (x > 1) break; else continue; } this; });
+                }
+                return macro [$a{out}];
+            }
         }"#;
         for (name, args) in [
             ("quoted", vec![MacroValue::Int(3)]),
             ("spliced", vec![MacroValue::Int(4)]),
             ("positioned", vec![MacroValue::Int(5)]),
+            ("typed", vec![MacroValue::Int(6)]),
+            ("syntax", vec![MacroValue::Int(2)]),
         ] {
             let (interpreted, bytecode) = on_both_engines(source, name, args.clone());
             assert_eq!(
@@ -8127,6 +8146,23 @@ class Probe {
                 "{name}({args:?})"
             );
         }
+    }
+
+    #[test]
+    fn bytecode_shares_what_a_closure_changes_in_place() {
+        let source = r#"class P {
+            public static macro function sharing(n:Int):Dynamic {
+                var seen = [];
+                var tally = {count: 0};
+                var note = function(v) { seen.push(v); tally.count = tally.count + v; };
+                for (i in 0...n) note(i);
+                seen[0] = 100;
+                return [seen, tally.count];
+            }
+        }"#;
+        let (interpreted, bytecode) = on_both_engines(source, "sharing", vec![MacroValue::Int(4)]);
+        assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
+        assert!(format!("{bytecode:?}").contains("100"), "{bytecode:?}");
     }
 
     #[test]
