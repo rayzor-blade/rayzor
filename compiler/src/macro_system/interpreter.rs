@@ -8685,6 +8685,10 @@ class Probe {
             false,
         )
         .unwrap();
+        let size = std::env::var("BENCH_N")
+            .ok()
+            .and_then(|size| size.parse().ok())
+            .unwrap_or(20_000);
         let run = |vm: bool| {
             let mut classes = ClassRegistry::new();
             classes.register_file(&file);
@@ -8700,11 +8704,7 @@ class Probe {
             let def = interp.registry.get_macro("W.work").unwrap().clone();
             let call = |interp: &mut MacroInterpreter| {
                 interp
-                    .call_macro_def(
-                        &def,
-                        vec![MacroValue::Int(20_000)],
-                        SourceLocation::unknown(),
-                    )
+                    .call_macro_def(&def, vec![MacroValue::Int(size)], SourceLocation::unknown())
                     .unwrap()
             };
             let first = call(&mut interp);
@@ -8797,6 +8797,120 @@ class Probe {
         let (vm, actual) = run(true);
         assert_eq!(expected, actual);
         eprintln!("bench: interpreter per call {walker:?}, bytecode per call {vm:?}");
+    }
+
+    /// Times object creation, field reads and an object-free loop on each
+    /// engine; run with `--ignored --nocapture`. `BENCH_ONLY` picks one macro.
+    #[test]
+    #[ignore]
+    fn object_ops_by_engine() {
+        let file = parser::rd::rd_parse(
+            r#"class P {
+            public var x:Int;
+            public var y:Int;
+            public function new(x:Int, y:Int) { this.x = x; this.y = y; }
+        }
+        class O {
+            public static macro function plain(n:Int):Int {
+                var a = 1;
+                var b = 2;
+                var c = 3;
+                var d = 4;
+                var total = 0;
+                var i = 0;
+                while (i < n) { total += a + b + c + d; i++; }
+                return total;
+            }
+            public static macro function reads(n:Int):Int {
+                var o = {a: 1, b: 2, c: 3, d: 4};
+                var total = 0;
+                var i = 0;
+                while (i < n) { total += o.a + o.b + o.c + o.d; i++; }
+                return total;
+            }
+            public static macro function assigns(n:Int):Int {
+                var last = 0;
+                var i = 0;
+                while (i < n) { last = i; i++; }
+                return last;
+            }
+            public static macro function creates(n:Int):Int {
+                var last = null;
+                var i = 0;
+                while (i < n) { last = {a: i, b: 2, c: 3, d: 4}; i++; }
+                return last.a;
+            }
+            public static macro function instance_reads(n:Int):Int {
+                var p = new P(1, 2);
+                var total = 0;
+                var i = 0;
+                while (i < n) { total += p.x + p.y + p.x + p.y; i++; }
+                return total;
+            }
+        }"#,
+            "O.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let iterations = std::env::var("BENCH_N")
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(200_000);
+        let run = |name: &str, vm: bool| -> Result<Vec<std::time::Duration>, String> {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.vm = vm.then(MacroVm::new);
+            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
+            let def = interp
+                .registry
+                .get_macro(&format!("O.{name}"))
+                .unwrap()
+                .clone();
+            let call = |interp: &mut MacroInterpreter| {
+                interp
+                    .call_macro_def(
+                        &def,
+                        vec![MacroValue::Int(iterations)],
+                        SourceLocation::unknown(),
+                    )
+                    .map_err(|error| format!("{error:?}"))
+            };
+            let first = call(&mut interp)?;
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                assert_eq!(first, call(&mut interp)?);
+                times.push(start.elapsed() / iterations as u32);
+            }
+            Ok(times)
+        };
+        let only = std::env::var("BENCH_ENGINE").ok();
+        let pick = std::env::var("BENCH_ONLY").ok();
+        for name in ["plain", "reads", "assigns", "creates", "instance_reads"] {
+            if pick.as_deref().is_some_and(|pick| pick != name) {
+                continue;
+            }
+            let engines: &[bool] = match only.as_deref() {
+                Some("bytecode") => &[true],
+                Some(_) => &[false],
+                None => &[false, true],
+            };
+            for &vm in engines {
+                let engine = if vm { "bytecode" } else { "interpreter" };
+                eprintln!("bench: {name} {engine} per iteration {:?}", run(name, vm));
+            }
+        }
+        if only.is_some() {
+            MacroVm::profile_report();
+        }
     }
 
     #[test]
