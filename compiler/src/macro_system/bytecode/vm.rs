@@ -5,7 +5,7 @@
 //! VM calls its functions on values, so both engines share one set of rules.
 
 use super::chunk::Chunk;
-use super::insn::{Fast, Insn, MathFn, NO_PLACE};
+use super::insn::{Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
 use crate::macro_system::errors::MacroError;
 use crate::macro_system::interpreter::MacroInterpreter;
 use crate::macro_system::value::{MacroValue, Shared};
@@ -29,11 +29,30 @@ pub(crate) enum Iter {
     Items(std::vec::IntoIter<MacroValue>),
 }
 
+#[derive(Default)]
+struct Profile {
+    /// Calls and own time per kind of site.
+    sites: std::collections::HashMap<String, (u64, std::time::Duration)>,
+    /// Sites being timed: when each began, and the time of the sites inside it.
+    open: Vec<(std::time::Instant, std::time::Duration)>,
+}
+
+thread_local! {
+    static PROFILE: std::cell::RefCell<Profile> = std::cell::RefCell::new(Profile::default());
+}
+
+fn profiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAYZOR_MACRO_VM_PROFILE").is_some())
+}
+
 pub struct MacroVm {
     stack: Vec<MacroValue>,
     iters: Vec<Iter>,
     /// Whether `Math` is the standard class where this run is, once asked.
     math_standard: Option<bool>,
+    /// The receiver a method returned, for the `WriteBack` that follows it.
+    pending: Option<MacroValue>,
 }
 
 impl Default for MacroVm {
@@ -48,7 +67,63 @@ impl MacroVm {
             stack: Vec::with_capacity(256),
             iters: Vec::new(),
             math_standard: None,
+            pending: None,
         }
+    }
+
+    /// Starts timing a site when profiling is on.
+    #[inline]
+    fn started(&self) -> bool {
+        profiling() && {
+            PROFILE.with(|profile| {
+                profile
+                    .borrow_mut()
+                    .open
+                    .push((std::time::Instant::now(), std::time::Duration::ZERO))
+            });
+            true
+        }
+    }
+
+    /// Adds the time since `started` to the site `name()` names, less the
+    /// time of the sites that ran inside it.
+    #[inline]
+    fn note(&mut self, started: bool, name: impl FnOnce() -> String) {
+        if !started {
+            return;
+        }
+        PROFILE.with(|profile| {
+            let mut profile = profile.borrow_mut();
+            let Some((begin, inner)) = profile.open.pop() else {
+                return;
+            };
+            let total = begin.elapsed();
+            if let Some(outer) = profile.open.last_mut() {
+                outer.1 += total;
+            }
+            let site = profile.sites.entry(name()).or_default();
+            site.0 += 1;
+            site.1 += total.saturating_sub(inner);
+        });
+    }
+
+    /// Prints and clears the per-site time, when `RAYZOR_MACRO_VM_PROFILE` is set.
+    pub fn profile_report() {
+        if !profiling() {
+            return;
+        }
+        PROFILE.with(|profile| {
+            let mut profile = profile.borrow_mut();
+            let mut sites: Vec<_> = profile.sites.drain().collect();
+            sites.sort_by_key(|(_, (_, time))| std::cmp::Reverse(*time));
+            for (site, (count, time)) in sites.into_iter().take(30) {
+                eprintln!(
+                    "macro-vm profile {:>10.2}ms {count:>9} {:>7}ns {site}",
+                    time.as_secs_f64() * 1e3,
+                    time.as_nanos() / u128::from(count.max(1)),
+                );
+            }
+        });
     }
 
     #[inline]
@@ -221,7 +296,9 @@ impl MacroVm {
                     let at = self.stack.len() - nargs as usize;
                     let args: Vec<MacroValue> = self.stack.drain(at..).collect();
                     let callee = self.pop();
+                    let started = self.started();
                     let value = host.call_value(callee, args, location!())?;
+                    self.note(started, || "callvalue".to_string());
                     self.stack.push(value);
                 }
                 Insn::CallMethod {
@@ -261,11 +338,15 @@ impl MacroVm {
                     let MacroValue::String(method) = &chunk.constants[name as usize] else {
                         unreachable!("a method name is a string constant")
                     };
+                    let started = self.started();
                     let (value, updated) = host.vm_method(&receiver, method, args, location!())?;
-                    if let Some(updated) = updated
-                        && place != NO_PLACE
-                    {
-                        self.stack[place as usize] = updated;
+                    self.note(started, || format!("method.{method}"));
+                    if let Some(updated) = updated {
+                        if place == WRITE_BACK {
+                            self.pending = Some(updated);
+                        } else if place != NO_PLACE {
+                            self.stack[place as usize] = updated;
+                        }
                     }
                     self.stack.push(value);
                 }
@@ -273,13 +354,40 @@ impl MacroVm {
                     tick!();
                     let at = self.stack.len() - nargs as usize;
                     let args: Vec<MacroValue> = self.stack.drain(at..).collect();
+                    let started = self.started();
                     let value =
                         host.call_resolved(&chunk.exprs[callee as usize], None, args, location!())?;
+                    self.note(started, || {
+                        format!(
+                            "host.{}",
+                            super::chunk::site_name(&chunk.exprs[callee as usize])
+                        )
+                    });
                     self.stack.push(value);
+                }
+                Insn::WriteBack { expr, scope } => {
+                    if let Some(updated) = self.pending.take() {
+                        tick!();
+                        host.vm_write_back(
+                            &chunk.exprs[expr as usize],
+                            &chunk.scopes[scope as usize],
+                            &mut self.stack,
+                            updated,
+                            location!(),
+                        )?;
+                    }
                 }
                 Insn::EvalHost(index) => {
                     tick!();
-                    match host.eval_expr(&chunk.exprs[index as usize]) {
+                    let started = self.started();
+                    let result = host.eval_expr(&chunk.exprs[index as usize]);
+                    self.note(started, || {
+                        format!(
+                            "evalhost.{}",
+                            super::chunk::site_name(&chunk.exprs[index as usize])
+                        )
+                    });
+                    match result {
                         Ok(value) => self.stack.push(value),
                         Err(MacroError::Return { value }) => {
                             return Ok(value.map(|value| *value).unwrap_or(MacroValue::Null));
@@ -290,12 +398,20 @@ impl MacroVm {
                 Insn::EvalScoped { expr, scope } => {
                     tick!();
                     let scope = &chunk.scopes[scope as usize];
-                    match host.vm_eval_scoped(
+                    let started = self.started();
+                    let result = host.vm_eval_scoped(
                         &chunk.exprs[expr as usize],
                         scope,
                         &mut self.stack,
                         location!(),
-                    ) {
+                    );
+                    self.note(started, || {
+                        format!(
+                            "scoped.{}",
+                            super::chunk::site_name(&chunk.exprs[expr as usize])
+                        )
+                    });
+                    match result {
                         Ok(value) => self.stack.push(value),
                         Err(MacroError::Return { value }) => {
                             return Ok(value.map(|value| *value).unwrap_or(MacroValue::Null));

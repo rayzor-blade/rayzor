@@ -100,6 +100,21 @@ impl MacroInterpreter {
         Ok(result)
     }
 
+    /// Assigns the receiver a method returned to the place `expr` assigns to.
+    pub(crate) fn vm_write_back(
+        &mut self,
+        expr: &Expr,
+        scope: &crate::macro_system::bytecode::Scope,
+        stack: &mut [MacroValue],
+        updated: MacroValue,
+        location: SourceLocation,
+    ) -> Result<(), MacroError> {
+        self.env
+            .define(crate::macro_system::bytecode::UPDATED, updated);
+        self.vm_eval_scoped(expr, scope, stack, location)
+            .map(|_| ())
+    }
+
     pub(crate) fn vm_index(
         &mut self,
         base: &MacroValue,

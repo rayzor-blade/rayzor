@@ -6,7 +6,7 @@
 //! cannot express is refused, and the function stays on the interpreter.
 
 use super::chunk::{Chunk, ScopedLocal};
-use super::insn::{Fast, Insn, MathFn, NO_PLACE};
+use super::insn::{Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
 use super::walk;
 use crate::macro_system::interpreter::{expr_enum_value, pattern_of_expr};
 use crate::macro_system::value::{MacroParam, MacroValue};
@@ -35,6 +35,9 @@ impl CompileError {
 }
 
 type Compiled<T = ()> = Result<T, CompileError>;
+
+/// The interpreter-side name a `WriteBack` gives the receiver a method returned.
+pub const UPDATED: &str = "__vm_updated";
 
 /// The compiler's position, to return to when syntax is handed to the interpreter.
 struct Mark {
@@ -283,6 +286,13 @@ impl BytecodeCompiler {
     /// its environment, and copied back out. A function it builds keeps those
     /// copies, so it may only name locals nothing assigns.
     fn scoped(&mut self, expr: &Expr) -> Compiled {
+        let (expr, scope) = self.scope_of(expr)?;
+        self.emit(Insn::EvalScoped { expr, scope });
+        Ok(())
+    }
+
+    /// The pool entries an `EvalScoped` or `WriteBack` of `expr` uses.
+    fn scope_of(&mut self, expr: &Expr) -> Compiled<(u16, u16)> {
         let facts = walk::facts(expr);
         if facts.this {
             return self.refuse("syntax that reads `this`");
@@ -321,8 +331,7 @@ impl BytecodeCompiler {
         self.span = expr.span;
         let expr = self.chunk.expr(expr);
         let scope = self.chunk.scope(locals, facts.retains);
-        self.emit(Insn::EvalScoped { expr, scope });
-        Ok(())
+        Ok((expr, scope))
     }
 
     fn expr_native(&mut self, expr: &Expr) -> Compiled {
@@ -953,12 +962,30 @@ impl BytecodeCompiler {
                         None => self.emit(Insn::CallHost { callee, nargs }),
                     };
                 } else {
-                    if matches!(base.kind, ExprKind::Field { .. } | ExprKind::Index { .. }) {
-                        return self.refuse("a method call on a field or an element");
-                    }
+                    let element =
+                        matches!(base.kind, ExprKind::Field { .. } | ExprKind::Index { .. });
                     let place = match &base.kind {
                         ExprKind::Ident(name) => self.resolve(name).unwrap_or(NO_PLACE),
+                        _ if element => WRITE_BACK,
                         _ => NO_PLACE,
+                    };
+                    // The write-back is `base = <the receiver the method returned>`.
+                    let write_back = if element {
+                        let updated = Expr {
+                            kind: ExprKind::Ident(UPDATED.to_string()),
+                            span: call.span,
+                        };
+                        let assign = Expr {
+                            kind: ExprKind::Assign {
+                                left: base.clone(),
+                                op: AssignOp::Assign,
+                                right: Box::new(updated),
+                            },
+                            span: call.span,
+                        };
+                        Some(self.scope_of(&assign)?)
+                    } else {
+                        None
                     };
                     self.expr(base)?;
                     for arg in args {
@@ -978,6 +1005,9 @@ impl BytecodeCompiler {
                         place,
                         fast,
                     });
+                    if let Some((expr, scope)) = write_back {
+                        self.emit(Insn::WriteBack { expr, scope });
+                    }
                 }
             }
             _ => {

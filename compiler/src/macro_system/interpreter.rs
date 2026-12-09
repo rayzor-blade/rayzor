@@ -8166,6 +8166,67 @@ class Probe {
     }
 
     #[test]
+    fn bytecode_calls_methods_on_fields_and_elements() {
+        let source = r#"class P {
+            public static macro function nested(n:Int):Dynamic {
+                var box = {items: [], names: new Map(), grid: [[1], [2, 3]]};
+                for (i in 0...n) {
+                    box.items.push(i * 2);
+                    box.grid[1].push(i);
+                    box.names.set("k" + i, i);
+                }
+                var has = box.names.exists("k1");
+                var got = box.names.get("k2");
+                box.grid[0].push(box.items.length);
+                return [box.items, box.grid, has, got, box.items.indexOf(4), box.grid[1].slice(1, 3)];
+            }
+        }"#;
+        let (interpreted, bytecode) = on_both_engines(source, "nested", vec![MacroValue::Int(4)]);
+        assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
+        assert!(bytecode.is_ok(), "{bytecode:?}");
+    }
+
+    #[test]
+    fn bytecode_writes_a_changed_abstract_receiver_back_to_its_place() {
+        let source = r#"
+        abstract Count(Int) {
+            public function new(v:Int) this = v;
+            public function bump():Int { this = this + 1; return this; }
+        }
+        class P {
+            public static macro function run(n:Int):Dynamic {
+                var holder = {count: new Count(n), rows: [new Count(1), new Count(2)]};
+                var a = holder.count.bump();
+                var b = holder.rows[1].bump();
+                return [a, b, holder.count, holder.rows[0], holder.rows[1]];
+            }
+        }"#;
+        let file = parser::rd::rd_parse(source, "P.hx", false, false).unwrap();
+        let run = |vm: bool| {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.vm = vm.then(MacroVm::new);
+            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
+            let def = interp.registry.get_macro("P.run").unwrap().clone();
+            let result = interp
+                .call_macro_def(&def, vec![MacroValue::Int(5)], SourceLocation::unknown())
+                .map_err(|error| error.to_string());
+            assert_eq!(interp.is_compiled("P.run"), vm);
+            result
+        };
+        let (interpreted, bytecode) = (run(false), run(true));
+        assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
+        assert!(bytecode.is_ok(), "{bytecode:?}");
+    }
+
+    #[test]
     fn bytecode_leaves_a_closure_over_an_assigned_local_to_the_interpreter() {
         let source = r#"class P {
             public static macro function counter(n:Int):Int {
@@ -8273,6 +8334,7 @@ class Probe {
             let (time, _, compiled) = run(only == "bytecode");
             assert_eq!(compiled, only == "bytecode");
             eprintln!("bench: {only} {time:?} for 500 calls");
+            MacroVm::profile_report();
             return;
         }
         let (walker, expected, _) = run(false);
@@ -8381,6 +8443,7 @@ class Probe {
             let (times, _, compiled) = run(only == "bytecode");
             assert_eq!(compiled, only == "bytecode");
             eprintln!("bench: {only} {times:?}");
+            MacroVm::profile_report();
             return;
         }
         let (walker, expected, _) = run(false);

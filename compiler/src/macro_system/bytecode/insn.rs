@@ -8,6 +8,10 @@ use parser::{BinaryOp, UnaryOp};
 /// Marks a method call whose receiver is not a local.
 pub const NO_PLACE: u16 = u16::MAX;
 
+/// Marks a method call whose receiver is a field or an element: a following
+/// `WriteBack` stores the receiver the method returns.
+pub const WRITE_BACK: u16 = u16::MAX - 1;
+
 /// A method the VM runs itself when the receiver has the type that has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fast {
@@ -113,6 +117,13 @@ pub enum Insn {
         expr: u16,
         scope: u16,
     },
+    /// After a `CallMethod` marked `WRITE_BACK`: when the method changed an
+    /// abstract receiver, the interpreter assigns it to the place
+    /// `exprs[expr]` names, with the locals of `scopes[scope]` copied in.
+    WriteBack {
+        expr: u16,
+        scope: u16,
+    },
     /// Convert the top value to `types[i]`.
     Coerce(u16),
     /// Pop an iterable and start iterating it.
@@ -156,6 +167,7 @@ impl Insn {
             | OrShort(_)
             | GetField { .. }
             | Coerce(_)
+            | WriteBack { .. }
             | Match { .. }
             | IterNext { .. }
             | IterEnd => 0,

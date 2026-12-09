@@ -101,28 +101,11 @@ impl Chunk {
 
     /// The syntax the interpreter evaluates for this chunk, one name per site.
     pub fn scoped_kinds(&self) -> Vec<String> {
-        fn head(kind: &ExprKind) -> String {
-            let debug = format!("{kind:?}");
-            debug
-                .split([' ', '(', '{'])
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        }
         self.code
             .iter()
             .filter_map(|insn| match insn {
-                Insn::EvalScoped { expr, .. } => Some(&self.exprs[*expr as usize]),
+                Insn::EvalScoped { expr, .. } => Some(site_name(&self.exprs[*expr as usize])),
                 _ => None,
-            })
-            .map(|expr| match &expr.kind {
-                ExprKind::Call { expr: callee, .. } => match &callee.kind {
-                    ExprKind::Field { field, .. } => format!("Call.{field}"),
-                    ExprKind::Ident(name) => format!("Call:{name}"),
-                    other => format!("Call<{}>", head(other)),
-                },
-                ExprKind::Assign { left, .. } => format!("Assign.{}", head(&left.kind)),
-                other => head(other),
             })
             .collect()
     }
@@ -130,5 +113,29 @@ impl Chunk {
     pub fn ty(&mut self, ty: &Type) -> u16 {
         self.types.push(ty.clone());
         u16::try_from(self.types.len() - 1).expect("type pool overflow")
+    }
+}
+
+fn head(kind: &ExprKind) -> String {
+    let debug = format!("{kind:?}");
+    debug
+        .split([' ', '(', '{'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A short name for the syntax of `expr`, for traces and profiles.
+pub(super) fn site_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Call { expr: callee, .. } => match &callee.kind {
+            ExprKind::Field { field, .. } => format!("Call.{field}"),
+            ExprKind::Ident(name) => format!("Call:{name}"),
+            other => format!("Call<{}>", head(other)),
+        },
+        ExprKind::Assign { left, .. } => format!("Assign.{}", head(&left.kind)),
+        ExprKind::Ident(name) => format!("Ident:{name}"),
+        ExprKind::Field { field, .. } => format!("Field.{field}"),
+        other => head(other),
     }
 }
