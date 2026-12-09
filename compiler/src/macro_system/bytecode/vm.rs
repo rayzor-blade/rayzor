@@ -294,7 +294,7 @@ impl MacroVm {
                 Insn::CallValue(nargs) => {
                     tick!();
                     let at = self.stack.len() - nargs as usize;
-                    let args: Vec<MacroValue> = self.stack.drain(at..).collect();
+                    let args = self.stack.split_off(at);
                     let callee = self.pop();
                     let started = self.started();
                     let value = host.call_value(callee, args, location!())?;
@@ -333,7 +333,7 @@ impl MacroVm {
                     }
                     tick!();
                     let at = self.stack.len() - nargs as usize;
-                    let args: Vec<MacroValue> = self.stack.drain(at..).collect();
+                    let args = self.stack.split_off(at);
                     let receiver = self.pop();
                     let MacroValue::String(method) = &chunk.constants[name as usize] else {
                         unreachable!("a method name is a string constant")
@@ -353,7 +353,7 @@ impl MacroVm {
                 Insn::CallHost { callee, nargs } => {
                     tick!();
                     let at = self.stack.len() - nargs as usize;
-                    let args: Vec<MacroValue> = self.stack.drain(at..).collect();
+                    let args = self.stack.split_off(at);
                     let started = self.started();
                     let value =
                         host.vm_call_host(&chunk.exprs[callee as usize], args, location!())?;
@@ -477,7 +477,7 @@ impl MacroVm {
                 }
                 Insn::MakeArray(count) => {
                     let at = self.stack.len() - count as usize;
-                    let items: Vec<MacroValue> = self.stack.drain(at..).collect();
+                    let items = self.stack.split_off(at);
                     self.stack.push(MacroValue::array(items));
                 }
                 Insn::Match { pattern, miss } => {

@@ -679,7 +679,7 @@ pub(crate) fn apply_build_macro(
         }
         // Pass the build context so Context.getBuildFields() returns class fields
         interp.macro_context = Some(context);
-        interp.source_file = Some(def.source_file.clone());
+        interp.source_file = Some(std::sync::Arc::from(def.source_file.as_str()));
         let eval_result = interp.eval_expr(&def.body);
         emitted.extend(interp.macro_context.as_mut().unwrap().take_diagnostics());
         match eval_result {

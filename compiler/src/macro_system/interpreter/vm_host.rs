@@ -115,14 +115,24 @@ impl MacroInterpreter {
         };
         let site = Arc::as_ptr(callee) as usize;
         if let Some(call) = self.static_calls.get(&site)
-            && self.macro_class_stack.last() == Some(&call.owner)
+            && self
+                .macro_class_stack
+                .last()
+                .is_some_and(|top| Arc::ptr_eq(top, &call.owner) || top == &call.owner)
             && Arc::ptr_eq(&self.import_map, &call.imports)
-            && accepts(&call.method.params, args.len())
-            && !self.env.contains(name)
-            && !self.env.contains("this")
+            && call.method.fits(args.len())
+            && (!self.env.has_variables()
+                || (!self.env.contains(name) && !self.env.contains("this")))
         {
             let method = Arc::clone(&call.method);
-            let result = self.call_prepared(&method, args, None, location);
+            let same_scope = call.same_class
+                && self.source_file.as_ref().is_some_and(|source| {
+                    method
+                        .class
+                        .as_ref()
+                        .is_some_and(|class| Arc::ptr_eq(source, &class.source_file))
+                });
+            let result = self.call_prepared_in(&method, args, None, location, same_scope);
             self.updated_this = None;
             return result;
         }
@@ -144,8 +154,12 @@ impl MacroInterpreter {
                 site,
                 StaticCall {
                     _site: Arc::clone(callee),
+                    same_class: method.class.as_ref().is_some_and(|class| {
+                        Arc::ptr_eq(&class.owner, owner)
+                            && Arc::ptr_eq(&class.imports, &self.import_map)
+                    }),
                     method,
-                    owner: owner.clone(),
+                    owner: Arc::clone(owner),
                     imports: Arc::clone(&self.import_map),
                 },
             );
@@ -312,13 +326,4 @@ impl MacroInterpreter {
                 MacroValue::Int(character as i64)
             })
     }
-}
-
-/// Whether `given` arguments fit `params`, as `try_static_call` checks it.
-fn accepts(params: &[MacroParam], given: usize) -> bool {
-    let required = params
-        .iter()
-        .filter(|param| !param.optional && !param.rest && param.default_value.is_none())
-        .count();
-    given >= required && (params.iter().any(|param| param.rest) || given <= params.len())
 }

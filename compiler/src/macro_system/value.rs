@@ -24,8 +24,8 @@ pub struct MacroFunction {
 #[derive(Debug, Clone)]
 pub struct MacroFunctionContext {
     pub imports: Arc<BTreeMap<String, String>>,
-    pub source_file: Option<String>,
-    pub owner: Option<String>,
+    pub source_file: Option<Arc<str>>,
+    pub owner: Option<Arc<str>>,
 }
 
 /// A parameter in a macro function definition
@@ -40,6 +40,8 @@ pub struct MacroParam {
     /// Default value expression (if optional)
     pub default_value: Option<Box<Expr>>,
     pub type_hint: Option<parser::Type>,
+    /// `type_hint` when it names a type a value of that type needs no conversion for.
+    pub primitive: Option<Primitive>,
 }
 
 impl MacroParam {
@@ -49,8 +51,56 @@ impl MacroParam {
             optional: param.optional,
             rest: param.rest,
             default_value: param.default_value.clone(),
+            primitive: param.type_hint.as_ref().and_then(Primitive::of),
             type_hint: param.type_hint.clone(),
         }
+    }
+}
+
+/// A basic type a value of that type passes as without conversion, unless an
+/// import names another type the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Primitive {
+    String,
+    Int,
+    Float,
+    Bool,
+    Array,
+    Dynamic,
+}
+
+impl Primitive {
+    pub const NAMES: [&'static str; 6] = ["String", "Int", "Float", "Bool", "Array", "Dynamic"];
+
+    /// The primitive `ty` names, when it is that bare name.
+    pub fn of(ty: &parser::Type) -> Option<Self> {
+        let parser::Type::Path { path, .. } = ty else {
+            return None;
+        };
+        if !path.package.is_empty() || path.sub.is_some() {
+            return None;
+        }
+        Some(match path.name.as_str() {
+            "String" => Self::String,
+            "Int" => Self::Int,
+            "Float" => Self::Float,
+            "Bool" => Self::Bool,
+            "Array" => Self::Array,
+            "Dynamic" => Self::Dynamic,
+            _ => return None,
+        })
+    }
+
+    pub fn accepts(self, value: &MacroValue) -> bool {
+        matches!(
+            (self, value),
+            (Self::String, MacroValue::String(_))
+                | (Self::Int, MacroValue::Int(_))
+                | (Self::Float, MacroValue::Float(_) | MacroValue::Int(_))
+                | (Self::Bool, MacroValue::Bool(_))
+                | (Self::Array, MacroValue::Array(_))
+                | (Self::Dynamic, _)
+        )
     }
 }
 
@@ -371,6 +421,7 @@ impl MacroValue {
                     rest: false,
                     default_value: None,
                     type_hint: None,
+                    primitive: None,
                 }),
             }
             call_args.push(expression(ExprKind::Ident(name)));

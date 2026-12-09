@@ -388,7 +388,7 @@ impl MacroInterpreter {
     /// no alias, no `@:structInit` class and no abstract.
     fn is_plain_type(&self, path: &parser::TypePath) -> bool {
         let imports = Arc::as_ptr(&self.import_map) as usize;
-        let owner = self.macro_class_stack.last().map_or("", String::as_str);
+        let owner = self.macro_class_stack.last().map_or("", |owner| &**owner);
         if let Some(known) = self
             .resolved_class_names
             .borrow()
@@ -844,8 +844,8 @@ impl MacroInterpreter {
             .and_then(|registry| registry.find_executable_class(owner))
             .map(|class| MacroFunctionContext {
                 imports: class.imports.clone(),
-                source_file: Some(class.source_file.clone()),
-                owner: Some(class.qualified_name.clone()),
+                source_file: Some(Arc::from(class.source_file.as_str())),
+                owner: Some(Arc::from(class.qualified_name.as_str())),
             });
         let mut func = MacroFunction {
             name: format!("{owner}.<method>"),

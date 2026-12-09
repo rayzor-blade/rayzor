@@ -16,7 +16,7 @@ use super::environment::Environment;
 use super::errors::MacroError;
 use super::registry::MacroRegistry;
 use super::reification::ReificationEngine;
-use super::value::{MacroFunction, MacroParam, MacroValue, Shared};
+use super::value::{MacroFunction, MacroParam, MacroValue, Primitive, Shared};
 use crate::tast::SourceLocation;
 mod abstract_runtime;
 mod host_path;
@@ -95,7 +95,7 @@ struct StaticSlot {
     key: String,
     init: Arc<Expr>,
     /// The imports and source file of the declaring class.
-    scope: Option<(Arc<BTreeMap<String, String>>, String)>,
+    scope: Option<(Arc<BTreeMap<String, String>>, Arc<str>)>,
     hint: Option<parser::Type>,
 }
 
@@ -103,16 +103,29 @@ struct StaticSlot {
 struct PreparedMethod {
     name: String,
     /// The declaring class's scope; none when the registry does not hold it.
-    class: Option<PreparedClass>,
+    class: Option<Arc<PreparedClass>>,
     params: Vec<MacroParam>,
     body: Arc<Expr>,
     return_type: Option<parser::Type>,
+    return_primitive: Option<Primitive>,
+    /// How few and how many arguments a call may give.
+    required: usize,
+    max_args: Option<usize>,
+    /// The bytecode of `body`, once it has been compiled.
+    chunk: std::sync::OnceLock<Arc<super::bytecode::Chunk>>,
+}
+
+impl PreparedMethod {
+    /// Whether a call with `given` arguments fits the parameters.
+    fn fits(&self, given: usize) -> bool {
+        given >= self.required && self.max_args.is_none_or(|most| given <= most)
+    }
 }
 
 struct PreparedClass {
-    owner: String,
+    owner: Arc<str>,
     imports: Arc<BTreeMap<String, String>>,
-    source_file: String,
+    source_file: Arc<str>,
 }
 
 /// Where a call from compiled code to a sibling static method went, for the
@@ -121,7 +134,9 @@ struct StaticCall {
     /// Keeps the call site's syntax alive, so its address names this site only.
     _site: Arc<Expr>,
     method: Arc<PreparedMethod>,
-    owner: String,
+    /// Whether the method's class, imports and source file are the caller's.
+    same_class: bool,
+    owner: Arc<str>,
     imports: Arc<BTreeMap<String, String>>,
 }
 
@@ -159,7 +174,7 @@ pub struct MacroInterpreter {
     pub(crate) hooks: Vec<(String, MacroValue)>,
     pub(crate) global_metadata: Vec<super::compiler_api::GlobalMetadata>,
     pub(crate) compiler_defines: BTreeMap<String, String>,
-    pub(crate) source_file: Option<String>,
+    pub(crate) source_file: Option<Arc<str>>,
     /// Import map: short class name → fully qualified name
     /// e.g., "Context" → "haxe.macro.Context"
     import_map: Arc<BTreeMap<String, String>>,
@@ -173,6 +188,7 @@ pub struct MacroInterpreter {
     resolved_class_names: RefCell<rustc_hash::FxHashMap<usize, ResolvedNames>>,
     /// Methods of the registry in call-time form, by the address of their record.
     prepared_methods: RefCell<rustc_hash::FxHashMap<usize, Arc<PreparedMethod>>>,
+    prepared_classes: RefCell<rustc_hash::FxHashMap<String, Arc<PreparedClass>>>,
     /// The runtime class a resolved name stands for, if any.
     runtime_names: RefCell<rustc_hash::FxHashMap<String, Option<String>>>,
     /// The file id of the source file last named, as a position carries it.
@@ -194,6 +210,8 @@ pub struct MacroInterpreter {
     vm: Option<MacroVm>,
     /// Sibling static methods that call sites of compiled code reached, by site address.
     static_calls: rustc_hash::FxHashMap<usize, StaticCall>,
+    /// Whether the import map it names, kept alive here, names a basic type.
+    primitive_shadow: Option<(Arc<BTreeMap<String, String>>, bool)>,
     record: Option<Record>,
     /// Compiles function bodies to bytecode; none where the VM is off.
     scheduler: Option<MorselScheduler>,
@@ -208,7 +226,7 @@ pub struct MacroInterpreter {
     /// inside `tink.Json.parse`) fall back to this class's static methods
     /// when not found as builtins, env vars, or registered macros.
     /// Stack so nested macro calls restore the outer class on return.
-    macro_class_stack: Vec<String>,
+    macro_class_stack: Vec<Arc<str>>,
     /// Getters running, by object and property: inside its own accessor a
     /// property is its storage.
     running_getters: Vec<(
@@ -273,6 +291,7 @@ impl MacroInterpreter {
             class_registry: None,
             resolved_class_names: Default::default(),
             prepared_methods: Default::default(),
+            prepared_classes: Default::default(),
             runtime_names: Default::default(),
             static_slots: Default::default(),
             closure_vars: Default::default(),
@@ -284,6 +303,7 @@ impl MacroInterpreter {
             local_class: None,
             vm,
             static_calls: Default::default(),
+            primitive_shadow: None,
             record: None,
             scheduler,
             tiered: Default::default(),
@@ -315,6 +335,7 @@ impl MacroInterpreter {
             class_registry: None,
             resolved_class_names: Default::default(),
             prepared_methods: Default::default(),
+            prepared_classes: Default::default(),
             runtime_names: Default::default(),
             static_slots: Default::default(),
             closure_vars: Default::default(),
@@ -326,6 +347,7 @@ impl MacroInterpreter {
             local_class: None,
             vm,
             static_calls: Default::default(),
+            primitive_shadow: None,
             record: None,
             scheduler,
             tiered: Default::default(),
@@ -363,6 +385,7 @@ impl MacroInterpreter {
             class_registry: Some(class_registry),
             resolved_class_names: Default::default(),
             prepared_methods: Default::default(),
+            prepared_classes: Default::default(),
             runtime_names: Default::default(),
             static_slots: Default::default(),
             closure_vars: Default::default(),
@@ -374,6 +397,7 @@ impl MacroInterpreter {
             local_class: None,
             vm,
             static_calls: Default::default(),
+            primitive_shadow: None,
             record: None,
             scheduler,
             tiered: Default::default(),
@@ -389,12 +413,12 @@ impl MacroInterpreter {
     /// Push the name of the class whose macro is about to execute.
     /// See `macro_class_stack` on the struct for why this exists.
     pub fn push_macro_class(&mut self, class_name: String) {
-        self.macro_class_stack.push(class_name);
+        self.macro_class_stack.push(class_name.into());
     }
 
     /// Pop the most recently pushed macro class context.
     pub fn pop_macro_class(&mut self) -> Option<String> {
-        self.macro_class_stack.pop()
+        self.macro_class_stack.pop().map(|name| name.to_string())
     }
 
     /// Get a reference to the environment
@@ -628,6 +652,7 @@ impl MacroInterpreter {
                                 rest: false,
                                 default_value: None,
                                 type_hint: None,
+                                primitive: None,
                             })
                             .collect(),
                         body: Arc::new(body),
@@ -1255,6 +1280,7 @@ impl MacroInterpreter {
                         optional: false,
                         rest: false,
                         default_value: None,
+                        primitive: p.type_hint.as_ref().and_then(Primitive::of),
                         type_hint: p.type_hint.clone(),
                     })
                     .collect();
@@ -2259,18 +2285,15 @@ impl MacroInterpreter {
                 registry.find_static_method(class, method)?;
                 let info = registry.find_class(class)?;
                 Some(super::value::MacroFunctionContext {
-                    owner: Some(class.to_string()),
+                    owner: Some(Arc::from(class)),
                     imports: info.imports.clone(),
-                    source_file: Some(info.source_file.clone()),
+                    source_file: Some(Arc::from(info.source_file.as_str())),
                 })
             })
         });
         let previous_context = context.map(|context| {
-            if let Some(owner) = context.owner {
-                self.macro_class_stack.push(owner);
-            } else {
-                self.macro_class_stack.push(String::new());
-            }
+            self.macro_class_stack
+                .push(context.owner.unwrap_or_else(|| Arc::from("")));
             (
                 std::mem::replace(&mut self.import_map, context.imports),
                 std::mem::replace(&mut self.source_file, context.source_file),
@@ -2315,7 +2338,15 @@ impl MacroInterpreter {
             && this.is_none()
             && let Some(chunk) = self.tier_up(body, params, named)
         {
-            return self.run_compiled(named, params, &chunk, return_type, args, location);
+            return self.run_compiled(
+                named,
+                params,
+                &chunk,
+                return_type,
+                return_type.and_then(Primitive::of),
+                args,
+                location,
+            );
         }
         // Set up function scope with captures and parameters
         self.call_frames.push(std::mem::take(&mut self.env));
@@ -2360,7 +2391,7 @@ impl MacroInterpreter {
             } else {
                 MacroValue::Null
             };
-            match self.coerce_value(value, param.type_hint.as_ref(), location) {
+            match self.coerce_param(value, param.primitive, param.type_hint.as_ref(), location) {
                 Ok(value) => self.env.define_owned(param.name.clone(), value),
                 Err(error) => {
                     bind_err = Some(error);
@@ -2474,6 +2505,7 @@ impl MacroInterpreter {
         params: &[MacroParam],
         chunk: &super::bytecode::Chunk,
         return_type: Option<&parser::Type>,
+        return_primitive: Option<Primitive>,
         args: Vec<MacroValue>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
@@ -2488,7 +2520,8 @@ impl MacroInterpreter {
             self.env
                 .define(&func.name, MacroValue::Function(Arc::new(func.clone())));
         }
-        let result = self.run_compiled_frame(params, chunk, return_type, args, location);
+        let result =
+            self.run_compiled_frame(params, chunk, return_type, return_primitive, args, location);
         self.env = self.call_frames.pop().unwrap();
         result
     }
@@ -2498,32 +2531,81 @@ impl MacroInterpreter {
         params: &[MacroParam],
         chunk: &super::bytecode::Chunk,
         return_type: Option<&parser::Type>,
-        args: Vec<MacroValue>,
+        return_primitive: Option<Primitive>,
+        mut values: Vec<MacroValue>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
-        let mut values = Vec::with_capacity(params.len());
+        // The arguments become the parameters in place: each position takes
+        // its argument, its default, or null, and extra arguments are dropped.
         for (index, param) in params.iter().enumerate() {
-            let value = if param.rest {
-                MacroValue::array(args.get(index..).unwrap_or_default().to_vec())
-            } else if let Some(arg) = args
-                .get(index)
-                .filter(|arg| param.default_value.is_none() || !matches!(arg, MacroValue::Null))
+            if let Some(primitive) = param.primitive
+                && let Some(given) = values.get(index)
+                && !param.rest
+                && primitive.accepts(given)
+                && (param.default_value.is_none() || !matches!(given, MacroValue::Null))
+                && !self.primitives_shadowed()
             {
-                arg.clone()
+                continue;
+            }
+            let value = if param.rest {
+                MacroValue::array(values.get(index..).unwrap_or_default().to_vec())
+            } else if index < values.len()
+                && (param.default_value.is_none() || !matches!(values[index], MacroValue::Null))
+            {
+                std::mem::replace(&mut values[index], MacroValue::Null)
             } else if let Some(default) = &param.default_value {
                 self.eval_expr(default)?
             } else {
                 MacroValue::Null
             };
-            values.push(self.coerce_value(value, param.type_hint.as_ref(), location)?);
+            let value =
+                self.coerce_param(value, param.primitive, param.type_hint.as_ref(), location)?;
+            if index < values.len() {
+                values[index] = value;
+            } else {
+                values.push(value);
+            }
         }
+        values.truncate(params.len());
         let mut vm = self.vm.take().unwrap_or_default();
         let result = vm.execute(self, chunk, values);
         if self.vm.is_none() {
             self.vm = Some(vm);
         }
         let value = result?;
-        self.coerce_value(value, return_type, location)
+        self.coerce_param(value, return_primitive, return_type, location)
+    }
+
+    /// `coerce_value`, skipping the lookup for a value that is already the
+    /// basic type the hint names.
+    fn coerce_param(
+        &mut self,
+        value: MacroValue,
+        primitive: Option<Primitive>,
+        ty: Option<&parser::Type>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        if let Some(primitive) = primitive
+            && primitive.accepts(&value)
+            && !self.primitives_shadowed()
+        {
+            return Ok(value);
+        }
+        self.coerce_value(value, ty, location)
+    }
+
+    /// Whether an import in scope names a type like a basic one.
+    fn primitives_shadowed(&mut self) -> bool {
+        if let Some((imports, shadowed)) = &self.primitive_shadow
+            && Arc::ptr_eq(imports, &self.import_map)
+        {
+            return *shadowed;
+        }
+        let shadowed = Primitive::NAMES
+            .iter()
+            .any(|name| self.import_map.contains_key(*name));
+        self.primitive_shadow = Some((Arc::clone(&self.import_map), shadowed));
+        shadowed
     }
 
     /// A declared method run through its prepared form; `this` is its instance.
@@ -2557,6 +2639,19 @@ impl MacroInterpreter {
         this: Option<&super::environment::VariableBinding>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
+        self.call_prepared_in(method, args, this, location, false)
+    }
+
+    /// `call_prepared`; `same_scope` says the running class, imports and
+    /// source file already are the method's, so they are not switched.
+    fn call_prepared_in(
+        &mut self,
+        method: &PreparedMethod,
+        args: Vec<MacroValue>,
+        this: Option<&super::environment::VariableBinding>,
+        location: SourceLocation,
+        same_scope: bool,
+    ) -> Result<MacroValue, MacroError> {
         if super::budget::exhausted() {
             return Err(MacroError::TimeBudgetExceeded { location });
         }
@@ -2571,23 +2666,46 @@ impl MacroInterpreter {
                 location,
             });
         }
-        let previous_context = method.class.as_ref().map(|class| {
-            self.macro_class_stack.push(class.owner.clone());
+        let previous_context = method.class.as_ref().filter(|_| !same_scope).map(|class| {
+            self.macro_class_stack.push(Arc::clone(&class.owner));
             (
                 std::mem::replace(&mut self.import_map, Arc::clone(&class.imports)),
-                self.source_file.replace(class.source_file.clone()),
+                self.source_file.replace(Arc::clone(&class.source_file)),
             )
         });
-        let result = self.run_body(
-            None,
-            &method.params,
-            &method.body,
-            method.return_type.as_ref(),
-            &BTreeMap::new(),
-            this,
-            args,
-            location,
-        );
+        let result = if this.is_none()
+            && let Some(chunk) = method.chunk.get()
+        {
+            self.run_compiled(
+                None,
+                &method.params,
+                chunk,
+                method.return_type.as_ref(),
+                method.return_primitive,
+                args,
+                location,
+            )
+        } else {
+            let result = self.run_body(
+                None,
+                &method.params,
+                &method.body,
+                method.return_type.as_ref(),
+                &BTreeMap::new(),
+                this,
+                args,
+                location,
+            );
+            if this.is_none()
+                && let Some(TieredBody {
+                    tier: BodyTier::Compiled(chunk),
+                    ..
+                }) = self.tiered.get(&(Arc::as_ptr(&method.body) as usize))
+            {
+                let _ = method.chunk.set(Arc::clone(chunk));
+            }
+            result
+        };
         if let Some((imports, source)) = previous_context {
             self.import_map = imports;
             self.source_file = source;
@@ -2597,31 +2715,55 @@ impl MacroInterpreter {
         result
     }
 
+    /// The scope of the class `owner`, built once per class.
+    fn prepared_class(&self, owner: &str) -> Option<Arc<PreparedClass>> {
+        if let Some(prepared) = self.prepared_classes.borrow().get(owner) {
+            return Some(Arc::clone(prepared));
+        }
+        let class = self
+            .class_registry
+            .as_ref()?
+            .find_executable_class(owner)
+            .map(|class| {
+                Arc::new(PreparedClass {
+                    owner: Arc::from(class.qualified_name.as_str()),
+                    imports: Arc::clone(&class.imports),
+                    source_file: Arc::from(class.source_file.as_str()),
+                })
+            })?;
+        self.prepared_classes
+            .borrow_mut()
+            .insert(owner.to_string(), Arc::clone(&class));
+        Some(class)
+    }
+
     /// The prepared form of `method`, built once per method of the registry.
     fn prepared_method(&self, method: &MethodInfo) -> Arc<PreparedMethod> {
         let key = method as *const MethodInfo as usize;
         if let Some(prepared) = self.prepared_methods.borrow().get(&key) {
             return Arc::clone(prepared);
         }
-        let class = self
-            .class_registry
-            .as_ref()
-            .and_then(|registry| registry.find_executable_class(&method.owner))
-            .map(|class| PreparedClass {
-                owner: class.qualified_name.clone(),
-                imports: Arc::clone(&class.imports),
-                source_file: class.source_file.clone(),
-            });
+        let class = self.prepared_class(&method.owner);
+        let params: Vec<MacroParam> = method
+            .params
+            .iter()
+            .map(MacroParam::from_function_param)
+            .collect();
+        let required = params
+            .iter()
+            .filter(|param| !param.optional && !param.rest && param.default_value.is_none())
+            .count();
+        let max_args = (!params.iter().any(|param| param.rest)).then_some(params.len());
         let prepared = Arc::new(PreparedMethod {
             name: format!("{}.{}", method.owner, method.name),
             class,
-            params: method
-                .params
-                .iter()
-                .map(MacroParam::from_function_param)
-                .collect(),
+            params,
             body: Arc::clone(&method.body),
+            return_primitive: method.return_type.as_ref().and_then(Primitive::of),
             return_type: method.return_type.clone(),
+            required,
+            max_args,
+            chunk: std::sync::OnceLock::new(),
         });
         self.prepared_methods
             .borrow_mut()
@@ -2660,9 +2802,11 @@ impl MacroInterpreter {
             .rsplit_once('.')
             .map(|(cls, _)| cls.to_string());
         if let Some(cls) = &class_name {
-            self.macro_class_stack.push(cls.clone());
+            self.macro_class_stack.push(Arc::from(cls.as_str()));
         }
-        let caller_source = self.source_file.replace(def.source_file.clone());
+        let caller_source = self
+            .source_file
+            .replace(Arc::from(def.source_file.as_str()));
         let caller_imports = self.take_import_map();
         self.set_import_map(def.imports.clone());
         let result = self.call_function(&func, args, location);
@@ -2846,7 +2990,7 @@ impl MacroInterpreter {
     /// scope the code runs in.
     fn field_site(&self, site: &Expr, class: &str, field: &str) -> Arc<FieldSite> {
         let key = site as *const Expr as usize;
-        let owner = self.macro_class_stack.last().map_or("", String::as_str);
+        let owner = self.macro_class_stack.last().map_or("", |owner| &**owner);
         if let Some(entry) = self.field_sites.borrow().get(&key)
             && Arc::ptr_eq(&entry.imports, &self.import_map)
             && entry.owner == owner
@@ -2898,7 +3042,7 @@ impl MacroInterpreter {
     /// lives, so each is looked up once.
     fn resolve_class_name(&self, class_name: &str) -> String {
         let imports = Arc::as_ptr(&self.import_map) as usize;
-        let owner = self.macro_class_stack.last().map_or("", String::as_str);
+        let owner = self.macro_class_stack.last().map_or("", |owner| &**owner);
         let known = self
             .resolved_class_names
             .borrow()
@@ -3308,7 +3452,7 @@ impl MacroInterpreter {
 
     fn scoped_enum_constructor(&self, name: &str) -> Option<(String, usize)> {
         let imports = Arc::as_ptr(&self.import_map) as usize;
-        let owner = self.macro_class_stack.last().map_or("", String::as_str);
+        let owner = self.macro_class_stack.last().map_or("", |owner| &**owner);
         if let Some(known) = self
             .resolved_class_names
             .borrow()
@@ -4288,7 +4432,7 @@ impl MacroInterpreter {
         if let Some(record) = &self.record
             && record.depth == self.call_depth
             && record.name == method
-            && self.macro_class_stack.last().map(String::as_str) == Some(class_name)
+            && self.macro_class_stack.last().map(|owner| &**owner) == Some(class_name)
         {
             *record.target.lock().expect("call record lock poisoned") =
                 Some(self.prepared_method(declared));
@@ -4306,7 +4450,7 @@ impl MacroInterpreter {
     ) -> Result<Option<MacroValue>, MacroError> {
         let slot = {
             let Some(class_name) =
-                class.or_else(|| self.macro_class_stack.last().map(String::as_str))
+                class.or_else(|| self.macro_class_stack.last().map(|owner| &**owner))
             else {
                 return Ok(None);
             };
@@ -4347,7 +4491,8 @@ impl MacroInterpreter {
             .scope
             .as_ref()
             .map(|(_, source)| self.source_file.replace(source.clone()));
-        self.macro_class_stack.push(slot.qualified.clone());
+        self.macro_class_stack
+            .push(Arc::from(slot.qualified.as_str()));
         let result = self.eval_expr(&slot.init).and_then(|value| {
             self.coerce_value(value, slot.hint.as_ref(), SourceLocation::unknown())
         });
@@ -4380,8 +4525,12 @@ impl MacroInterpreter {
                 let class = registry.find_executable_class(&qualified);
                 Arc::new(StaticSlot {
                     key: format!("{qualified}.{name}"),
-                    scope: class
-                        .map(|class| (Arc::clone(&class.imports), class.source_file.clone())),
+                    scope: class.map(|class| {
+                        (
+                            Arc::clone(&class.imports),
+                            Arc::from(class.source_file.as_str()),
+                        )
+                    }),
                     hint: class.and_then(|class| class.field_types.get(name)).cloned(),
                     qualified,
                     init,
@@ -5657,14 +5806,14 @@ impl MacroInterpreter {
             .class_registry
             .as_ref()
             .and_then(|registry| registry.find_executable_class(qualified_name))
-            .map(|class| (class.imports.clone(), class.source_file.clone()));
+            .map(|class| (class.imports.clone(), Arc::from(class.source_file.as_str())));
         let previous = context.map(|(imports, source)| {
             (
                 std::mem::replace(&mut self.import_map, imports.clone()),
                 self.source_file.replace(source),
             )
         });
-        self.macro_class_stack.push(qualified_name.to_string());
+        self.macro_class_stack.push(Arc::from(qualified_name));
         let result =
             self.construct_unscoped(qualified_name, instance_vars, constructor, args, location);
         self.macro_class_stack.pop();
@@ -5753,8 +5902,8 @@ impl MacroInterpreter {
         let context = registry.find_executable_class(&method.owner).map(|class| {
             super::value::MacroFunctionContext {
                 imports: class.imports.clone(),
-                source_file: Some(class.source_file.clone()),
-                owner: Some(class.qualified_name.clone()),
+                source_file: Some(Arc::from(class.source_file.as_str())),
+                owner: Some(Arc::from(class.qualified_name.as_str())),
             }
         });
         Some(MacroValue::Function(Arc::new(MacroFunction {
@@ -8321,6 +8470,41 @@ class Probe {
     }
 
     #[test]
+    fn bytecode_binds_typed_arguments_like_the_interpreter() {
+        let source = r#"class P {
+            static function mix(a:Float, b:String, c:Bool, d:Array<Int>, e:Dynamic, f:Int = 5):Dynamic {
+                return [a, b, c, d.length, e, f];
+            }
+            static function half(a:Int):Float { return a / 2; }
+            static function whole(a:Float):Int { return a; }
+            static function pick(a:Int, b:Int = 3):Int { return a * b; }
+            static function inner(a:Int):Int { return pick(a) + pick(a, null); }
+            static function outer(a:Int):Int { return inner(a) + inner(a + 1); }
+            public static macro function run():Dynamic {
+                return [
+                    mix(1, "x", true, [1, 2], null),
+                    mix(2.5, "y", false, [], 7, 9),
+                    mix(3, "z", true, [3], "d", null),
+                    half(5), whole(4), pick(2), pick(2, null), outer(3),
+                ];
+            }
+            public static macro function lossy():Dynamic { return whole(2.5); }
+            public static macro function mismatch():Dynamic { return mix("a", 1, 2, 3, 4); }
+        }"#;
+        for name in ["run", "lossy", "mismatch"] {
+            let (interpreted, bytecode) = on_both_engines_with_classes(source, name, vec![]);
+            assert_eq!(
+                format!("{interpreted:?}"),
+                format!("{bytecode:?}"),
+                "{name}"
+            );
+            if name == "run" {
+                assert!(bytecode.is_ok(), "{bytecode:?}");
+            }
+        }
+    }
+
+    #[test]
     fn bytecode_leaves_a_closure_over_an_assigned_local_to_the_interpreter() {
         let source = r#"class P {
             public static macro function counter(n:Int):Int {
@@ -8552,21 +8736,25 @@ class Probe {
     #[test]
     #[ignore]
     fn helper_calls_by_engine() {
-        let file = parser::rd::rd_parse(
-            r#"class H {
-            static function add(a:Int, b:Int):Int { return a + b; }
-            public static macro function run(n:Int):Int {
+        // BENCH_NESTED=1 calls the helper through a second helper.
+        let helper = if std::env::var_os("BENCH_NESTED").is_some() {
+            "nested"
+        } else {
+            "add"
+        };
+        let source = format!(
+            r#"class H {{
+            static function add(a:Int, b:Int):Int {{ return a + b; }}
+            static function nested(a:Int, b:Int):Int {{ return add(a, b); }}
+            public static macro function run(n:Int):Int {{
                 var total = 0;
                 var i = 0;
-                while (i < n) { total = add(total, i); i++; }
+                while (i < n) {{ total = {helper}(total, i); i++; }}
                 return total;
-            }
-        }"#,
-            "H.hx",
-            false,
-            false,
-        )
-        .unwrap();
+            }}
+        }}"#
+        );
+        let file = parser::rd::rd_parse(&source, "H.hx", false, false).unwrap();
         let calls = 200_000;
         let run = |vm: bool| {
             let mut classes = ClassRegistry::new();

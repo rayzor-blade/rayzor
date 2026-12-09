@@ -1460,7 +1460,7 @@ impl MacroExpander {
         // depend on who invoked it.
         let caller_imports = interp.take_import_map();
         interp.set_import_map(macro_def.imports.clone());
-        interp.source_file = Some(macro_def.source_file.clone());
+        interp.source_file = Some(std::sync::Arc::from(macro_def.source_file.as_str()));
         let result = interp.eval_expr(&macro_def.body);
         if result.as_ref().is_err_and(|e| !e.is_control_flow()) {
             self.failed_call = Some(location);

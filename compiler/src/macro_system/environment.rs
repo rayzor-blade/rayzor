@@ -149,6 +149,11 @@ impl Environment {
         self.insert(name.to_string(), binding);
     }
 
+    /// Whether any variable is defined in any scope.
+    pub fn has_variables(&self) -> bool {
+        !self.vars.is_empty()
+    }
+
     /// Check if a variable exists in any scope
     pub fn contains(&self, name: &str) -> bool {
         self.binding(name).is_some()
