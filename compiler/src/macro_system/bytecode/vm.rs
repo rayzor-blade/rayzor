@@ -356,7 +356,7 @@ impl MacroVm {
                     let args: Vec<MacroValue> = self.stack.drain(at..).collect();
                     let started = self.started();
                     let value =
-                        host.call_resolved(&chunk.exprs[callee as usize], None, args, location!())?;
+                        host.vm_call_host(&chunk.exprs[callee as usize], args, location!())?;
                     self.note(started, || {
                         format!(
                             "host.{}",

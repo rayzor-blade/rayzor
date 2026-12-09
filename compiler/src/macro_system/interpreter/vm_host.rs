@@ -100,6 +100,59 @@ impl MacroInterpreter {
         Ok(result)
     }
 
+    /// The call `callee(args)`, made from compiled code. A bare name that
+    /// reached a sibling static method before goes straight to it, while the
+    /// class, the imports and the names in scope are the same; any other call,
+    /// and the first one at a site, is resolved in full.
+    pub(crate) fn vm_call_host(
+        &mut self,
+        callee: &Arc<Expr>,
+        args: Vec<MacroValue>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        let ExprKind::Ident(name) = &callee.kind else {
+            return self.call_resolved(callee, None, args, location);
+        };
+        let site = Arc::as_ptr(callee) as usize;
+        if let Some(call) = self.static_calls.get(&site)
+            && self.macro_class_stack.last() == Some(&call.owner)
+            && Arc::ptr_eq(&self.import_map, &call.imports)
+            && accepts(&call.method.params, args.len())
+            && !self.env.contains(name)
+            && !self.env.contains("this")
+        {
+            let method = Arc::clone(&call.method);
+            let result = self.call_prepared(&method, args, None, location);
+            self.updated_this = None;
+            return result;
+        }
+        let target = Arc::new(std::sync::Mutex::new(None));
+        self.record = Some(Record {
+            name: name.clone(),
+            depth: self.call_depth,
+            target: Arc::clone(&target),
+        });
+        let result = self.call_resolved(callee, None, args, location);
+        self.record = None;
+        let reached = target.lock().expect("call record lock poisoned").take();
+        if let Some(method) = reached
+            && !self.env.contains("this")
+            && self.import_map.get(WILDCARD_OWNERS_KEY).is_none()
+            && let Some(owner) = self.macro_class_stack.last()
+        {
+            self.static_calls.insert(
+                site,
+                StaticCall {
+                    _site: Arc::clone(callee),
+                    method,
+                    owner: owner.clone(),
+                    imports: Arc::clone(&self.import_map),
+                },
+            );
+        }
+        result
+    }
+
     /// Assigns the receiver a method returned to the place `expr` assigns to.
     pub(crate) fn vm_write_back(
         &mut self,
@@ -259,4 +312,13 @@ impl MacroInterpreter {
                 MacroValue::Int(character as i64)
             })
     }
+}
+
+/// Whether `given` arguments fit `params`, as `try_static_call` checks it.
+fn accepts(params: &[MacroParam], given: usize) -> bool {
+    let required = params
+        .iter()
+        .filter(|param| !param.optional && !param.rest && param.default_value.is_none())
+        .count();
+    given >= required && (params.iter().any(|param| param.rest) || given <= params.len())
 }

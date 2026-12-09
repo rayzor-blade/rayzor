@@ -115,6 +115,23 @@ struct PreparedClass {
     source_file: String,
 }
 
+/// Where a call from compiled code to a sibling static method went, for the
+/// call site; valid under the class and import scope it was resolved in.
+struct StaticCall {
+    /// Keeps the call site's syntax alive, so its address names this site only.
+    _site: Arc<Expr>,
+    method: Arc<PreparedMethod>,
+    owner: String,
+    imports: Arc<BTreeMap<String, String>>,
+}
+
+/// Armed while a call from compiled code is resolved, to learn the method it reaches.
+struct Record {
+    name: String,
+    depth: usize,
+    target: Arc<std::sync::Mutex<Option<Arc<PreparedMethod>>>>,
+}
+
 /// Cached data extracted from ClassRegistry for a user-defined class.
 /// Avoids re-cloning instance_vars, constructor body, and params on every `new`.
 struct CachedClassData {
@@ -175,6 +192,9 @@ pub struct MacroInterpreter {
     class_data_cache: BTreeMap<String, Arc<CachedClassData>>,
     /// A bytecode VM, idle between runs (created when RAYZOR_MACRO_VM=1).
     vm: Option<MacroVm>,
+    /// Sibling static methods that call sites of compiled code reached, by site address.
+    static_calls: rustc_hash::FxHashMap<usize, StaticCall>,
+    record: Option<Record>,
     /// Compiles function bodies to bytecode; none where the VM is off.
     scheduler: Option<MorselScheduler>,
     /// Function bodies seen by the scheduler, by body address.
@@ -263,6 +283,8 @@ impl MacroInterpreter {
             local_imports: Vec::new(),
             local_class: None,
             vm,
+            static_calls: Default::default(),
+            record: None,
             scheduler,
             tiered: Default::default(),
             macro_context: None,
@@ -303,6 +325,8 @@ impl MacroInterpreter {
             local_imports: Vec::new(),
             local_class: None,
             vm,
+            static_calls: Default::default(),
+            record: None,
             scheduler,
             tiered: Default::default(),
             macro_context: None,
@@ -349,6 +373,8 @@ impl MacroInterpreter {
             local_imports: Vec::new(),
             local_class: None,
             vm,
+            static_calls: Default::default(),
+            record: None,
             scheduler,
             tiered: Default::default(),
             macro_context: None,
@@ -4259,6 +4285,14 @@ impl MacroInterpreter {
             }
             return Ok(None);
         };
+        if let Some(record) = &self.record
+            && record.depth == self.call_depth
+            && record.name == method
+            && self.macro_class_stack.last().map(String::as_str) == Some(class_name)
+        {
+            *record.target.lock().expect("call record lock poisoned") =
+                Some(self.prepared_method(declared));
+        }
         self.invoke_method(declared, args.to_vec(), None, location)
             .map(Some)
     }
@@ -7880,6 +7914,37 @@ class Probe {
         (run(false), run(true))
     }
 
+    /// Like `on_both_engines`, with the file's classes registered, so the
+    /// macro can call helper functions and use abstracts.
+    fn on_both_engines_with_classes(
+        source: &str,
+        name: &str,
+        args: Vec<MacroValue>,
+    ) -> (Result<MacroValue, String>, Result<MacroValue, String>) {
+        let file = parser::rd::rd_parse(source, "P.hx", false, false).unwrap();
+        let run = |vm: bool| {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.vm = vm.then(MacroVm::new);
+            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
+            let qualified = format!("P.{name}");
+            let def = interp.registry.get_macro(&qualified).unwrap().clone();
+            let result = interp
+                .call_macro_def(&def, args.clone(), SourceLocation::unknown())
+                .map_err(|error| error.to_string());
+            assert_eq!(interp.is_compiled(&qualified), vm);
+            result
+        };
+        (run(false), run(true))
+    }
+
     #[test]
     fn bytecode_agrees_with_the_interpreter() {
         let source = r#"class P {
@@ -8201,27 +8266,8 @@ class Probe {
                 return [a, b, holder.count, holder.rows[0], holder.rows[1]];
             }
         }"#;
-        let file = parser::rd::rd_parse(source, "P.hx", false, false).unwrap();
-        let run = |vm: bool| {
-            let mut classes = ClassRegistry::new();
-            classes.register_file(&file);
-            let mut registry = MacroRegistry::new();
-            registry.scan_and_register(&file, &file.filename).unwrap();
-            let mut interp = MacroInterpreter::with_class_registry(
-                registry,
-                Default::default(),
-                Arc::new(classes),
-            );
-            interp.vm = vm.then(MacroVm::new);
-            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
-            let def = interp.registry.get_macro("P.run").unwrap().clone();
-            let result = interp
-                .call_macro_def(&def, vec![MacroValue::Int(5)], SourceLocation::unknown())
-                .map_err(|error| error.to_string());
-            assert_eq!(interp.is_compiled("P.run"), vm);
-            result
-        };
-        let (interpreted, bytecode) = (run(false), run(true));
+        let (interpreted, bytecode) =
+            on_both_engines_with_classes(source, "run", vec![MacroValue::Int(5)]);
         assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
         assert!(bytecode.is_ok(), "{bytecode:?}");
     }
@@ -8246,6 +8292,30 @@ class Probe {
             }
         }"#;
         let (interpreted, bytecode) = on_both_engines(source, "big", vec![MacroValue::Int(300)]);
+        assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
+        assert!(bytecode.is_ok(), "{bytecode:?}");
+    }
+
+    #[test]
+    fn bytecode_calls_sibling_helpers_repeatedly() {
+        let source = r#"class P {
+            static function add(a:Int, b:Int = 10):Int { return a + b; }
+            static function twice(f:Int):Int { return add(f) + add(f, 1); }
+            static function fact(n:Int):Int { return n <= 1 ? 1 : n * fact(n - 1); }
+            static function walk(items:Array<Int>):Int {
+                var total = 0;
+                for (item in items) total += twice(item);
+                return total;
+            }
+            public static macro function run(n:Int):Dynamic {
+                var out = [];
+                var i = 0;
+                while (i < n) { out.push(add(i)); out.push(twice(i)); i++; }
+                return [out, fact(8), walk([1, 2, 3]), add(1, 2)];
+            }
+        }"#;
+        let (interpreted, bytecode) =
+            on_both_engines_with_classes(source, "run", vec![MacroValue::Int(6)]);
         assert_eq!(format!("{interpreted:?}"), format!("{bytecode:?}"));
         assert!(bytecode.is_ok(), "{bytecode:?}");
     }
@@ -8475,6 +8545,70 @@ class Probe {
         assert_eq!(expected, actual);
         assert!(compiled, "the VM did not take the body");
         eprintln!("bench: interpreter {walker:?}, bytecode {vm:?}");
+    }
+
+    /// Times calls from a loop to a small helper on each engine; run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn helper_calls_by_engine() {
+        let file = parser::rd::rd_parse(
+            r#"class H {
+            static function add(a:Int, b:Int):Int { return a + b; }
+            public static macro function run(n:Int):Int {
+                var total = 0;
+                var i = 0;
+                while (i < n) { total = add(total, i); i++; }
+                return total;
+            }
+        }"#,
+            "H.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let calls = 200_000;
+        let run = |vm: bool| {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.vm = vm.then(MacroVm::new);
+            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
+            let def = interp.registry.get_macro("H.run").unwrap().clone();
+            let call = |interp: &mut MacroInterpreter| {
+                interp
+                    .call_macro_def(
+                        &def,
+                        vec![MacroValue::Int(calls)],
+                        SourceLocation::unknown(),
+                    )
+                    .unwrap()
+            };
+            let first = call(&mut interp);
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                assert_eq!(first, call(&mut interp));
+                times.push(start.elapsed() / calls as u32);
+            }
+            (times, first)
+        };
+        let only = std::env::var("BENCH_ENGINE").ok();
+        if let Some(only) = only.as_deref() {
+            eprintln!("bench: {only} per call {:?}", run(only == "bytecode").0);
+            MacroVm::profile_report();
+            return;
+        }
+        let (walker, expected) = run(false);
+        let (vm, actual) = run(true);
+        assert_eq!(expected, actual);
+        eprintln!("bench: interpreter per call {walker:?}, bytecode per call {vm:?}");
     }
 
     #[test]
