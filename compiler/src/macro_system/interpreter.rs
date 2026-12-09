@@ -2408,7 +2408,7 @@ impl MacroInterpreter {
         };
         let tier = match compiled {
             Ok(chunk) => {
-                vm_trace("compiled", name, "");
+                vm_trace("compiled", name, &chunk.scoped_kinds().join(","));
                 BodyTier::Compiled(Arc::new(chunk))
             }
             Err((reason, span)) => {
@@ -8280,6 +8280,114 @@ class Probe {
         assert_eq!(expected, actual);
         assert!(compiled, "the VM did not take the body");
         eprintln!("bench: interpreter {walker:?}, bytecode {vm:?} for 500 calls");
+    }
+
+    /// Times a tree build, breadth-first walk, interning and recursive
+    /// evaluation on each engine; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn traversal_by_engine() {
+        let file = parser::rd::rd_parse(
+            r#"class W {
+            static function sum(node:Dynamic):Int {
+                var total = node.id;
+                for (kid in node.kids) total += sum(kid);
+                return total;
+            }
+            static function evaluate(e:Dynamic):Int {
+                return switch (e.op) {
+                    case 0: e.value;
+                    case 1: evaluate(e.left) + evaluate(e.right);
+                    case _: evaluate(e.left) * evaluate(e.right) % 1000003;
+                };
+            }
+            static function build(depth:Int, seed:Int):Dynamic {
+                if (depth == 0) return {op: 0, value: seed % 10, left: null, right: null};
+                return {op: depth % 2 + 1, value: 0, left: build(depth - 1, seed * 3 + 1), right: build(depth - 1, seed + depth)};
+            }
+            public static macro function work(n:Int):Int {
+                var root = {id: 0, kids: [], name: "n0"};
+                var nodes = [root];
+                var next = 1;
+                var i = 0;
+                while (next < n) {
+                    var parent = nodes[i];
+                    var c = 0;
+                    while (c < 3 && next < n) {
+                        var kid = {id: next, kids: [], name: "n" + (next % 97)};
+                        parent.kids.push(kid);
+                        nodes.push(kid);
+                        next++;
+                        c++;
+                    }
+                    i++;
+                }
+                var out = [];
+                var names = new Map();
+                var interned = 0;
+                var queue = [root];
+                var head = 0;
+                while (head < queue.length) {
+                    var node = queue[head];
+                    head++;
+                    var k = 0;
+                    while (k < 7) { out.push(node.id % 1000 + k); k++; }
+                    if (!names.exists(node.name)) { names.set(node.name, interned); interned++; }
+                    for (kid in node.kids) queue.push(kid);
+                }
+                var checksum = sum(root) % 1000003 + out.length + interned + names.get("n5");
+                checksum += evaluate(build(12, 7));
+                return checksum;
+            }
+        }"#,
+            "W.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let run = |vm: bool| {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.vm = vm.then(MacroVm::new);
+            interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
+            let def = interp.registry.get_macro("W.work").unwrap().clone();
+            let call = |interp: &mut MacroInterpreter| {
+                interp
+                    .call_macro_def(
+                        &def,
+                        vec![MacroValue::Int(20_000)],
+                        SourceLocation::unknown(),
+                    )
+                    .unwrap()
+            };
+            let first = call(&mut interp);
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                assert_eq!(first, call(&mut interp));
+                times.push(start.elapsed());
+            }
+            (times, first, interp.is_compiled("W.work"))
+        };
+        let only = std::env::var("BENCH_ENGINE").ok();
+        if let Some(only) = only.as_deref() {
+            let (times, _, compiled) = run(only == "bytecode");
+            assert_eq!(compiled, only == "bytecode");
+            eprintln!("bench: {only} {times:?}");
+            return;
+        }
+        let (walker, expected, _) = run(false);
+        let (vm, actual, compiled) = run(true);
+        assert_eq!(expected, actual);
+        assert!(compiled, "the VM did not take the body");
+        eprintln!("bench: interpreter {walker:?}, bytecode {vm:?}");
     }
 
     #[test]

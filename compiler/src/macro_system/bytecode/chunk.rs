@@ -3,7 +3,7 @@
 use super::insn::Insn;
 use crate::macro_system::value::MacroValue;
 use crate::tast::SourceLocation;
-use parser::{Expr, Pattern, Span, Type};
+use parser::{Expr, ExprKind, Pattern, Span, Type};
 use std::sync::{Arc, OnceLock};
 
 /// A local an expression evaluated by the interpreter reads.
@@ -97,6 +97,34 @@ impl Chunk {
     pub fn pattern(&mut self, pattern: &Pattern, captures: Vec<(String, u16)>) -> u16 {
         self.patterns.push((pattern.clone(), captures));
         u16::try_from(self.patterns.len() - 1).expect("pattern pool overflow")
+    }
+
+    /// The syntax the interpreter evaluates for this chunk, one name per site.
+    pub fn scoped_kinds(&self) -> Vec<String> {
+        fn head(kind: &ExprKind) -> String {
+            let debug = format!("{kind:?}");
+            debug
+                .split([' ', '(', '{'])
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        }
+        self.code
+            .iter()
+            .filter_map(|insn| match insn {
+                Insn::EvalScoped { expr, .. } => Some(&self.exprs[*expr as usize]),
+                _ => None,
+            })
+            .map(|expr| match &expr.kind {
+                ExprKind::Call { expr: callee, .. } => match &callee.kind {
+                    ExprKind::Field { field, .. } => format!("Call.{field}"),
+                    ExprKind::Ident(name) => format!("Call:{name}"),
+                    other => format!("Call<{}>", head(other)),
+                },
+                ExprKind::Assign { left, .. } => format!("Assign.{}", head(&left.kind)),
+                other => head(other),
+            })
+            .collect()
     }
 
     pub fn ty(&mut self, ty: &Type) -> u16 {
