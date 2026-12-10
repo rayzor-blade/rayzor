@@ -44,7 +44,7 @@ fn random_bits() -> u64 {
 
 /// A `Date` at `milliseconds` since the Unix epoch.
 pub(crate) fn date_value(milliseconds: f64) -> MacroValue {
-    MacroValue::object(BTreeMap::from([
+    MacroValue::object(ObjectFields::from([
         ("__type__".to_string(), MacroValue::from_str("Date")),
         ("__time__".to_string(), MacroValue::Float(milliseconds)),
     ]))
@@ -73,7 +73,7 @@ fn local_milliseconds(time: chrono::NaiveDateTime) -> Option<f64> {
 
 fn eof(location: SourceLocation) -> MacroError {
     MacroError::Thrown {
-        value: Box::new(MacroValue::object(BTreeMap::from([(
+        value: Box::new(MacroValue::object(ObjectFields::from([(
             "__type__".to_string(),
             MacroValue::from_str("haxe.io.Eof"),
         )]))),
@@ -596,7 +596,7 @@ impl MacroInterpreter {
                     location,
                 });
             }
-            "stdout" | "stderr" => MacroValue::object(BTreeMap::from([(
+            "stdout" | "stderr" => MacroValue::object(ObjectFields::from([(
                 "__type__".to_string(),
                 MacroValue::from_str(if method == "stdout" {
                     "sys.io.Stdout"
@@ -660,7 +660,7 @@ impl MacroInterpreter {
                 if let Some(dependencies) = self.dependencies() {
                     dependencies.register_content(&path, &bytes);
                 }
-                Ok(MacroValue::object(BTreeMap::from([
+                Ok(MacroValue::object(ObjectFields::from([
                     (
                         "__type__".to_string(),
                         MacroValue::from_str("sys.io.FileInput"),
@@ -691,7 +691,7 @@ impl MacroInterpreter {
                 if let Some(dependencies) = self.dependencies() {
                     dependencies.refresh_written(&path);
                 }
-                Ok(MacroValue::object(BTreeMap::from([
+                Ok(MacroValue::object(ObjectFields::from([
                     (
                         "__type__".to_string(),
                         MacroValue::from_str("sys.io.FileOutput"),
@@ -818,7 +818,7 @@ impl MacroInterpreter {
                 let resolved = self.resolve_class_name(&name);
                 self.construct_named(&name, resolved, parameters(1), location)?
             }
-            ("createEmptyInstance", Some(name)) => MacroValue::object(BTreeMap::from([(
+            ("createEmptyInstance", Some(name)) => MacroValue::object(ObjectFields::from([(
                 "__type__".to_string(),
                 MacroValue::from_string(name),
             )])),
@@ -921,7 +921,7 @@ impl MacroInterpreter {
     /// Instance methods of the host-supplied std objects; `None` when `type_name` is not one.
     pub(super) fn host_std_method(
         &mut self,
-        object: &Shared<BTreeMap<String, MacroValue>>,
+        object: &Shared<ObjectFields>,
         type_name: &str,
         method: &str,
         args: &[MacroValue],
@@ -940,7 +940,7 @@ impl MacroInterpreter {
 
     fn output_method(
         &mut self,
-        object: &Shared<BTreeMap<String, MacroValue>>,
+        object: &Shared<ObjectFields>,
         type_name: &str,
         method: &str,
         args: &[MacroValue],
@@ -1058,7 +1058,7 @@ fn cpu_time() -> Option<f64> {
 }
 
 fn date_method(
-    object: &Shared<BTreeMap<String, MacroValue>>,
+    object: &Shared<ObjectFields>,
     method: &str,
     location: SourceLocation,
 ) -> Result<MacroValue, MacroError> {
@@ -1106,7 +1106,7 @@ fn date_method(
 }
 
 fn bytes_method(
-    object: &Shared<BTreeMap<String, MacroValue>>,
+    object: &Shared<ObjectFields>,
     method: &str,
     args: &[MacroValue],
     location: SourceLocation,
@@ -1214,7 +1214,7 @@ fn bytes_method(
 }
 
 fn file_input_method(
-    object: &Shared<BTreeMap<String, MacroValue>>,
+    object: &Shared<ObjectFields>,
     method: &str,
     args: &[MacroValue],
     location: SourceLocation,

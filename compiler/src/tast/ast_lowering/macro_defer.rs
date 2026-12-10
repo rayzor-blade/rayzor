@@ -1303,7 +1303,7 @@ impl DeferredMacroTyper<'_, '_> {
         name: &str,
         func: &parser::Function,
     ) -> crate::macro_system::value::MacroValue {
-        use crate::macro_system::value::MacroValue as V;
+        use crate::macro_system::value::{MacroValue as V, ObjectFields};
         use std::collections::BTreeMap;
         use std::sync::Arc;
 
@@ -1318,7 +1318,7 @@ impl DeferredMacroTyper<'_, '_> {
             let t = param.type_hint.as_ref().map_or(dynamic, |hint| {
                 self.lowering.lower_type(hint).unwrap_or(dynamic)
             });
-            args.push(V::object(BTreeMap::from([
+            args.push(V::object(ObjectFields::from([
                 (
                     "name".to_string(),
                     V::String(Arc::from(param.name.as_str())),
@@ -1337,12 +1337,12 @@ impl DeferredMacroTyper<'_, '_> {
             Arc::from("TFun"),
             Arc::new(vec![V::array(args), V::Type(ret)]),
         );
-        V::object(BTreeMap::from([
+        V::object(ObjectFields::from([
             ("name".to_string(), V::String(Arc::from(name))),
             ("type".to_string(), fun),
             (
                 "meta".to_string(),
-                V::object(BTreeMap::from([(
+                V::object(ObjectFields::from([(
                     "__meta__".to_string(),
                     V::array(Vec::new()),
                 )])),
@@ -1828,7 +1828,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
         &mut self,
         expression: &parser::Expr,
     ) -> Option<(TypeId, crate::macro_system::value::MacroValue)> {
-        use crate::macro_system::value::MacroValue as V;
+        use crate::macro_system::value::{MacroValue as V, ObjectFields};
         use crate::tast::{SymbolKind, TypedExpressionKind};
         use std::{collections::BTreeMap, sync::Arc};
 
@@ -1864,7 +1864,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
         let name = self.lowering.context.string_interner.get(field.name)?;
         Some((
             enum_type,
-            V::object(BTreeMap::from([
+            V::object(ObjectFields::from([
                 ("name".to_string(), V::String(Arc::from(name))),
                 ("index".to_string(), V::Int(index as i64)),
                 ("type".to_string(), V::Type(typed.expr_type)),
@@ -2441,7 +2441,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
         &mut self,
         id: TypeId,
     ) -> Option<(String, Vec<crate::macro_system::value::MacroValue>)> {
-        use crate::macro_system::value::MacroValue as V;
+        use crate::macro_system::value::{MacroValue as V, ObjectFields};
         use crate::tast::core::TypeKind;
         use std::sync::Arc;
         let id = self.macro_intersection(id);
@@ -2526,7 +2526,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                                         self.lowering.context.string_interner.get(name)
                                     })
                                     .unwrap_or("");
-                                V::object(std::collections::BTreeMap::from([
+                                V::object(ObjectFields::from([
                                     ("name".to_string(), V::String(Arc::from(name))),
                                     ("opt".to_string(), V::Bool(label.optional)),
                                     ("t".to_string(), V::Type(ty)),
@@ -2564,7 +2564,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
     }
 
     fn type_ref_view(&mut self, id: TypeId) -> Option<crate::macro_system::value::MacroValue> {
-        use crate::macro_system::value::MacroValue as V;
+        use crate::macro_system::value::{MacroValue as V, ObjectFields};
         use crate::tast::core::TypeKind;
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -2607,8 +2607,8 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
         };
         let string = |s: &str| V::String(Arc::from(s));
         let array = |values: Vec<V>| V::array(values);
-        let object = |fields: BTreeMap<String, V>| V::object(fields);
-        let reference = |value: V| object(BTreeMap::from([("__ref__".to_string(), value)]));
+        let object = |fields: ObjectFields| V::object(fields);
+        let reference = |value: V| object(ObjectFields::from([("__ref__".to_string(), value)]));
         let qualified = symbol
             .and_then(|s| self.lowering.context.symbol_table.get_symbol(s))
             .and_then(|s| {
@@ -2620,7 +2620,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             .unwrap_or(builtin.unwrap_or(""));
         let mut parts: Vec<&str> = qualified.split('.').collect();
         let name = parts.pop().unwrap_or("");
-        let mut view = BTreeMap::from([
+        let mut view = ObjectFields::from([
             ("name".to_string(), string(name)),
             (
                 "pack".to_string(),
@@ -2652,7 +2652,10 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             TypeKind::Int | TypeKind::Float | TypeKind::Bool | TypeKind::Void
         ) {
             for name in [":coreType", ":notNull"] {
-                metadata.push(object(BTreeMap::from([("name".to_string(), string(name))])));
+                metadata.push(object(ObjectFields::from([(
+                    "name".to_string(),
+                    string(name),
+                )])));
             }
         } else if symbol
             .and_then(|s| self.lowering.context.symbol_table.get_symbol(s))
@@ -2661,14 +2664,17 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                     .contains(crate::tast::symbols::SymbolFlags::NOT_NULL)
             })
         {
-            metadata.push(object(BTreeMap::from([(
+            metadata.push(object(ObjectFields::from([(
                 "name".to_string(),
                 string(":notNull"),
             )])));
         }
         view.insert(
             "meta".to_string(),
-            object(BTreeMap::from([("__meta__".to_string(), array(metadata))])),
+            object(ObjectFields::from([(
+                "__meta__".to_string(),
+                array(metadata),
+            )])),
         );
         let params = symbol
             .map(|s| self.definition_parameters(s))
@@ -2679,7 +2685,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                 params
                     .iter()
                     .map(|&t| {
-                        object(BTreeMap::from([
+                        object(ObjectFields::from([
                             ("name".to_string(), string(&self.type_display(t))),
                             ("t".to_string(), V::Type(t)),
                         ]))
@@ -2713,7 +2719,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                 }
                 _ => (id, &[][..]),
             };
-            object(BTreeMap::from([
+            object(ObjectFields::from([
                 ("t".to_string(), V::Type(base)),
                 (
                     "params".to_string(),
@@ -2775,12 +2781,12 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                     .iter()
                     .map(|func| self.overload_field_view(&field_name, func))
                     .collect();
-                let entry = object(BTreeMap::from([
+                let entry = object(ObjectFields::from([
                     ("name".to_string(), string(&field_name)),
                     ("type".to_string(), V::Type(type_id)),
                     (
                         "meta".to_string(),
-                        object(BTreeMap::from([(
+                        object(ObjectFields::from([(
                             "__meta__".to_string(),
                             array(Vec::new()),
                         )])),
@@ -2795,7 +2801,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             }
         } else if let TypeKind::Anonymous { fields: members } = &kind {
             fields.extend(members.iter().map(|f| {
-                object(BTreeMap::from([
+                object(ObjectFields::from([
                     (
                         "name".to_string(),
                         string(
@@ -2831,7 +2837,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                 .iter()
                 .map(|(op, method)| {
                     let (op, postfix) = crate::macro_system::expr_adt::unop_name(*op);
-                    object(BTreeMap::from([
+                    object(ObjectFields::from([
                         (
                             "op".to_string(),
                             V::Enum(Arc::from("Unop"), Arc::from(op), Arc::new(Vec::new())),
@@ -2839,7 +2845,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                         ("postFix".to_string(), V::Bool(postfix)),
                         (
                             "field".to_string(),
-                            object(BTreeMap::from([(
+                            object(ObjectFields::from([(
                                 "name".to_string(),
                                 string(method.as_str()),
                             )])),

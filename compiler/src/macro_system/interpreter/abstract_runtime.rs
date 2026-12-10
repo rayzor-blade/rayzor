@@ -473,7 +473,7 @@ impl MacroInterpreter {
     fn struct_init_instance(
         &mut self,
         name: &str,
-        fields: &Shared<BTreeMap<String, MacroValue>>,
+        fields: &Shared<ObjectFields>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         let literal: BTreeMap<String, MacroValue> = fields
@@ -528,7 +528,7 @@ impl MacroInterpreter {
     /// The literal object takes the instance's fields, then `overrides`, so
     /// every reference to it, a map key among them, sees one instance.
     fn become_instance(
-        literal: &Shared<BTreeMap<String, MacroValue>>,
+        literal: &Shared<ObjectFields>,
         instance: &MacroValue,
         overrides: Vec<(String, MacroValue)>,
     ) -> MacroValue {

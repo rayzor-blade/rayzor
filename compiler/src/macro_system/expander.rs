@@ -20,7 +20,7 @@ use super::context_api::MacroContext;
 use super::errors::{MacroDiagnostic, MacroError};
 use super::interpreter::MacroInterpreter;
 use super::registry::MacroRegistry;
-use super::value::MacroValue;
+use super::value::{MacroValue, ObjectFields};
 use crate::tast::SourceLocation;
 use parser::{BlockElement, ClassFieldKind, Expr, ExprKind, HaxeFile, Metadata, TypeDeclaration};
 use std::collections::BTreeMap;
@@ -1604,7 +1604,7 @@ fn module_types(file: &HaxeFile) -> Vec<MacroValue> {
             let entries = meta
                 .iter()
                 .map(|m| {
-                    let mut entry = BTreeMap::new();
+                    let mut entry = ObjectFields::new();
                     let name = if m.compile_time {
                         format!(":{}", m.name.trim_start_matches(':'))
                     } else {
@@ -1623,11 +1623,11 @@ fn module_types(file: &HaxeFile) -> Vec<MacroValue> {
                     MacroValue::object(entry)
                 })
                 .collect();
-            let mut meta_access = BTreeMap::new();
+            let mut meta_access = ObjectFields::new();
             meta_access.insert("__meta__".to_string(), MacroValue::array(entries));
             let mut module = pack.clone();
             module.push(name.clone());
-            let mut ty = BTreeMap::new();
+            let mut ty = ObjectFields::new();
             ty.insert("name".to_string(), string(name));
             ty.insert(
                 "pack".to_string(),

@@ -8,7 +8,7 @@ use super::chunk::Chunk;
 use super::insn::{Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
 use crate::macro_system::errors::MacroError;
 use crate::macro_system::interpreter::MacroInterpreter;
-use crate::macro_system::value::{MacroValue, Shared};
+use crate::macro_system::value::{MacroValue, ObjectFields, Shared};
 use parser::BinaryOp;
 use std::cmp::Ordering;
 
@@ -494,7 +494,7 @@ impl MacroVm {
                 }
                 Insn::MakeObject { shape, count } => {
                     let at = self.stack.len() - count as usize;
-                    let mut fields = std::collections::BTreeMap::new();
+                    let mut fields = ObjectFields::new();
                     for (name, value) in chunk.shapes[shape as usize]
                         .iter()
                         .zip(self.stack.drain(at..))

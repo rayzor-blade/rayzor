@@ -4,6 +4,7 @@
 //! as AST bodies. The macro interpreter consults this registry as a fallback when
 //! hardcoded class dispatch (Std, Math, etc.) doesn't match.
 
+use super::value::ObjectFields;
 use parser::{
     Access, ClassFieldKind, Expr, FunctionParam, HaxeFile, Metadata, Modifier, TypeDeclaration,
 };
@@ -1247,7 +1248,7 @@ impl ClassRegistry {
         // Each parent is its own class type, reached through `t.get()`.
         let parent = |qualified: &str| {
             let (pack, name) = qualified.rsplit_once('.').unwrap_or(("", qualified));
-            let bare = V::object(BTreeMap::from([
+            let bare = V::object(ObjectFields::from([
                 ("name".to_string(), V::from_str(name)),
                 (
                     "pack".to_string(),
@@ -1259,7 +1260,7 @@ impl ClassRegistry {
                     ),
                 ),
             ]));
-            V::object(BTreeMap::from([
+            V::object(ObjectFields::from([
                 (
                     "t".to_string(),
                     reference(self.enrich_typed_view(bare, None)),
@@ -1660,7 +1661,7 @@ impl ClassRegistry {
             .rsplit_once('.')
             .map(|(pack, _)| pack.split('.').map(|p| V::String(Arc::from(p))).collect())
             .unwrap_or_default();
-        let base = BTreeMap::from([
+        let base = ObjectFields::from([
             ("name".to_string(), V::String(Arc::from(info.name.as_str()))),
             ("pack".to_string(), V::array(pack.clone())),
         ]);
@@ -1798,12 +1799,12 @@ impl ClassRegistry {
 }
 
 fn reference(value: super::value::MacroValue) -> super::value::MacroValue {
-    super::value::MacroValue::object(BTreeMap::from([("__ref__".to_string(), value)]))
+    super::value::MacroValue::object(ObjectFields::from([("__ref__".to_string(), value)]))
 }
 
 fn metadata_entry(name: &str) -> super::value::MacroValue {
     use super::value::MacroValue as V;
-    V::object(BTreeMap::from([
+    V::object(ObjectFields::from([
         ("name".to_string(), V::String(Arc::from(name))),
         ("params".to_string(), V::array(Vec::new())),
     ]))
@@ -1819,7 +1820,7 @@ fn metadata_entries(metadata: &[Metadata]) -> Vec<super::value::MacroValue> {
             } else {
                 m.name.clone()
             };
-            V::object(BTreeMap::from([
+            V::object(ObjectFields::from([
                 ("name".to_string(), V::String(Arc::from(name))),
                 (
                     "params".to_string(),
@@ -1888,7 +1889,7 @@ fn typed_function(method: &MethodInfo) -> super::value::MacroValue {
 
 fn metadata_access(entries: Vec<super::value::MacroValue>) -> super::value::MacroValue {
     use super::value::MacroValue as V;
-    V::object(BTreeMap::from([(
+    V::object(ObjectFields::from([(
         "__meta__".to_string(),
         V::array(entries),
     )]))

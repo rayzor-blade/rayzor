@@ -74,6 +74,7 @@ mod filesystem;
 pub(crate) mod generic_build;
 pub mod interpreter;
 pub mod map_entries;
+pub mod object_fields;
 pub mod printer;
 pub mod profile;
 pub mod registry;
@@ -100,4 +101,4 @@ pub use expander::{
 pub use interpreter::MacroInterpreter;
 pub use registry::{BuildMacroEntry, MacroDefinition, MacroRegistry};
 pub use reification::ReificationEngine;
-pub use value::{MacroFunction, MacroParam, MacroValue};
+pub use value::{MacroFunction, MacroParam, MacroValue, ObjectFields};

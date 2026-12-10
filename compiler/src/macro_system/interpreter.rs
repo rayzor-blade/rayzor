@@ -16,7 +16,7 @@ use super::environment::Environment;
 use super::errors::MacroError;
 use super::registry::MacroRegistry;
 use super::reification::ReificationEngine;
-use super::value::{MacroFunction, MacroParam, MacroValue, Primitive, Shared};
+use super::value::{MacroFunction, MacroParam, MacroValue, ObjectFields, Primitive, Shared};
 use crate::tast::SourceLocation;
 mod abstract_runtime;
 mod host_path;
@@ -232,10 +232,7 @@ pub struct MacroInterpreter {
     macro_class_stack: Vec<Arc<str>>,
     /// Getters running, by object and property: inside its own accessor a
     /// property is its storage.
-    running_getters: Vec<(
-        Shared<std::collections::BTreeMap<String, MacroValue>>,
-        String,
-    )>,
+    running_getters: Vec<(Shared<ObjectFields>, String)>,
     /// The receiver an abstract method left in `this`, when it reassigned it;
     /// the call site stores it back into the receiver's place.
     updated_this: Option<MacroValue>,
@@ -1221,7 +1218,7 @@ impl MacroInterpreter {
 
             // --- Object literal ---
             ExprKind::Object(fields) => {
-                let mut map = std::collections::BTreeMap::new();
+                let mut map = ObjectFields::new();
                 for field in fields {
                     let val = self.eval_value(&field.expr)?;
                     map.insert(field.name.clone(), val);
@@ -1439,7 +1436,7 @@ impl MacroInterpreter {
     fn eval_value(&mut self, expr: &Expr) -> Result<MacroValue, MacroError> {
         match &expr.kind {
             ExprKind::Block(elements) if elements.is_empty() => {
-                Ok(MacroValue::object(BTreeMap::new()))
+                Ok(MacroValue::object(ObjectFields::new()))
             }
             _ => self.eval_expr(expr),
         }
@@ -2022,7 +2019,7 @@ impl MacroInterpreter {
                 Some(e) => self.reify_expression(e)?,
                 None => MacroValue::Null,
             };
-            let mut kind = BTreeMap::new();
+            let mut kind = ObjectFields::new();
             kind.insert("kind".to_string(), string(kind_tag));
             kind.insert("expr".to_string(), expr);
             if let Some(ty) = field_type {
@@ -2032,7 +2029,7 @@ impl MacroInterpreter {
                 kind.insert("args".to_string(), MacroValue::array(args));
                 kind.insert("ret".to_string(), ret);
             }
-            let mut value = BTreeMap::new();
+            let mut value = ObjectFields::new();
             value.insert("name".to_string(), string(&field_name));
             value.insert("access".to_string(), MacroValue::array(access));
             value.insert("kind".to_string(), MacroValue::object(kind));
@@ -2081,7 +2078,7 @@ impl MacroInterpreter {
         let params = type_params
             .iter()
             .map(|p| {
-                let mut entry = BTreeMap::new();
+                let mut entry = ObjectFields::new();
                 entry.insert("name".to_string(), string(&p.name));
                 entry.insert(
                     "constraints".to_string(),
@@ -2096,7 +2093,7 @@ impl MacroInterpreter {
                 MacroValue::object(entry)
             })
             .collect();
-        let mut td = BTreeMap::new();
+        let mut td = ObjectFields::new();
         td.insert("pack".to_string(), MacroValue::array(Vec::new()));
         td.insert("name".to_string(), string(&name));
         td.insert("fields".to_string(), MacroValue::array(values));
@@ -2135,7 +2132,11 @@ impl MacroInterpreter {
         // introduces a block that would visit the same declaration again.
         let (def, pos) = match &e {
             MacroValue::Object(fields) if is_expr_value(&e) => (
-                fields.read()["expr"].clone(),
+                fields
+                    .read()
+                    .get("expr")
+                    .cloned()
+                    .unwrap_or(MacroValue::Null),
                 fields
                     .read()
                     .get("pos")
@@ -2167,7 +2168,7 @@ impl MacroInterpreter {
                 original.span,
             ))));
         }
-        Ok(MacroValue::object(BTreeMap::from([
+        Ok(MacroValue::object(ObjectFields::from([
             ("expr".into(), rebuilt),
             ("pos".into(), pos),
         ])))
@@ -2210,7 +2211,7 @@ impl MacroInterpreter {
                 v.clone()
             }
             MacroValue::Object(m) => {
-                let mut out = BTreeMap::new();
+                let mut out = ObjectFields::new();
                 for (k, a) in m.read().iter() {
                     let mapped = if matches!(k.as_str(), "type" | "ret" | "params" | "meta") {
                         a.clone()
@@ -4549,13 +4550,7 @@ impl MacroInterpreter {
 
     /// The `this` of the running instance method, with the arity of its
     /// class's instance method `name`; None when there is no such method.
-    fn this_with_method(
-        &self,
-        name: &str,
-    ) -> Option<(
-        Shared<std::collections::BTreeMap<String, MacroValue>>,
-        usize,
-    )> {
+    fn this_with_method(&self, name: &str) -> Option<(Shared<ObjectFields>, usize)> {
         let MacroValue::Object(this) = self.env.get("this")? else {
             return None;
         };
@@ -4654,7 +4649,7 @@ impl MacroInterpreter {
         match e {
             MacroError::Thrown { value, .. } => (**value).clone(),
             other => {
-                let mut fields = BTreeMap::new();
+                let mut fields = ObjectFields::new();
                 fields.insert(
                     "message".to_string(),
                     MacroValue::String(Arc::from(Self::error_message(other).as_str())),
@@ -4937,7 +4932,11 @@ impl MacroInterpreter {
                 if let Some(MacroValue::Function(func)) = obj.read().get(method) {
                     self.call_function(func.as_ref(), args, location)
                 } else if method == "get" && args.is_empty() && obj.read().contains_key("__ref__") {
-                    Ok(obj.read()["__ref__"].clone())
+                    Ok(obj
+                        .read()
+                        .get("__ref__")
+                        .cloned()
+                        .unwrap_or(MacroValue::Null))
                 } else if method == "get"
                     && args.is_empty()
                     && !obj.read().contains_key("get")
@@ -5292,7 +5291,7 @@ impl MacroInterpreter {
     /// Built-in object methods
     fn object_method(
         &mut self,
-        object: &Shared<std::collections::BTreeMap<String, MacroValue>>,
+        object: &Shared<ObjectFields>,
         method: &str,
         _args: Vec<MacroValue>,
         location: SourceLocation,
@@ -5432,7 +5431,7 @@ impl MacroInterpreter {
                             .get(2)
                             .cloned()
                             .unwrap_or(MacroValue::Position(location));
-                        updated.push(MacroValue::object(BTreeMap::from([
+                        updated.push(MacroValue::object(ObjectFields::from([
                             ("name".into(), MacroValue::from_str(name)),
                             ("params".into(), params.clone()),
                             ("pos".into(), position),
@@ -5556,7 +5555,7 @@ impl MacroInterpreter {
 
     fn string_buffer_method(
         &mut self,
-        obj: &Shared<BTreeMap<String, MacroValue>>,
+        obj: &Shared<ObjectFields>,
         method: &str,
         args: Vec<MacroValue>,
         location: SourceLocation,
@@ -5646,7 +5645,7 @@ impl MacroInterpreter {
                     .unwrap_or(""),
                 location,
             ),
-            "StringBuf" => Ok(MacroValue::object(BTreeMap::from([
+            "StringBuf" => Ok(MacroValue::object(ObjectFields::from([
                 ("__type__".into(), MacroValue::from_str("StringBuf")),
                 ("__data__".into(), MacroValue::from_str("")),
             ]))),
@@ -5711,7 +5710,7 @@ impl MacroInterpreter {
                 }
 
                 // Generic object construction (no class found)
-                let mut obj = std::collections::BTreeMap::new();
+                let mut obj = ObjectFields::new();
                 obj.insert("__type__".to_string(), MacroValue::String(Arc::from(name)));
                 obj.insert("__args__".to_string(), MacroValue::array(arg_vals));
                 Ok(MacroValue::object(obj))
@@ -5731,7 +5730,7 @@ impl MacroInterpreter {
         let exit_code = output.status.code().unwrap_or(-1) as i64;
 
         // Build stdout pseudo-object (supports .readAll() / .toString())
-        let mut stdout_obj = std::collections::BTreeMap::new();
+        let mut stdout_obj = ObjectFields::new();
         stdout_obj.insert(
             "__type__".to_string(),
             MacroValue::String(Arc::from("sys.io.ProcessStdout")),
@@ -5742,7 +5741,7 @@ impl MacroInterpreter {
         );
 
         // Build stderr pseudo-object
-        let mut stderr_obj = std::collections::BTreeMap::new();
+        let mut stderr_obj = ObjectFields::new();
         stderr_obj.insert(
             "__type__".to_string(),
             MacroValue::String(Arc::from("sys.io.ProcessOutput")),
@@ -5753,7 +5752,7 @@ impl MacroInterpreter {
         );
 
         // Build Process object
-        let mut proc_obj = std::collections::BTreeMap::new();
+        let mut proc_obj = ObjectFields::new();
         proc_obj.insert(
             "__type__".to_string(),
             MacroValue::String(Arc::from("sys.io.Process")),
@@ -5772,7 +5771,7 @@ impl MacroInterpreter {
         _location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         // File construction is typically done via static methods (File.getContent)
-        let mut obj = std::collections::BTreeMap::new();
+        let mut obj = ObjectFields::new();
         obj.insert(
             "__type__".to_string(),
             MacroValue::String(Arc::from("sys.io.File")),
@@ -5836,7 +5835,7 @@ impl MacroInterpreter {
         _location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         // Create the object with __type__ and instance var defaults
-        let mut obj = std::collections::BTreeMap::new();
+        let mut obj = ObjectFields::new();
         obj.insert(
             "__type__".to_string(),
             MacroValue::String(Arc::from(qualified_name)),
@@ -5894,11 +5893,7 @@ impl MacroInterpreter {
     }
 
     /// `object.method` read as a value: the method closed over its instance.
-    fn bound_method(
-        &self,
-        object: &Shared<BTreeMap<String, MacroValue>>,
-        name: &str,
-    ) -> Option<MacroValue> {
+    fn bound_method(&self, object: &Shared<ObjectFields>, name: &str) -> Option<MacroValue> {
         let owner = object.read().get("__type__")?.as_string()?.to_string();
         let registry = self.class_registry.as_ref()?;
         let method = registry.find_instance_method(&owner, name)?;
@@ -7138,7 +7133,7 @@ fn local_imports_value(imports: &[parser::Import]) -> MacroValue {
             let path = segments
                 .iter()
                 .map(|name| {
-                    let mut part = BTreeMap::new();
+                    let mut part = ObjectFields::new();
                     part.insert(
                         "name".to_string(),
                         MacroValue::String(Arc::from(name.as_str())),
@@ -7150,7 +7145,7 @@ fn local_imports_value(imports: &[parser::Import]) -> MacroValue {
                     MacroValue::object(part)
                 })
                 .collect();
-            let mut entry = BTreeMap::new();
+            let mut entry = ObjectFields::new();
             entry.insert("path".to_string(), MacroValue::array(path));
             entry.insert("mode".to_string(), mode);
             MacroValue::object(entry)
@@ -7320,7 +7315,7 @@ fn object_enum_parameters(value: &MacroValue) -> Vec<MacroValue> {
 /// For other shapes (multiple args, non-object args), we fall back to
 /// `{kind: tag, args: [...]}`.
 fn build_enum_ctor_value(tag: &'static str, args: &[MacroValue]) -> MacroValue {
-    let mut map = std::collections::BTreeMap::new();
+    let mut map = ObjectFields::new();
     map.insert("kind".to_string(), MacroValue::String(Arc::from(tag)));
     if matches!(tag, "FVar" | "FProp") {
         let keys: &[&str] = if tag == "FVar" {
@@ -9416,7 +9411,7 @@ class Probe {
             kind: parser::ExprKind::String("hello".to_string()),
             span: parser::Span::default(),
         };
-        let mut obj = std::collections::BTreeMap::new();
+        let mut obj = ObjectFields::new();
         obj.insert("expr".to_string(), MacroValue::Expr(Arc::new(inner)));
         obj.insert("endPos".to_string(), MacroValue::Int(7));
         let key_obj = MacroValue::object(obj);
@@ -9861,11 +9856,11 @@ pub(crate) fn expr_enum_value(name: &str) -> Option<&'static str> {
 /// A value's fields as an object pattern reads them. An `Expr` presents as
 /// `{expr, pos}`, the structure haxe.macro.Expr is.
 impl MacroInterpreter {
-    fn object_view(&self, value: &MacroValue) -> Option<Arc<BTreeMap<String, MacroValue>>> {
+    fn object_view(&self, value: &MacroValue) -> Option<Arc<ObjectFields>> {
         match value {
             MacroValue::Object(map) => Some(map.read()),
             MacroValue::Expr(e) => {
-                let mut map = BTreeMap::new();
+                let mut map = ObjectFields::new();
                 map.insert(
                     "expr".to_string(),
                     ast_bridge::expr_kind_to_value(&e.kind, e.span),

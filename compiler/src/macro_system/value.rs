@@ -176,8 +176,8 @@ impl<T: PartialEq> PartialEq for Shared<T> {
     }
 }
 
-pub type ObjectFields = BTreeMap<String, MacroValue>;
 pub use super::map_entries::MapEntries;
+pub use super::object_fields::ObjectFields;
 
 /// Runtime values used during macro interpretation.
 ///
@@ -380,7 +380,7 @@ impl MacroValue {
                 entries
                     .iter()
                     .map(|(key, value)| {
-                        Self::object(BTreeMap::from([
+                        Self::object(ObjectFields::from([
                             ("key".to_string(), key.clone()),
                             ("value".to_string(), value.clone()),
                         ]))
@@ -468,7 +468,7 @@ impl MacroValue {
                 static_target: None,
             }))
         };
-        Self::object(BTreeMap::from([
+        Self::object(ObjectFields::from([
             (
                 "__type__".to_string(),
                 Self::from_str("haxe.iterators.ArrayIterator"),

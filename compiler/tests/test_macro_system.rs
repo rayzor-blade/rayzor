@@ -88,7 +88,7 @@ fn test_macro_value_type_names() {
     assert_eq!(MacroValue::from_str("hi").type_name(), "String");
     assert_eq!(MacroValue::array(vec![]).type_name(), "Array");
     assert_eq!(
-        MacroValue::object(std::collections::BTreeMap::new()).type_name(),
+        MacroValue::object(ObjectFields::new()).type_name(),
         "Object"
     );
 }
@@ -110,7 +110,7 @@ fn test_macro_value_truthiness() {
     assert!(MacroValue::Float(0.1).is_truthy());
     assert!(MacroValue::from_str("x").is_truthy());
     assert!(MacroValue::array(vec![MacroValue::Null]).is_truthy());
-    assert!(MacroValue::object(std::collections::BTreeMap::new()).is_truthy());
+    assert!(MacroValue::object(ObjectFields::new()).is_truthy());
 }
 
 #[test]

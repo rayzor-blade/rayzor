@@ -20,7 +20,7 @@ impl MacroInterpreter {
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         compile(pattern, flags, location)?;
-        Ok(MacroValue::object(BTreeMap::from([
+        Ok(MacroValue::object(ObjectFields::from([
             ("__type__".into(), MacroValue::from_str("EReg")),
             ("pattern".into(), MacroValue::from_str(pattern)),
             ("flags".into(), MacroValue::from_str(flags)),
@@ -29,7 +29,7 @@ impl MacroInterpreter {
 
     pub(super) fn regexp_method(
         &mut self,
-        object: &super::super::value::Shared<BTreeMap<String, MacroValue>>,
+        object: &super::super::value::Shared<ObjectFields>,
         method: &str,
         args: &[MacroValue],
         location: SourceLocation,
@@ -104,7 +104,7 @@ impl MacroInterpreter {
                     );
                     updated.insert(
                         "position".into(),
-                        MacroValue::object(BTreeMap::from([
+                        MacroValue::object(ObjectFields::from([
                             (
                                 "pos".into(),
                                 MacroValue::Int((offset + whole.start()) as i64),

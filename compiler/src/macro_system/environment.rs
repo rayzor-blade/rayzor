@@ -1,4 +1,4 @@
-use super::value::MacroValue;
+use super::value::{MacroValue, ObjectFields};
 use smallvec::{SmallVec, smallvec};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -216,8 +216,8 @@ mod tests {
     #[test]
     fn field_writes_are_seen_through_every_alias() {
         let mut env = Environment::new();
-        let child = MacroValue::object(BTreeMap::from([("value".into(), MacroValue::Int(1))]));
-        let parent = MacroValue::object(BTreeMap::from([("child".into(), child.clone())]));
+        let child = MacroValue::object(ObjectFields::from([("value".into(), MacroValue::Int(1))]));
+        let parent = MacroValue::object(ObjectFields::from([("child".into(), child.clone())]));
         env.define("child", child);
         env.define("parent", parent.clone());
         env.define("fields", MacroValue::array(vec![parent]));
@@ -229,10 +229,17 @@ mod tests {
         ));
         let fields = env.get("fields").unwrap().as_array().unwrap();
         let parent = fields[0].as_object().unwrap();
-        assert_eq!(parent["name"], MacroValue::from_string("updated".into()));
         assert_eq!(
-            parent["child"].as_object().unwrap()["value"],
-            MacroValue::Int(2)
+            parent.get("name"),
+            Some(&MacroValue::from_string("updated".into()))
+        );
+        assert_eq!(
+            parent
+                .get("child")
+                .and_then(MacroValue::as_object)
+                .unwrap()
+                .get("value"),
+            Some(&MacroValue::Int(2))
         );
     }
 

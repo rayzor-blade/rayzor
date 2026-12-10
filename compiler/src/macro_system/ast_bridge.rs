@@ -7,7 +7,7 @@
 //!   (for when expanded macro results need to be injected back into the AST)
 
 use super::errors::MacroError;
-use super::value::MacroValue;
+use super::value::{MacroValue, ObjectFields};
 use crate::tast::SourceLocation;
 use parser::{BinaryOp, Expr, ExprKind, Span};
 use std::collections::BTreeMap;
@@ -34,7 +34,7 @@ pub fn expr_to_value(expr: &Expr) -> Result<MacroValue, MacroError> {
         }
 
         ExprKind::Object(fields) => {
-            let mut map = BTreeMap::new();
+            let mut map = ObjectFields::new();
             for field in fields {
                 let value = expr_to_value(&field.expr)?;
                 map.insert(field.name.clone(), value);
@@ -391,7 +391,7 @@ pub fn apply_binary_op(
                 message: "interval end must be Int".to_string(),
                 location,
             })?;
-            Ok(MacroValue::object(BTreeMap::from([
+            Ok(MacroValue::object(ObjectFields::from([
                 ("__type__".into(), MacroValue::from_str("IntIterator")),
                 ("min".into(), MacroValue::Int(start)),
                 ("max".into(), MacroValue::Int(end)),
@@ -557,7 +557,7 @@ pub(crate) fn with_source_positions(value: &MacroValue, file: &str) -> MacroValu
             let Some(definition) = super::expr_adt::def_of(&expr.kind, expr.span) else {
                 return value.clone();
             };
-            MacroValue::object(BTreeMap::from([
+            MacroValue::object(ObjectFields::from([
                 ("expr".into(), with_source_positions(&definition, file)),
                 (
                     "pos".into(),

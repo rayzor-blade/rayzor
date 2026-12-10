@@ -1,6 +1,6 @@
 //! Binary assets produced and embedded by compile-time generators.
 
-use super::MacroValue;
+use super::{MacroValue, ObjectFields};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -72,7 +72,7 @@ impl std::ops::Deref for ResourceStore {
 }
 
 pub(crate) fn bytes_value(bytes: Vec<u8>) -> MacroValue {
-    MacroValue::object(BTreeMap::from([
+    MacroValue::object(ObjectFields::from([
         ("__type__".into(), MacroValue::from_str("haxe.io.Bytes")),
         ("length".into(), MacroValue::Int(bytes.len() as i64)),
         (

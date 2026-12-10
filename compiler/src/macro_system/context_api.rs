@@ -7,7 +7,7 @@
 //! methods that macros can call during evaluation.
 
 use super::errors::{MacroDiagnostic, MacroError, MacroSeverity};
-use super::value::MacroValue;
+use super::value::{MacroValue, ObjectFields};
 use crate::tast::{SourceLocation, SymbolId, SymbolTable, TypeId, TypeTable};
 use parser::HaxeFile;
 use std::cell::RefCell;
@@ -495,7 +495,7 @@ impl MacroContext {
         if let (Some(extends), MacroValue::Object(fields)) = (self.anon_extends.get(&id), &mut view)
         {
             let types = extends.iter().map(|&t| MacroValue::Type(t)).collect();
-            let reference = BTreeMap::from([("__ref__".to_string(), MacroValue::array(types))]);
+            let reference = ObjectFields::from([("__ref__".to_string(), MacroValue::array(types))]);
             fields.write(|fields| {
                 fields.insert(
                     "status".to_string(),
@@ -712,7 +712,7 @@ impl MacroContext {
     pub fn get_local_class(&self) -> MacroValue {
         match &self.current_class {
             Some(name) => {
-                let mut obj = std::collections::BTreeMap::new();
+                let mut obj = ObjectFields::new();
                 obj.insert(
                     "name".to_string(),
                     MacroValue::String(Arc::from(name.as_str())),
@@ -771,7 +771,7 @@ impl MacroContext {
 
     /// `Context.getDefines()` — Get all conditional compilation defines
     pub fn get_defines(&self) -> MacroValue {
-        let mut obj = BTreeMap::new();
+        let mut obj = ObjectFields::new();
         for (k, v) in &self.defines {
             obj.insert(k.clone(), MacroValue::String(Arc::from(v.as_str())));
         }
@@ -861,7 +861,7 @@ impl MacroContext {
             },
             other => other,
         })?;
-        let mut obj = BTreeMap::new();
+        let mut obj = ObjectFields::new();
         obj.insert("t".to_string(), typed);
         obj.insert("pos".to_string(), MacroValue::Position(location));
         // The expression itself, so `Context.storeTypedExpr` can give back what
@@ -957,7 +957,7 @@ impl MacroContext {
                 Arc::from("TEnumDecl"),
                 Arc::new(vec![reference.clone()]),
             );
-            let receiver = MacroValue::object(BTreeMap::from([
+            let receiver = MacroValue::object(ObjectFields::from([
                 ("t".to_string(), reference.clone()),
                 (
                     "expr".to_string(),
@@ -992,7 +992,7 @@ impl MacroContext {
         let enum_value = |e: &str, v: &str, args: Vec<MacroValue>| {
             MacroValue::Enum(Arc::from(e), Arc::from(v), Arc::new(args))
         };
-        let mut field_info = BTreeMap::new();
+        let mut field_info = ObjectFields::new();
         field_info.insert(
             "name".to_string(),
             MacroValue::String(Arc::from(field.as_str())),
@@ -1003,7 +1003,7 @@ impl MacroContext {
         let access = match (on_class, is_method) {
             (true, false) => enum_value("FieldAccess", "FInstance", vec![class_ref, no_params, cf]),
             (true, true) => {
-                let mut co = BTreeMap::new();
+                let mut co = ObjectFields::new();
                 co.insert("c".to_string(), class_ref);
                 co.insert("params".to_string(), no_params);
                 enum_value("FieldAccess", "FClosure", vec![MacroValue::object(co), cf])
@@ -1011,7 +1011,7 @@ impl MacroContext {
             (false, true) => enum_value("FieldAccess", "FClosure", vec![MacroValue::Null, cf]),
             (false, false) => enum_value("FieldAccess", "FAnon", vec![cf]),
         };
-        let mut typed_receiver = BTreeMap::new();
+        let mut typed_receiver = ObjectFields::new();
         typed_receiver.insert("t".to_string(), MacroValue::Type(receiver_ty));
         typed_receiver.insert(
             "__source__".to_string(),
@@ -1137,7 +1137,7 @@ impl MacroContext {
 
     /// `Context.getPosInfos(pos)` — Get position information
     pub fn get_pos_infos(&self, pos: &SourceLocation) -> MacroValue {
-        let mut obj = BTreeMap::new();
+        let mut obj = ObjectFields::new();
         let (file, min, max) = match named_file(pos.file_id) {
             Some((name, _)) => {
                 let text = named_file_source(pos.file_id);
@@ -1787,7 +1787,7 @@ fn arg_as_position(args: &[MacroValue], index: usize) -> Option<SourceLocation> 
 ///
 /// Matches the `haxe.macro.Expr.Field` structure.
 fn build_field_to_value(field: &BuildField) -> MacroValue {
-    let mut obj = BTreeMap::new();
+    let mut obj = ObjectFields::new();
     obj.insert(
         "name".to_string(),
         MacroValue::String(Arc::from(field.name.as_str())),
@@ -1805,7 +1805,7 @@ fn build_field_to_value(field: &BuildField) -> MacroValue {
     // Kind
     let kind_value = match &field.kind {
         BuildFieldKind::Var { type_hint, expr } => {
-            let mut kind_obj = BTreeMap::new();
+            let mut kind_obj = ObjectFields::new();
             kind_obj.insert("kind".to_string(), MacroValue::String(Arc::from("FVar")));
             let type_val = match type_hint {
                 Some(t) => super::expr_adt::complex_type_of(t),
@@ -1832,7 +1832,7 @@ fn build_field_to_value(field: &BuildField) -> MacroValue {
             return_type,
             body,
         } => {
-            let mut kind_obj = BTreeMap::new();
+            let mut kind_obj = ObjectFields::new();
             kind_obj.insert("kind".to_string(), MacroValue::String(Arc::from("FFun")));
             kind_obj.insert(
                 "args".to_string(),
@@ -1855,7 +1855,7 @@ fn build_field_to_value(field: &BuildField) -> MacroValue {
             type_hint,
             expr,
         } => {
-            let mut kind_obj = BTreeMap::new();
+            let mut kind_obj = ObjectFields::new();
             kind_obj.insert("kind".to_string(), MacroValue::String(Arc::from("FProp")));
             kind_obj.insert(
                 "get".to_string(),
@@ -1903,7 +1903,7 @@ fn build_field_to_value(field: &BuildField) -> MacroValue {
         .meta
         .iter()
         .map(|m| {
-            let mut meta_obj = BTreeMap::new();
+            let mut meta_obj = ObjectFields::new();
             meta_obj.insert(
                 "name".to_string(),
                 MacroValue::String(Arc::from(m.name.as_str())),
@@ -2082,7 +2082,7 @@ fn contains_display_position(pos: &MacroValue) -> bool {
 /// `Compiler.getDisplayPos`: the display cursor's file and character offset.
 pub(crate) fn display_pos_value() -> MacroValue {
     match super::display::cursor() {
-        Some(cursor) => MacroValue::object(BTreeMap::from([
+        Some(cursor) => MacroValue::object(ObjectFields::from([
             ("file".to_string(), MacroValue::from_str(&cursor.file)),
             ("pos".to_string(), MacroValue::Int(cursor.offset as i64)),
         ])),
@@ -2233,7 +2233,7 @@ fn value_to_defined_type(
             if let Some(MacroValue::Array(extra)) = payload.get(1) {
                 access.extend(extra.read().iter().cloned());
             }
-            let mut field = BTreeMap::new();
+            let mut field = ObjectFields::new();
             field.insert("name".to_string(), MacroValue::from_str(&name));
             field.insert(
                 "kind".to_string(),
@@ -2592,7 +2592,7 @@ mod tests {
     #[test]
     fn test_make_position() {
         let ctx = MacroContext::new();
-        let mut info = BTreeMap::new();
+        let mut info = ObjectFields::new();
         info.insert("file".to_string(), MacroValue::Int(3));
         info.insert("min".to_string(), MacroValue::Int(100));
         info.insert("max".to_string(), MacroValue::Int(200));

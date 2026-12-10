@@ -19,7 +19,7 @@ use super::context_api::{BuildClassContext, BuildField, BuildFieldKind, FieldAcc
 use super::errors::{MacroDiagnostic, MacroError};
 use super::interpreter::MacroInterpreter;
 use super::registry::MacroRegistry;
-use super::value::MacroValue;
+use super::value::{MacroValue, ObjectFields};
 use crate::tast::SourceLocation;
 use parser::{
     ClassDecl, ClassField, ClassFieldKind, Expr, ExprKind, HaxeFile, InterfaceDecl, Metadata,
@@ -1769,7 +1769,7 @@ class Builder {
 
     #[test]
     fn test_value_to_class_field_simple() {
-        let mut obj = std::collections::BTreeMap::new();
+        let mut obj = ObjectFields::new();
         obj.insert("name".to_string(), MacroValue::from_str("myVar"));
         let field = value_to_class_field(&MacroValue::object(obj));
         assert!(field.is_some());
@@ -1818,7 +1818,7 @@ class Builder {
 
     #[test]
     fn test_value_to_class_field_with_access() {
-        let mut obj = std::collections::BTreeMap::new();
+        let mut obj = ObjectFields::new();
         obj.insert("name".to_string(), MacroValue::from_str("test"));
         obj.insert(
             "access".to_string(),
@@ -1843,7 +1843,7 @@ class Builder {
                 Arc::new(Vec::new()),
             )
         };
-        let value = MacroValue::object(std::collections::BTreeMap::from([
+        let value = MacroValue::object(ObjectFields::from([
             ("name".into(), MacroValue::from_str("generated")),
             (
                 "access".into(),
