@@ -304,8 +304,7 @@ impl JsonWriter<'_> {
                     return Ok(());
                 }
                 let fields = fields
-                    .iter()
-                    .filter(|(name, _)| !(name.starts_with("__") && name.ends_with("__")))
+                    .visible()
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
                 self.fields(interpreter, fields, location)?;

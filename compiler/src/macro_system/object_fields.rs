@@ -93,8 +93,22 @@ impl ObjectFields {
         Some(value)
     }
 
+    /// Whether `name` is an entry the macro runtime keeps on an object (its
+    /// class, a backing value) rather than a field the program declared. The
+    /// form `__name__` is reserved for them.
+    pub fn is_internal(name: &str) -> bool {
+        name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+    }
+
+    /// Every entry, internal ones included, for copying and comparing.
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.entries.iter())
+    }
+
+    /// The fields the program declared, in order. Anything the program can list
+    /// (`Reflect.fields`, printing, Json, `for`) comes through here.
+    pub fn visible(&self) -> impl DoubleEndedIterator<Item = (&String, &MacroValue)> {
+        self.iter().filter(|(name, _)| !Self::is_internal(name))
     }
 
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &String> {
@@ -226,6 +240,24 @@ mod tests {
             fields.keys().map(String::as_str).collect::<Vec<_>>(),
             ["b", "c", "a"]
         );
+    }
+
+    #[test]
+    fn visible_skips_internal_entries_and_keeps_order() {
+        let fields: ObjectFields = ["zeta", "__type__", "alpha", "__data__", "__x", "a__", "__"]
+            .map(|key| (key.to_string(), MacroValue::Null))
+            .into();
+        assert_eq!(fields.len(), 7);
+        assert_eq!(
+            fields
+                .visible()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["zeta", "alpha", "__x", "a__", "__"]
+        );
+        assert_eq!(fields.iter().count(), 7);
+        assert!(ObjectFields::is_internal("__type__") && ObjectFields::is_internal("__a__"));
+        assert!(!ObjectFields::is_internal("____") && !ObjectFields::is_internal("type"));
     }
 
     #[test]

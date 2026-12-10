@@ -860,7 +860,7 @@ impl MacroValue {
             MacroValue::Object(fields) => {
                 let parts: Vec<String> = fields
                     .read()
-                    .iter()
+                    .visible()
                     .map(|(k, v)| format!("{}: {}", k, v.to_display_string()))
                     .collect();
                 format!("{{{}}}", parts.join(", "))

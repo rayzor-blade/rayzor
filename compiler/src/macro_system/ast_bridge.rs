@@ -169,7 +169,7 @@ pub fn value_to_expr(value: &MacroValue) -> Expr {
         MacroValue::Object(fields) => {
             let obj_fields: Vec<parser::ObjectField> = fields
                 .read()
-                .iter()
+                .visible()
                 .map(|(name, value)| parser::ObjectField {
                     name: name.clone(),
                     expr: value_to_expr(value),

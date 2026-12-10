@@ -4107,8 +4107,8 @@ impl MacroInterpreter {
                         object
                             .map(|m| {
                                 m.read()
-                                    .keys()
-                                    .map(|k| MacroValue::String(Arc::from(k.as_str())))
+                                    .visible()
+                                    .map(|(k, _)| MacroValue::String(Arc::from(k.as_str())))
                                     .collect()
                             })
                             .unwrap_or_default(),
@@ -5490,13 +5490,15 @@ impl MacroInterpreter {
                 ("exists", Some(k)) => return Ok(MacroValue::Bool(obj.contains_key(&k))),
                 ("keys", None) => {
                     return Ok(MacroValue::array(
-                        obj.keys()
-                            .map(|k| MacroValue::String(Arc::from(k.as_str())))
+                        obj.visible()
+                            .map(|(k, _)| MacroValue::String(Arc::from(k.as_str())))
                             .collect(),
                     ));
                 }
                 ("iterator", None) => {
-                    return Ok(MacroValue::array(obj.values().cloned().collect()));
+                    return Ok(MacroValue::array(
+                        obj.visible().map(|(_, value)| value.clone()).collect(),
+                    ));
                 }
                 _ => {}
             }
@@ -6395,8 +6397,8 @@ impl MacroInterpreter {
                 // Iterate over keys
                 Ok(map
                     .read()
-                    .keys()
-                    .map(|k| MacroValue::String(Arc::from(k.as_str())))
+                    .visible()
+                    .map(|(k, _)| MacroValue::String(Arc::from(k.as_str())))
                     .collect())
             }
             _ => Err(MacroError::TypeError {
@@ -7070,7 +7072,7 @@ impl MacroInterpreter {
                 .collect(),
             (Some(_), MacroValue::Object(map)) => map
                 .read()
-                .iter()
+                .visible()
                 .map(|(k, v)| (Some(MacroValue::String(Arc::from(k.as_str()))), v.clone()))
                 .collect(),
             (Some(_), MacroValue::Array(arr)) => arr
@@ -9208,6 +9210,62 @@ class Probe {
                 if (listed != "zeta,alpha,b,a,mid,extra") throw "edited " + listed;
                 var text = Std.string(o);
                 if (text != "{zeta: 1, alpha: 9, b: 4, a: 5, mid: 7, extra: 0}") throw text;
+                return true;
+            }}"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::Bool(true),
+                    "threshold {threshold:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn listings_of_a_class_instance_leave_out_its_internal_entries() {
+        let file = parser::rd::rd_parse(
+            r#"class Shape {
+                public var zeta:Int; public var alpha:Int; var mid:Int;
+                public function new() { zeta = 1; alpha = 2; mid = 3; }
+            }
+            class Probe { public static macro function check() {
+                var s = new Shape();
+                var listed = Reflect.fields(s).join(",");
+                if (listed != "zeta,alpha,mid") throw "fields " + listed;
+                if (Reflect.field(s, "alpha") != 2) throw "field";
+                var json = haxe.Json.stringify(s);
+                if (json != "{\"zeta\":1,\"alpha\":2,\"mid\":3}") throw "json " + json;
+                var text = Std.string(s);
+                if (text.indexOf("__") != -1) throw "string " + text;
+                var keys = [];
+                for (name in s) keys.push(name);
+                if (keys.join(",") != "zeta,alpha,mid") throw "for " + keys.join(",");
+                var pairs = [for (name => value in s) name + "=" + value];
+                if (pairs.join(",") != "zeta=1,alpha=2,mid=3") throw "pairs " + pairs.join(",");
+                var code = haxe.macro.ExprTools.toString(macro $v{s});
+                if (code.indexOf("__") != -1) throw "code " + code;
+                var copy = Reflect.copy(s);
+                if (Reflect.fields(copy).join(",") != "zeta,alpha,mid") throw "copy";
                 return true;
             }}"#,
             "Probe.hx",
