@@ -181,7 +181,7 @@ impl BytecodeCompiler {
     fn value(&mut self, expr: &Expr) -> Compiled {
         if matches!(&expr.kind, ExprKind::Block(items) if items.is_empty()) {
             self.span = expr.span;
-            let shape = self.chunk.shape(Vec::new());
+            let shape = self.chunk.shape(&[]);
             self.emit(Insn::MakeObject { shape, count: 0 });
             return Ok(());
         }
@@ -431,13 +431,19 @@ impl BytecodeCompiler {
                 default,
             } => self.switch(scrutinee, cases, default.as_deref())?,
             ExprKind::Object(fields) => {
+                let names: Vec<String> = fields.iter().map(|field| field.name.clone()).collect();
+                if names
+                    .iter()
+                    .enumerate()
+                    .any(|(at, name)| names[..at].contains(name))
+                {
+                    return self.refuse("a field named twice");
+                }
                 for field in fields {
                     self.value(&field.expr)?;
                 }
                 self.span = expr.span;
-                let shape = self
-                    .chunk
-                    .shape(fields.iter().map(|field| field.name.clone()).collect());
+                let shape = self.chunk.shape(&names);
                 self.emit(Insn::MakeObject {
                     shape,
                     count: fields.len() as u16,

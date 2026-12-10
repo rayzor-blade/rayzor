@@ -1,6 +1,7 @@
 //! A compiled function body.
 
 use super::insn::Insn;
+use crate::macro_system::object_fields::Shape;
 use crate::macro_system::value::MacroValue;
 use crate::tast::SourceLocation;
 use parser::{Expr, ExprKind, Pattern, Span, Type};
@@ -33,8 +34,8 @@ pub struct Chunk {
     /// Syntax the interpreter evaluates or resolves a call against.
     pub exprs: Vec<Arc<Expr>>,
     pub types: Vec<Type>,
-    /// Field names of the object literals, in evaluation order.
-    pub shapes: Vec<Vec<String>>,
+    /// The field names of each object literal, in evaluation order.
+    pub shapes: Vec<Arc<Shape>>,
     /// The `switch` patterns, each with the names it captures and their locals.
     pub patterns: Vec<(Pattern, Vec<(String, u16)>)>,
     pub scopes: Vec<Scope>,
@@ -84,8 +85,9 @@ impl Chunk {
         u16::try_from(self.exprs.len() - 1).expect("expression pool overflow")
     }
 
-    pub fn shape(&mut self, names: Vec<String>) -> u16 {
-        self.shapes.push(names);
+    /// `names` must all differ.
+    pub fn shape(&mut self, names: &[String]) -> u16 {
+        self.shapes.push(Shape::of(names));
         u16::try_from(self.shapes.len() - 1).expect("shape pool overflow")
     }
 

@@ -1,96 +1,287 @@
 //! The fields of an object value, in insertion order. Callers see only this
 //! API: the order `iter`, `keys`, `values` and `into_iter` yield is the one
 //! place field order is defined. Equality ignores order.
+//!
+//! An object is a shape and a slot array. The shape lists the field names in
+//! order; the slot at the same position holds the value. Objects that were
+//! given the same names in the same order share one shape, so building one
+//! allocates its slots and no names. Adding a field moves the object to the
+//! child shape for that name. An object that is too large for that, or loses
+//! a field, gets a shape of its own that it changes in place.
 
 use super::value::MacroValue;
 use rustc_hash::FxHashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 
-/// Objects with more fields than this are found through a name index.
+/// A shape with more names than this finds them through an index.
 const SCAN_LIMIT: usize = 16;
+/// Shared shapes name at most this many fields.
+const SHAPE_LIMIT: usize = 32;
+/// Shared shapes the process keeps. Past it, objects get shapes of their own.
+const SHAPE_BUDGET: usize = 100_000;
 
-#[derive(Clone, Default)]
-pub struct ObjectFields {
-    entries: Vec<(String, MacroValue)>,
-    /// Position of each name, kept only while the object has over `SCAN_LIMIT` fields.
-    index: Option<Box<FxHashMap<String, usize>>>,
+static SHAPES: AtomicUsize = AtomicUsize::new(0);
+static ROOT: LazyLock<Arc<Shape>> = LazyLock::new(|| Arc::new(Shape::new(Vec::new(), true)));
+
+/// The ordered field names of a group of objects.
+pub struct Shape {
+    names: Vec<String>,
+    /// Position of each name, kept only above `SCAN_LIMIT` names.
+    index: Option<FxHashMap<String, usize>>,
+    /// Where the `__type__` entry is.
+    type_slot: Option<usize>,
+    /// The shape that adds one name to this one, for the name that came first,
+    /// which is nearly always the only one. Read without a lock.
+    first: OnceLock<(String, Arc<Shape>)>,
+    /// The shapes for the other names. Empty for a shape of one object.
+    transitions: RwLock<FxHashMap<String, Arc<Shape>>>,
+    /// Whether the shape is shared and so never changes.
+    shared: bool,
 }
 
-impl ObjectFields {
-    pub fn new() -> Self {
-        Self::default()
+impl Shape {
+    fn new(names: Vec<String>, shared: bool) -> Self {
+        let mut shape = Self {
+            names,
+            index: None,
+            type_slot: None,
+            first: OnceLock::new(),
+            transitions: RwLock::new(FxHashMap::default()),
+            shared,
+        };
+        shape.reindex();
+        shape
+    }
+
+    fn reindex(&mut self) {
+        self.type_slot = self.names.iter().position(|name| name == "__type__");
+        self.index = (self.names.len() > SCAN_LIMIT).then(|| {
+            self.names
+                .iter()
+                .enumerate()
+                .map(|(position, name)| (name.clone(), position))
+                .collect()
+        });
+    }
+
+    /// Adds a name last, to a shape of one object.
+    fn push(&mut self, name: String) {
+        let position = self.names.len();
+        if name == "__type__" {
+            self.type_slot = Some(position);
+        }
+        match &mut self.index {
+            Some(index) => {
+                index.insert(name.clone(), position);
+                self.names.push(name);
+            }
+            None => {
+                self.names.push(name);
+                if self.names.len() > SCAN_LIMIT {
+                    self.reindex();
+                }
+            }
+        }
+    }
+
+    /// The shared shape for `names`, which must all differ.
+    pub fn of(names: &[String]) -> Arc<Shape> {
+        debug_assert!(
+            names
+                .iter()
+                .enumerate()
+                .all(|(at, name)| !names[..at].contains(name))
+        );
+        let mut shape = Arc::clone(&ROOT);
+        for name in names {
+            match shape.child(name) {
+                Some(child) => shape = child,
+                None => return Arc::new(Self::new(names.to_vec(), false)),
+            }
+        }
+        shape
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.names.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.names.is_empty()
     }
 
     fn position(&self, name: &str) -> Option<usize> {
         match &self.index {
             Some(index) => index.get(name).copied(),
-            None => self.entries.iter().position(|(key, _)| key == name),
+            None => self.names.iter().position(|known| known == name),
         }
     }
 
-    fn reindex(&mut self) {
-        self.index = (self.entries.len() > SCAN_LIMIT).then(|| {
-            Box::new(
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .map(|(position, (name, _))| (name.clone(), position))
-                    .collect(),
-            )
-        });
+    /// The shared shape with `name` added last, or none when this shape is not
+    /// shared, is full, or the process holds as many shapes as it keeps.
+    fn child(&self, name: &str) -> Option<Arc<Shape>> {
+        if !self.shared || self.names.len() >= SHAPE_LIMIT {
+            return None;
+        }
+        if let Some((first, child)) = self.first.get()
+            && first == name
+        {
+            return Some(Arc::clone(child));
+        }
+        let known = self
+            .transitions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned();
+        if known.is_some() {
+            return known;
+        }
+        let mut transitions = self
+            .transitions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((first, child)) = self.first.get()
+            && first == name
+        {
+            return Some(Arc::clone(child));
+        }
+        if let Some(child) = transitions.get(name) {
+            return Some(Arc::clone(child));
+        }
+        if SHAPES.fetch_add(1, Ordering::Relaxed) >= SHAPE_BUDGET {
+            SHAPES.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let mut names = Vec::with_capacity(self.names.len() + 1);
+        names.extend(self.names.iter().cloned());
+        names.push(name.to_string());
+        let child = Arc::new(Self::new(names, true));
+        // The write lock makes this the only place a first name is chosen.
+        if self
+            .first
+            .set((name.to_string(), Arc::clone(&child)))
+            .is_err()
+        {
+            transitions.insert(name.to_string(), Arc::clone(&child));
+        }
+        Some(child)
+    }
+}
+
+impl Clone for Shape {
+    /// A copy of the names that belongs to one object.
+    fn clone(&self) -> Self {
+        Self::new(self.names.clone(), false)
+    }
+}
+
+impl fmt::Debug for Shape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(&self.names).finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct ObjectFields {
+    shape: Arc<Shape>,
+    slots: Vec<MacroValue>,
+}
+
+impl Default for ObjectFields {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ObjectFields {
+    pub fn new() -> Self {
+        Self {
+            shape: Arc::clone(&ROOT),
+            slots: Vec::new(),
+        }
+    }
+
+    /// An object whose fields are `shape`'s names, holding `slots` in order.
+    pub fn from_shape(shape: Arc<Shape>, slots: Vec<MacroValue>) -> Self {
+        assert_eq!(shape.len(), slots.len(), "a value for every field");
+        Self { shape, slots }
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Whether both objects have the same names in the same order, as one shape.
+    pub fn same_shape(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shape, &other.shape)
     }
 
     pub fn get(&self, name: &str) -> Option<&MacroValue> {
-        self.position(name)
-            .map(|position| &self.entries[position].1)
+        self.shape
+            .position(name)
+            .map(|position| &self.slots[position])
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut MacroValue> {
-        let position = self.position(name)?;
-        Some(&mut self.entries[position].1)
+        let position = self.shape.position(name)?;
+        Some(&mut self.slots[position])
     }
 
     pub fn contains_key(&self, name: &str) -> bool {
-        self.position(name).is_some()
+        self.shape.position(name).is_some()
+    }
+
+    /// The `__type__` entry, which the shape locates.
+    pub fn class_of(&self) -> Option<&MacroValue> {
+        self.shape.type_slot.map(|slot| &self.slots[slot])
+    }
+
+    /// Makes the shape one this object alone changes.
+    fn own_shape(&mut self) {
+        let owned = !self.shape.shared && Arc::get_mut(&mut self.shape).is_some();
+        if !owned {
+            self.shape = Arc::new(Shape::clone(&self.shape));
+        }
     }
 
     /// Sets a field, which keeps its place when it is already there. A new
-    /// field goes last.
-    pub fn insert(&mut self, name: String, value: MacroValue) -> Option<MacroValue> {
-        if let Some(position) = self.position(&name) {
-            return Some(std::mem::replace(&mut self.entries[position].1, value));
+    /// field goes last. A name is copied only for an object with a shape of
+    /// its own.
+    pub fn set(&mut self, name: &str, value: MacroValue) -> Option<MacroValue> {
+        if let Some(position) = self.shape.position(name) {
+            return Some(std::mem::replace(&mut self.slots[position], value));
         }
-        match &mut self.index {
-            Some(index) => {
-                index.insert(name.clone(), self.entries.len());
-                self.entries.push((name, value));
-            }
+        match self.shape.child(name) {
+            Some(child) => self.shape = child,
             None => {
-                self.entries.push((name, value));
-                if self.entries.len() > SCAN_LIMIT {
-                    self.reindex();
-                }
+                self.own_shape();
+                let shape = Arc::get_mut(&mut self.shape).expect("a shape of its own");
+                shape.push(name.to_string());
             }
         }
+        self.slots.push(value);
         None
+    }
+
+    pub fn insert(&mut self, name: String, value: MacroValue) -> Option<MacroValue> {
+        self.set(&name, value)
     }
 
     /// Removes a field. Adding it again puts it last.
     pub fn remove(&mut self, name: &str) -> Option<MacroValue> {
-        let position = self.position(name)?;
-        let (_, value) = self.entries.remove(position);
-        if self.index.is_some() {
-            self.reindex();
-        }
-        Some(value)
+        let position = self.shape.position(name)?;
+        self.own_shape();
+        let shape = Arc::get_mut(&mut self.shape).expect("a shape of its own");
+        shape.names.remove(position);
+        shape.reindex();
+        Some(self.slots.remove(position))
     }
 
     /// Whether `name` is an entry the macro runtime keeps on an object (its
@@ -102,7 +293,10 @@ impl ObjectFields {
 
     /// Every entry, internal ones included, for copying and comparing.
     pub fn iter(&self) -> Iter<'_> {
-        Iter(self.entries.iter())
+        Iter {
+            names: self.shape.names.iter(),
+            slots: self.slots.iter(),
+        }
     }
 
     /// The fields the program declared, in order. Anything the program can list
@@ -112,32 +306,35 @@ impl ObjectFields {
     }
 
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &String> {
-        self.entries.iter().map(|(name, _)| name)
+        self.shape.names.iter()
     }
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &MacroValue> {
-        self.entries.iter().map(|(_, value)| value)
+        self.slots.iter()
     }
 }
 
 /// Fields in insertion order.
-pub struct Iter<'a>(std::slice::Iter<'a, (String, MacroValue)>);
+pub struct Iter<'a> {
+    names: std::slice::Iter<'a, String>,
+    slots: std::slice::Iter<'a, MacroValue>,
+}
 
 impl<'a> Iterator for Iter<'a> {
     type Item = (&'a String, &'a MacroValue);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(name, value)| (name, value))
+        Some((self.names.next()?, self.slots.next()?))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        self.names.size_hint()
     }
 }
 
 impl DoubleEndedIterator for Iter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(|(name, value)| (name, value))
+        Some((self.names.next_back()?, self.slots.next_back()?))
     }
 }
 
@@ -145,9 +342,11 @@ impl ExactSizeIterator for Iter<'_> {}
 
 impl PartialEq for ObjectFields {
     fn eq(&self, other: &Self) -> bool {
+        if self.same_shape(other) {
+            return self.slots == other.slots;
+        }
         self.len() == other.len()
             && self
-                .entries
                 .iter()
                 .all(|(name, value)| other.get(name) == Some(value))
     }
@@ -161,10 +360,10 @@ impl fmt::Debug for ObjectFields {
 
 impl IntoIterator for ObjectFields {
     type Item = (String, MacroValue);
-    type IntoIter = std::vec::IntoIter<(String, MacroValue)>;
+    type IntoIter = std::iter::Zip<std::vec::IntoIter<String>, std::vec::IntoIter<MacroValue>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
+        self.shape.names.clone().into_iter().zip(self.slots)
     }
 }
 
@@ -205,6 +404,18 @@ mod tests {
 
     fn name(number: usize) -> String {
         format!("field{number}")
+    }
+
+    fn names(count: usize) -> Vec<String> {
+        (0..count).map(name).collect()
+    }
+
+    fn built(names: &[String]) -> ObjectFields {
+        names
+            .iter()
+            .enumerate()
+            .map(|(number, name)| (name.clone(), MacroValue::Int(number as i64)))
+            .collect()
     }
 
     fn order(fields: &ObjectFields) -> Vec<(String, MacroValue)> {
@@ -271,16 +482,103 @@ mod tests {
         let other: ObjectFields = [("b", 2), ("a", 3)]
             .map(|(key, number)| (key.to_string(), MacroValue::Int(number)))
             .into();
+        assert!(!forward.same_shape(&backward));
         assert_eq!(forward, backward);
         assert_ne!(forward, other);
         assert_ne!(forward, ObjectFields::new());
     }
 
+    #[test]
+    fn the_class_entry_is_found_wherever_it_sits() {
+        let mut fields = ObjectFields::new();
+        assert!(fields.class_of().is_none());
+        fields.insert("first".to_string(), MacroValue::Int(1));
+        fields.insert("__type__".to_string(), MacroValue::from_str("Shape"));
+        fields.insert("last".to_string(), MacroValue::Int(2));
+        assert_eq!(fields.class_of(), Some(&MacroValue::from_str("Shape")));
+        fields.remove("first");
+        assert_eq!(fields.class_of(), Some(&MacroValue::from_str("Shape")));
+        fields.remove("__type__");
+        assert!(fields.class_of().is_none());
+    }
+
+    #[test]
+    fn objects_given_the_same_names_in_the_same_order_share_a_shape() {
+        let list = names(5);
+        let by_insertion = built(&list);
+        let by_shape =
+            ObjectFields::from_shape(Shape::of(&list), (0..5).map(MacroValue::Int).collect());
+        assert!(by_insertion.same_shape(&by_shape));
+        assert_eq!(by_insertion, by_shape);
+        let mut reversed = list.clone();
+        reversed.reverse();
+        assert!(!built(&reversed).same_shape(&by_insertion));
+        let mut longer = built(&list);
+        longer.insert("more".to_string(), MacroValue::Null);
+        assert!(!longer.same_shape(&by_insertion));
+        assert_eq!(by_insertion.len(), 5);
+    }
+
+    #[test]
+    fn changing_one_object_leaves_the_others_on_a_shared_shape_alone() {
+        let list = names(4);
+        let mut changed = built(&list);
+        let untouched = built(&list);
+        changed.remove("field1");
+        changed.insert("extra".to_string(), MacroValue::Null);
+        assert_eq!(
+            changed.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["field0", "field2", "field3", "extra"]
+        );
+        assert_eq!(untouched.keys().count(), 4);
+        assert!(untouched.contains_key("field1") && !untouched.contains_key("extra"));
+        assert!(built(&list).same_shape(&untouched));
+    }
+
+    #[test]
+    fn an_object_past_the_shared_limit_owns_its_shape_and_copies_stay_apart() {
+        let list = names(SHAPE_LIMIT + 8);
+        let original = built(&list);
+        assert!(!original.same_shape(&built(&list)));
+        let mut copy = original.clone();
+        copy.insert("extra".to_string(), MacroValue::Null);
+        copy.remove("field3");
+        assert_eq!(original.len(), SHAPE_LIMIT + 8);
+        assert!(original.contains_key("field3") && !original.contains_key("extra"));
+        assert!(copy.contains_key("extra") && !copy.contains_key("field3"));
+        // A shape handed out for such a list is not changed by the objects built on it.
+        let shape = Shape::of(&list);
+        let slots: Vec<_> = (0..list.len()).map(|_| MacroValue::Null).collect();
+        let mut one = ObjectFields::from_shape(Arc::clone(&shape), slots.clone());
+        let two = ObjectFields::from_shape(Arc::clone(&shape), slots);
+        one.insert("extra".to_string(), MacroValue::Null);
+        one.remove("field0");
+        assert_eq!(shape.len(), SHAPE_LIMIT + 8);
+        assert_eq!(two.len(), SHAPE_LIMIT + 8);
+        assert!(two.contains_key("field0") && !two.contains_key("extra"));
+    }
+
+    #[test]
+    fn threads_that_name_the_same_fields_get_the_same_shape() {
+        let list = names(12);
+        let shapes: Vec<_> = (0..8)
+            .map(|_| {
+                let list = list.clone();
+                std::thread::spawn(move || Shape::of(&list))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert!(shapes.iter().all(|shape| Arc::ptr_eq(shape, &shapes[0])));
+    }
+
     /// A random mix of sets, deletes and re-adds over a pool of names that
-    /// crosses the point where the index starts and stops, checked against a
-    /// plain list after every step.
+    /// crosses the points where a shape gets an index and where an object
+    /// stops sharing its shape, checked against a plain list after every step.
     #[test]
     fn order_follows_insertion_through_random_sets_and_deletes() {
+        const POOL: usize = 80;
         for seed in 1..=20u64 {
             let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
             let mut next = move || {
@@ -292,9 +590,10 @@ mod tests {
             let mut fields = ObjectFields::new();
             let mut model: Vec<(String, MacroValue)> = Vec::new();
             for step in 0..2000 {
-                let key = name((next() % 40) as usize);
-                // Sets dominate at first, deletes later, so the size moves across the limit.
-                let delete = next() % 100 < if (step / 250) % 2 == 0 { 25 } else { 70 };
+                let key = name((next() % POOL as u64) as usize);
+                // Mostly sets, then mixed, then mostly deletes, so the size
+                // moves across both limits and back.
+                let delete = next() % 100 < [10, 25, 70][(step / 250) % 3];
                 if delete {
                     let expected = model
                         .iter()
@@ -302,7 +601,7 @@ mod tests {
                         .map(|position| model.remove(position).1);
                     assert_eq!(fields.remove(&key), expected, "seed {seed} step {step}");
                 } else {
-                    let value = MacroValue::Int(step);
+                    let value = MacroValue::Int(step as i64);
                     match model.iter_mut().find(|(stored, _)| *stored == key) {
                         Some(entry) => entry.1 = value.clone(),
                         None => model.push((key.clone(), value.clone())),
@@ -311,7 +610,7 @@ mod tests {
                 }
                 assert_eq!(order(&fields), model, "seed {seed} step {step}");
                 assert_eq!(fields.len(), model.len());
-                for probe in 0..40 {
+                for probe in 0..POOL {
                     let probe = name(probe);
                     assert_eq!(
                         fields.get(&probe),

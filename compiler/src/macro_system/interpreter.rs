@@ -510,7 +510,7 @@ impl MacroInterpreter {
                 } else {
                     fields.get(field).cloned()
                 };
-                (fields.get("__type__").cloned(), value)
+                (fields.class_of().cloned(), value)
             });
             // A property with a `get` accessor reads through it.
             if let Some(owner) = owner.as_ref().and_then(MacroValue::as_string)
@@ -1231,7 +1231,7 @@ impl MacroInterpreter {
                 let mut map = ObjectFields::new();
                 for field in fields {
                     let val = self.eval_value(&field.expr)?;
-                    map.insert(field.name.clone(), val);
+                    map.set(&field.name, val);
                 }
                 Ok(MacroValue::object(map))
             }
@@ -5848,10 +5848,7 @@ impl MacroInterpreter {
     ) -> Result<MacroValue, MacroError> {
         // Create the object with __type__ and instance var defaults
         let mut obj = ObjectFields::new();
-        obj.insert(
-            "__type__".to_string(),
-            MacroValue::String(Arc::from(qualified_name)),
-        );
+        obj.set("__type__", MacroValue::String(Arc::from(qualified_name)));
 
         // Initialize instance vars with their default init expressions
         for (name, init_expr) in instance_vars {
@@ -5860,7 +5857,7 @@ impl MacroInterpreter {
             } else {
                 MacroValue::Null
             };
-            obj.insert(name.clone(), val);
+            obj.set(name, val);
         }
 
         // If there's a constructor, run it with `this` bound to the object
@@ -9266,6 +9263,47 @@ class Probe {
                 if (code.indexOf("__") != -1) throw "code " + code;
                 var copy = Reflect.copy(s);
                 if (Reflect.fields(copy).join(",") != "zeta,alpha,mid") throw "copy";
+                return true;
+            }}"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::Bool(true),
+                    "threshold {threshold:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_literal_naming_a_field_twice_keeps_one_field_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Probe { public static macro function check() {
+                var o = {a: 1, b: 2, a: 3};
+                var listed = Reflect.fields(o).join(",");
+                if (listed != "a,b" || o.a != 3 || o.b != 2) throw "twice " + listed + o.a;
+                var empty = {};
+                Reflect.setField(empty, "late", 1);
+                if (Reflect.fields(empty).join(",") != "late") throw "empty";
                 return true;
             }}"#,
             "Probe.hx",

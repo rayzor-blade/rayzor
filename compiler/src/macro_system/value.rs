@@ -644,7 +644,7 @@ impl MacroValue {
     pub(crate) fn set_field(&mut self, field: &str, value: Self) -> bool {
         match self {
             Self::Object(fields) => {
-                fields.write(|fields| fields.insert(field.to_owned(), value));
+                fields.write(|fields| fields.set(field, value));
                 true
             }
             Self::Expr(expression) => match (field, value) {

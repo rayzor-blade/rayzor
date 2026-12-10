@@ -11,6 +11,7 @@ use crate::macro_system::interpreter::MacroInterpreter;
 use crate::macro_system::value::{MacroValue, ObjectFields, Shared};
 use parser::BinaryOp;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// An iteration in progress.
 pub(crate) enum Iter {
@@ -492,14 +493,10 @@ impl MacroVm {
                 }
                 Insn::MakeObject { shape, count } => {
                     let at = self.stack.len() - count as usize;
-                    let mut fields = ObjectFields::new();
-                    for (name, value) in chunk.shapes[shape as usize]
-                        .iter()
-                        .zip(self.stack.drain(at..))
-                    {
-                        fields.insert(name.clone(), value);
-                    }
-                    self.stack.push(MacroValue::object(fields));
+                    let slots = self.stack.drain(at..).collect();
+                    let shape = Arc::clone(&chunk.shapes[shape as usize]);
+                    self.stack
+                        .push(MacroValue::object(ObjectFields::from_shape(shape, slots)));
                 }
                 Insn::MakeMap(pairs) => {
                     let at = self.stack.len() - 2 * pairs as usize;
