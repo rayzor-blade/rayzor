@@ -32,6 +32,8 @@ use std::sync::Arc;
 
 /// Maximum call depth for macro function calls
 const DEFAULT_MAX_CALL_DEPTH: usize = 256;
+/// Idle VMs kept between calls; a recursion deeper than this builds the rest afresh.
+const MAX_IDLE_VMS: usize = 64;
 
 /// `RAYZOR_MACRO_VM_TRACE=1` logs every bytecode decision to stderr; it changes no behaviour.
 fn vm_trace(event: &str, name: &str, detail: &str) {
@@ -206,8 +208,9 @@ pub struct MacroInterpreter {
     >,
     /// Cache of extracted class data for constructor calls (avoids re-cloning)
     class_data_cache: BTreeMap<String, Arc<CachedClassData>>,
-    /// A bytecode VM, idle between runs (created when RAYZOR_MACRO_VM=1).
-    vm: Option<MacroVm>,
+    /// Bytecode VMs idle between runs. A call takes one and gives it back, so
+    /// a nested call reuses the VM a finished call left rather than building one.
+    vms: Vec<MacroVm>,
     /// Sibling static methods that call sites of compiled code reached, by site address.
     static_calls: rustc_hash::FxHashMap<usize, StaticCall>,
     /// Whether the import map it names, kept alive here, names a basic type.
@@ -260,21 +263,21 @@ impl MacroInterpreter {
             .is_none_or(|ctx| ctx.is_expression_macro && !ctx.has_typer())
     }
 
-    /// Create a new scheduler+VM pair if bytecode tiering is enabled.
-    fn make_vm_and_scheduler() -> (Option<MacroVm>, Option<MorselScheduler>) {
+    /// Create a new scheduler+VM pool if bytecode tiering is enabled.
+    fn make_vm_and_scheduler() -> (Vec<MacroVm>, Option<MorselScheduler>) {
         if std::env::var("RAYZOR_MACRO_VM").is_ok() {
             let threshold = std::env::var("RAYZOR_MACRO_VM_THRESHOLD")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(2u32);
-            (Some(MacroVm::new()), Some(MorselScheduler { threshold }))
+            (vec![MacroVm::new()], Some(MorselScheduler { threshold }))
         } else {
-            (None, None)
+            (Vec::new(), None)
         }
     }
 
     pub fn new(registry: MacroRegistry) -> Self {
-        let (vm, scheduler) = Self::make_vm_and_scheduler();
+        let (vms, scheduler) = Self::make_vm_and_scheduler();
         Self {
             env: Environment::new(),
             call_frames: Vec::new(),
@@ -301,7 +304,7 @@ impl MacroInterpreter {
             class_data_cache: BTreeMap::new(),
             local_imports: Vec::new(),
             local_class: None,
-            vm,
+            vms,
             static_calls: Default::default(),
             primitive_shadow: None,
             record: None,
@@ -318,7 +321,7 @@ impl MacroInterpreter {
 
     /// Create an interpreter with import mappings from the source file.
     pub fn with_imports(registry: MacroRegistry, import_map: BTreeMap<String, String>) -> Self {
-        let (vm, scheduler) = Self::make_vm_and_scheduler();
+        let (vms, scheduler) = Self::make_vm_and_scheduler();
         Self {
             env: Environment::new(),
             call_frames: Vec::new(),
@@ -345,7 +348,7 @@ impl MacroInterpreter {
             class_data_cache: BTreeMap::new(),
             local_imports: Vec::new(),
             local_class: None,
-            vm,
+            vms,
             static_calls: Default::default(),
             primitive_shadow: None,
             record: None,
@@ -368,7 +371,7 @@ impl MacroInterpreter {
         import_map: BTreeMap<String, String>,
         class_registry: Arc<ClassRegistry>,
     ) -> Self {
-        let (vm, scheduler) = Self::make_vm_and_scheduler();
+        let (vms, scheduler) = Self::make_vm_and_scheduler();
         Self {
             env: Environment::new(),
             call_frames: Vec::new(),
@@ -395,7 +398,7 @@ impl MacroInterpreter {
             class_data_cache: BTreeMap::new(),
             local_imports: Vec::new(),
             local_class: None,
-            vm,
+            vms,
             static_calls: Default::default(),
             primitive_shadow: None,
             record: None,
@@ -2567,10 +2570,10 @@ impl MacroInterpreter {
             }
         }
         values.truncate(params.len());
-        let mut vm = self.vm.take().unwrap_or_default();
+        let mut vm = self.vms.pop().unwrap_or_default();
         let result = vm.execute(self, chunk, values);
-        if self.vm.is_none() {
-            self.vm = Some(vm);
+        if self.vms.len() < MAX_IDLE_VMS {
+            self.vms.push(vm);
         }
         let value = result?;
         self.coerce_param(value, return_primitive, return_type, location)
@@ -8045,7 +8048,6 @@ class Probe {
             let mut registry = MacroRegistry::new();
             registry.scan_and_register(&file, &file.filename).unwrap();
             let mut interp = MacroInterpreter::new(registry);
-            interp.vm = vm.then(MacroVm::new);
             interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
             let qualified = format!("P.{name}");
             let def = interp.registry.get_macro(&qualified).unwrap().clone();
@@ -8081,7 +8083,6 @@ class Probe {
                 Default::default(),
                 Arc::new(classes),
             );
-            interp.vm = vm.then(MacroVm::new);
             interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
             let qualified = format!("P.{name}");
             let def = interp.registry.get_macro(&qualified).unwrap().clone();
@@ -8518,7 +8519,6 @@ class Probe {
         let mut registry = MacroRegistry::new();
         registry.scan_and_register(&file, &file.filename).unwrap();
         let mut interp = MacroInterpreter::new(registry);
-        interp.vm = Some(MacroVm::new());
         interp.scheduler = Some(MorselScheduler { threshold: 0 });
         let def = interp.registry.get_macro("P.counter").unwrap().clone();
         let result = interp
@@ -8584,7 +8584,6 @@ class Probe {
             let mut registry = MacroRegistry::new();
             registry.scan_and_register(&file, &file.filename).unwrap();
             let mut interp = MacroInterpreter::new(registry);
-            interp.vm = vm.then(MacroVm::new);
             interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
             let def = interp.registry.get_macro("T.distance").unwrap().clone();
             let args = || {
@@ -8699,7 +8698,6 @@ class Probe {
                 Default::default(),
                 Arc::new(classes),
             );
-            interp.vm = vm.then(MacroVm::new);
             interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
             let def = interp.registry.get_macro("W.work").unwrap().clone();
             let call = |interp: &mut MacroInterpreter| {
@@ -8766,7 +8764,6 @@ class Probe {
                 Default::default(),
                 Arc::new(classes),
             );
-            interp.vm = vm.then(MacroVm::new);
             interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
             let def = interp.registry.get_macro("H.run").unwrap().clone();
             let call = |interp: &mut MacroInterpreter| {
@@ -8867,7 +8864,6 @@ class Probe {
                 Default::default(),
                 Arc::new(classes),
             );
-            interp.vm = vm.then(MacroVm::new);
             interp.scheduler = vm.then_some(MorselScheduler { threshold: 0 });
             let def = interp
                 .registry
@@ -8934,7 +8930,6 @@ class Probe {
         let mut registry = MacroRegistry::new();
         registry.scan_and_register(&file, &file.filename).unwrap();
         let mut interp = MacroInterpreter::new(registry);
-        interp.vm = Some(MacroVm::new());
         interp.scheduler = Some(MorselScheduler { threshold: 0 });
         for _ in 0..3 {
             let map = MacroValue::map(Vec::new());
@@ -9128,7 +9123,6 @@ class Probe {
                 Default::default(),
                 Arc::new(classes),
             );
-            interp.vm = Some(MacroVm::new());
             interp.scheduler = Some(MorselScheduler { threshold: 0 });
             for _ in 0..3 {
                 assert_eq!(

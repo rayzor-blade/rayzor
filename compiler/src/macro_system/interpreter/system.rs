@@ -165,7 +165,6 @@ mod tests {
         registry.scan_and_register(&file, &file.filename).unwrap();
         let definition = registry.get_macro("Host.check").unwrap().clone();
         let mut interpreter = MacroInterpreter::new(registry);
-        interpreter.vm = Some(MacroVm::new());
         interpreter.scheduler = Some(MorselScheduler { threshold: 0 });
         for _ in 0..3 {
             assert_eq!(
