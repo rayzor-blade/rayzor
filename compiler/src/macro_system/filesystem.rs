@@ -87,19 +87,22 @@ pub(super) fn call(
             string(normalized)
         }
         "readDirectory" => {
-            let entries = std::fs::read_dir(path)
+            let mut names = std::fs::read_dir(path)
                 .map_err(fail)?
                 .map(|entry| {
                     entry
-                        .map(|entry| {
-                            MacroValue::String(Arc::from(
-                                entry.file_name().to_string_lossy().as_ref(),
-                            ))
-                        })
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
                         .map_err(fail)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            MacroValue::array(entries)
+            // The filesystem's listing order varies between machines; byte order does not.
+            names.sort_unstable();
+            MacroValue::array(
+                names
+                    .into_iter()
+                    .map(|name| MacroValue::String(Arc::from(name)))
+                    .collect(),
+            )
         }
         _ => unreachable!(),
     }))
@@ -151,4 +154,32 @@ fn stat(metadata: &std::fs::Metadata) -> MacroValue {
         .map(|(name, value)| (name.to_string(), value))
         .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_listing_is_in_file_name_byte_order() {
+        let dir =
+            std::env::temp_dir().join(format!("rayzor-read-directory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["m", "b", "10", "a", "Z", "2"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let path = MacroValue::String(Arc::from(dir.to_string_lossy().as_ref()));
+        let listing = call("readDirectory", &[path], SourceLocation::unknown())
+            .unwrap()
+            .unwrap();
+        let names: Vec<String> = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_string().unwrap().to_string())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["10", "2", "Z", "a", "b", "m", "sub"]);
+    }
 }
