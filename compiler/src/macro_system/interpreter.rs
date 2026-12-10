@@ -9194,6 +9194,52 @@ class Probe {
     }
 
     #[test]
+    fn object_fields_keep_insertion_order_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Probe { public static macro function check() {
+                var o = {zeta: 1, alpha: 2, mid: 3, b: 4, a: 5};
+                var listed = Reflect.fields(o).join(",");
+                if (listed != "zeta,alpha,mid,b,a") throw "literal " + listed;
+                Reflect.setField(o, "alpha", 9);
+                Reflect.deleteField(o, "mid");
+                Reflect.setField(o, "mid", 7);
+                Reflect.setField(o, "extra", 0);
+                listed = Reflect.fields(o).join(",");
+                if (listed != "zeta,alpha,b,a,mid,extra") throw "edited " + listed;
+                var text = Std.string(o);
+                if (text != "{zeta: 1, alpha: 9, b: 4, a: 5, mid: 7, extra: 0}") throw text;
+                return true;
+            }}"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::Bool(true),
+                    "threshold {threshold:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_literal_eval() {
         assert_eq!(eval("return 42;").unwrap(), MacroValue::Int(42));
         assert_eq!(
