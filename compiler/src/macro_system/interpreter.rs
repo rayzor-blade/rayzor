@@ -502,27 +502,37 @@ impl MacroInterpreter {
         {
             return Ok(value);
         }
-        // A property with a `get` accessor reads through it.
-        if let MacroValue::Object(object) = &base_val
-            && let Some(owner) = object
-                .read()
-                .get("__type__")
-                .and_then(MacroValue::as_string)
-                .map(str::to_string)
-            && self
-                .class_registry
-                .as_ref()
-                .is_some_and(|registry| registry.reads_through_getter(&owner, field))
-            && !self
-                .running_getters
-                .iter()
-                .any(|(running, name)| running.ptr_eq(object) && name == field)
-        {
-            self.running_getters
-                .push((object.clone(), field.to_string()));
-            let value = self.object_method(object, &format!("get_{field}"), Vec::new(), location);
-            self.running_getters.pop();
-            return value;
+        if let MacroValue::Object(object) = &base_val {
+            // One lock gives the class the object is an instance of and the field.
+            let (owner, value) = object.with(|fields| {
+                let value = if field == "length" {
+                    None
+                } else {
+                    fields.get(field).cloned()
+                };
+                (fields.get("__type__").cloned(), value)
+            });
+            // A property with a `get` accessor reads through it.
+            if let Some(owner) = owner.as_ref().and_then(MacroValue::as_string)
+                && self
+                    .class_registry
+                    .as_ref()
+                    .is_some_and(|registry| registry.reads_through_getter(owner, field))
+                && !self
+                    .running_getters
+                    .iter()
+                    .any(|(running, name)| running.ptr_eq(object) && name == field)
+            {
+                self.running_getters
+                    .push((object.clone(), field.to_string()));
+                let value =
+                    self.object_method(object, &format!("get_{field}"), Vec::new(), location);
+                self.running_getters.pop();
+                return value;
+            }
+            if let Some(value) = value {
+                return Ok(value);
+            }
         }
         self.field_access(&base_val, field, location)
     }
@@ -5969,8 +5979,8 @@ impl MacroInterpreter {
                 )
             }
             MacroValue::Object(map) => {
-                if let Some(value) = map.read().get(field) {
-                    return Ok(value.clone());
+                if let Some(value) = map.with(|fields| fields.get(field).cloned()) {
+                    return Ok(value);
                 }
                 Ok(self.bound_method(map, field).unwrap_or(MacroValue::Null))
             }
@@ -9125,6 +9135,59 @@ class Probe {
                         .call_macro_def(&def, vec![], SourceLocation::unknown())
                         .unwrap(),
                     MacroValue::Bool(true),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn field_reads_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Meter {
+                public var base:Int;
+                public var doubled(get, never):Int;
+                public function new(base:Int) { this.base = base; }
+                function get_doubled():Int { return base * 2; }
+                public function describe():String { return "meter " + base; }
+            }
+            class Probe { public static macro function check() {
+                var meter = new Meter(21);
+                if (meter.base != 21 || meter.doubled != 42) throw "instance reads";
+                meter.base = 5;
+                if (meter.doubled != 10) throw "getter follows the field";
+                var anonymous = {name: "n", kids: [1, 2], nothing: null};
+                if (anonymous.name != "n" || anonymous.kids.length != 2) throw "anonymous reads";
+                if (anonymous.nothing != null) throw "null field";
+                var holder = {meter: meter};
+                if (holder.meter.doubled != 10) throw "nested getter";
+                var read = meter.describe;
+                if (read() != "meter 5") throw "bound method";
+                return true;
+            }}"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::Bool(true),
+                    "threshold {threshold:?}"
                 );
             }
         }

@@ -132,6 +132,12 @@ impl<T> Shared<T> {
         self.cell().clone()
     }
 
+    /// Run `read` on the contents without taking a snapshot. `read` holds the
+    /// lock, so it must not run user code or touch this container.
+    pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
+        read(&self.cell())
+    }
+
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

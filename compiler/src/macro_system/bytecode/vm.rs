@@ -426,7 +426,7 @@ impl MacroVm {
                             MacroValue::Int(host.vm_string_length(text))
                         }
                         (MacroValue::Array(array), true) => {
-                            MacroValue::Int(array.read().len() as i64)
+                            MacroValue::Int(array.with(Vec::len) as i64)
                         }
                         _ => {
                             let MacroValue::String(field) = &chunk.constants[name as usize] else {
@@ -467,9 +467,7 @@ impl MacroVm {
                     let base = self.pop();
                     let value = match (&base, &index) {
                         (MacroValue::Array(array), MacroValue::Int(position)) => array
-                            .read()
-                            .get(*position as usize)
-                            .cloned()
+                            .with(|items| items.get(*position as usize).cloned())
                             .unwrap_or(MacroValue::Null),
                         _ => host.vm_index(&base, &index, location!())?,
                     };
@@ -532,7 +530,7 @@ impl MacroVm {
                             item
                         }),
                         Iter::Array { array, index } => {
-                            let item = array.read().get(*index).cloned();
+                            let item = array.with(|items| items.get(*index).cloned());
                             if item.is_some() {
                                 *index += 1;
                             }
