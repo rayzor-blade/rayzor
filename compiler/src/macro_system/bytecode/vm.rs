@@ -5,7 +5,8 @@
 //! VM calls its functions on values, so both engines share one set of rules.
 
 use super::chunk::Chunk;
-use super::insn::{Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
+use super::insn::{CELL_PLACE, Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
+use crate::macro_system::environment::VariableBinding;
 use crate::macro_system::errors::MacroError;
 use crate::macro_system::interpreter::MacroInterpreter;
 use crate::macro_system::object_fields::FieldCache;
@@ -50,6 +51,8 @@ fn profiling() -> bool {
 
 pub struct MacroVm {
     stack: Vec<MacroValue>,
+    /// The cell of each local that function literals share, by slot.
+    cells: Vec<Option<VariableBinding>>,
     iters: Vec<Iter>,
     /// Whether `Math` is the standard class where this run is, once asked.
     math_standard: Option<bool>,
@@ -67,6 +70,7 @@ impl MacroVm {
     pub fn new() -> Self {
         Self {
             stack: Vec::with_capacity(256),
+            cells: Vec::new(),
             iters: Vec::new(),
             math_standard: None,
             pending: None,
@@ -133,6 +137,13 @@ impl MacroVm {
         self.stack.pop().expect("VM stack underflow")
     }
 
+    /// The cell of the shared local in `slot`.
+    fn cell(&self, slot: u16) -> &VariableBinding {
+        self.cells[slot as usize]
+            .as_ref()
+            .expect("a shared local is boxed where it is declared")
+    }
+
     /// Run `chunk` with `args` as its parameters.
     pub(crate) fn execute(
         &mut self,
@@ -146,7 +157,12 @@ impl MacroVm {
         self.stack.extend(args);
         self.stack
             .resize(chunk.local_count as usize, MacroValue::Null);
+        self.cells.clear();
+        if chunk.has_cells {
+            self.cells.resize(chunk.local_count as usize, None);
+        }
         let result = self.run(host, chunk);
+        self.cells.clear();
         self.stack.clear();
         self.iters.clear();
         result
@@ -237,6 +253,22 @@ impl MacroVm {
                 Insn::Store(slot) => {
                     let value = self.pop();
                     let old = std::mem::replace(&mut self.stack[slot as usize], value);
+                    discard(old);
+                }
+                Insn::BoxLocal(slot) => {
+                    let value = std::mem::replace(&mut self.stack[slot as usize], MacroValue::Null);
+                    self.cells[slot as usize] = Some(Arc::new(std::sync::Mutex::new(value)));
+                }
+                Insn::LoadCell(slot) => {
+                    let value = self.cell(slot).lock().expect("variable lock").clone();
+                    self.stack.push(value);
+                }
+                Insn::StoreCell(slot) => {
+                    let value = self.pop();
+                    let old = std::mem::replace(
+                        &mut *self.cell(slot).lock().expect("variable lock"),
+                        value,
+                    );
                     discard(old);
                 }
                 Insn::Binary(op) => {
@@ -387,6 +419,11 @@ impl MacroVm {
                     if let Some(updated) = updated {
                         if place == WRITE_BACK {
                             self.pending = Some(updated);
+                        } else if place & CELL_PLACE != 0 && place != NO_PLACE {
+                            *self
+                                .cell(place & !CELL_PLACE)
+                                .lock()
+                                .expect("variable lock") = updated;
                         } else if place != NO_PLACE {
                             self.stack[place as usize] = updated;
                         }
@@ -415,6 +452,7 @@ impl MacroVm {
                             &chunk.exprs[expr as usize],
                             &chunk.scopes[scope as usize],
                             &mut self.stack,
+                            &self.cells,
                             updated,
                             location!(),
                         )?;
@@ -446,6 +484,7 @@ impl MacroVm {
                         &chunk.exprs[expr as usize],
                         scope,
                         &mut self.stack,
+                        &self.cells,
                         location!(),
                     );
                     self.note(started, || {

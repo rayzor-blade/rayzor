@@ -6,7 +6,7 @@
 //! cannot express is refused, and the function stays on the interpreter.
 
 use super::chunk::{Chunk, ScopedLocal};
-use super::insn::{Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
+use super::insn::{CELL_PLACE, Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
 use super::walk;
 use crate::macro_system::interpreter::{expr_enum_value, pattern_of_expr};
 use crate::macro_system::value::{MacroParam, MacroValue};
@@ -66,6 +66,10 @@ pub struct BytecodeCompiler {
     /// Names bound again anywhere in the function, and names changed in place.
     assigned: BTreeSet<String>,
     receivers: BTreeSet<String>,
+    /// Names a function literal names and something assigns. Their locals live
+    /// in cells the literal shares, not in stack slots.
+    boxed: BTreeSet<String>,
+    boxed_slots: BTreeSet<u16>,
     loops: Vec<LoopContext>,
     depth: i32,
     span: Span,
@@ -76,6 +80,11 @@ impl BytecodeCompiler {
         let facts = walk::facts(body);
         let mut bound = facts.declared;
         bound.extend(params.iter().map(|param| param.name.clone()));
+        let boxed = bound
+            .iter()
+            .filter(|name| facts.captured.contains(*name) && facts.assigned.contains(*name))
+            .cloned()
+            .collect();
         let mut compiler = Self {
             chunk: Chunk::new(name),
             scopes: vec![BTreeMap::new()],
@@ -83,19 +92,28 @@ impl BytecodeCompiler {
             bound,
             assigned: facts.assigned,
             receivers: facts.receivers,
+            boxed,
+            boxed_slots: BTreeSet::new(),
             loops: Vec::new(),
             depth: 0,
             span: body.span,
         };
         for param in params {
-            compiler.define(&param.name);
+            let slot = compiler.define(&param.name);
+            if compiler.is_boxed(slot) {
+                compiler.emit(Insn::BoxLocal(slot));
+            }
         }
         compiler.chunk.param_count = params.len() as u16;
         // The whole body is never handed to the interpreter: that is the
         // function staying on it.
         compiler.expr_native(body)?;
         compiler.emit(Insn::Return);
+        if compiler.next_slot >= CELL_PLACE {
+            return compiler.refuse("a function with too many locals");
+        }
         compiler.chunk.local_count = compiler.next_slot;
+        compiler.chunk.has_cells = !compiler.boxed_slots.is_empty();
         Ok(compiler.chunk)
     }
 
@@ -132,9 +150,16 @@ impl BytecodeCompiler {
         }
     }
 
+    fn is_boxed(&self, slot: u16) -> bool {
+        self.boxed_slots.contains(&slot)
+    }
+
     fn define(&mut self, name: &str) -> u16 {
         let slot = self.next_slot;
         self.next_slot += 1;
+        if self.boxed.contains(name) {
+            self.boxed_slots.insert(slot);
+        }
         self.scopes
             .last_mut()
             .expect("a scope")
@@ -319,13 +344,15 @@ impl BytecodeCompiler {
             else {
                 continue;
             };
-            if facts.retains && facts.idents.contains(name) && self.assigned.contains(name) {
+            let boxed = self.is_boxed(slot);
+            if !boxed && facts.captured.contains(name) && self.assigned.contains(name) {
                 return self.refuse(format!("a function that names `{name}`, which is assigned"));
             }
             locals.push(ScopedLocal {
                 name: name.clone(),
                 slot,
                 receiver: self.receivers.contains(name),
+                boxed,
             });
         }
         self.span = expr.span;
@@ -364,7 +391,12 @@ impl BytecodeCompiler {
             }
             ExprKind::Ident(name) => match self.resolve(name) {
                 Some(slot) => {
-                    self.emit(Insn::Load(slot));
+                    let load = if self.is_boxed(slot) {
+                        Insn::LoadCell(slot)
+                    } else {
+                        Insn::Load(slot)
+                    };
+                    self.emit(load);
                 }
                 None => return self.refuse(format!("`{name}` is not a local here")),
             },
@@ -466,7 +498,9 @@ impl BytecodeCompiler {
                     return self.refuse("optional chaining");
                 }
                 let local = match &base.kind {
-                    ExprKind::Ident(name) => self.resolve(name),
+                    ExprKind::Ident(name) => {
+                        self.resolve(name).filter(|slot| !self.is_boxed(*slot))
+                    }
                     _ => None,
                 };
                 if local.is_none() {
@@ -574,6 +608,9 @@ impl BytecodeCompiler {
             self.emit(Insn::Dup);
         }
         self.emit(Insn::Store(slot));
+        if self.is_boxed(slot) {
+            self.emit(Insn::BoxLocal(slot));
+        }
         Ok(())
     }
 
@@ -603,6 +640,9 @@ impl BytecodeCompiler {
             && let ExprKind::Ident(local) = &base.kind
             && let Some(slot) = self.resolve(local)
         {
+            if self.is_boxed(slot) {
+                return self.refuse("a field of a local that a function literal shares");
+            }
             return self.assign_field(slot, left, field, op, right, wanted);
         }
         let ExprKind::Ident(name) = &left.kind else {
@@ -613,14 +653,23 @@ impl BytecodeCompiler {
         };
         self.value(right)?;
         self.span = left.span;
+        let boxed = self.is_boxed(slot);
         if *op != AssignOp::Assign {
-            self.emit(Insn::Load(slot));
+            self.emit(if boxed {
+                Insn::LoadCell(slot)
+            } else {
+                Insn::Load(slot)
+            });
             self.emit(Insn::Compound(compound_operator(op)));
         }
         if wanted {
             self.emit(Insn::Dup);
         }
-        self.emit(Insn::Store(slot));
+        self.emit(if boxed {
+            Insn::StoreCell(slot)
+        } else {
+            Insn::Store(slot)
+        });
         Ok(())
     }
 
@@ -663,6 +712,11 @@ impl BytecodeCompiler {
         let Some(slot) = self.resolve(name) else {
             return self.refuse(format!("increment of `{name}`, which is not a local"));
         };
+        if self.is_boxed(slot) {
+            return self.refuse(format!(
+                "increment of `{name}`, which a function literal shares"
+            ));
+        }
         self.span = target.span;
         self.emit(Insn::IncDec {
             slot,
@@ -772,6 +826,11 @@ impl BytecodeCompiler {
                     }
                 }
                 owned.push(own);
+            }
+            if let Some(name) = all.iter().find(|name| self.boxed.contains(*name)) {
+                return self.refuse(format!(
+                    "a pattern variable `{name}` that a function literal shares"
+                ));
             }
             let slots: Vec<(String, u16)> = all
                 .iter()
@@ -951,6 +1010,11 @@ impl BytecodeCompiler {
         if key_var.is_some() {
             return self.refuse("a loop over keys and values");
         }
+        if self.boxed.contains(var) {
+            return self.refuse(format!(
+                "a loop variable `{var}` that a function literal shares"
+            ));
+        }
         self.expr(iter)?;
         self.emit(Insn::IterStart);
         self.scopes.push(BTreeMap::new());
@@ -1016,7 +1080,11 @@ impl BytecodeCompiler {
                     let element =
                         matches!(base.kind, ExprKind::Field { .. } | ExprKind::Index { .. });
                     let place = match &base.kind {
-                        ExprKind::Ident(name) => self.resolve(name).unwrap_or(NO_PLACE),
+                        ExprKind::Ident(name) => match self.resolve(name) {
+                            Some(slot) if self.is_boxed(slot) => slot | CELL_PLACE,
+                            Some(slot) => slot,
+                            None => NO_PLACE,
+                        },
                         _ if element => WRITE_BACK,
                         _ => NO_PLACE,
                     };

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::macro_system::bytecode::Iter;
+use crate::macro_system::environment::VariableBinding;
 
 impl MacroInterpreter {
     /// `receiver.method(args)`. An abstract method that reassigns `this` also
@@ -72,11 +73,14 @@ impl MacroInterpreter {
         expr: &Expr,
         scope: &crate::macro_system::bytecode::Scope,
         stack: &mut [MacroValue],
+        cells: &[Option<VariableBinding>],
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         if scope.retains
             && let Some(local) = scope.locals.iter().find(|local| {
-                local.receiver && matches!(stack[local.slot as usize], MacroValue::Abstract(..))
+                local.receiver
+                    && !local.boxed
+                    && matches!(stack[local.slot as usize], MacroValue::Abstract(..))
             })
         {
             return Err(MacroError::RuntimeError {
@@ -88,11 +92,17 @@ impl MacroInterpreter {
             });
         }
         for local in &scope.locals {
-            self.env
-                .define(&local.name, stack[local.slot as usize].clone());
+            if local.boxed {
+                if let Some(cell) = &cells[local.slot as usize] {
+                    self.env.define_binding(&local.name, Arc::clone(cell));
+                }
+            } else {
+                self.env
+                    .define(&local.name, stack[local.slot as usize].clone());
+            }
         }
         let result = self.eval_expr(expr)?;
-        for local in &scope.locals {
+        for local in scope.locals.iter().filter(|local| !local.boxed) {
             if let Some(value) = self.env.get(&local.name) {
                 stack[local.slot as usize] = value;
             }
@@ -173,12 +183,13 @@ impl MacroInterpreter {
         expr: &Expr,
         scope: &crate::macro_system::bytecode::Scope,
         stack: &mut [MacroValue],
+        cells: &[Option<VariableBinding>],
         updated: MacroValue,
         location: SourceLocation,
     ) -> Result<(), MacroError> {
         self.env
             .define(crate::macro_system::bytecode::UPDATED, updated);
-        self.vm_eval_scoped(expr, scope, stack, location)
+        self.vm_eval_scoped(expr, scope, stack, cells, location)
             .map(|_| ())
     }
 

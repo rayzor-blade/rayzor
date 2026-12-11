@@ -8537,7 +8537,7 @@ class Probe {
     }
 
     #[test]
-    fn bytecode_leaves_a_closure_over_an_assigned_local_to_the_interpreter() {
+    fn bytecode_shares_an_assigned_local_with_its_closure() {
         let source = r#"class P {
             public static macro function counter(n:Int):Int {
                 var count = 0;
@@ -8556,7 +8556,7 @@ class Probe {
             .call_macro_def(&def, vec![MacroValue::Int(10)], SourceLocation::unknown())
             .unwrap();
         assert_eq!(result, MacroValue::Int(12));
-        assert!(!interp.is_compiled("P.counter"));
+        assert!(interp.is_compiled("P.counter"));
     }
 
     #[test]
@@ -9410,6 +9410,99 @@ class Probe {
                     "threshold {threshold:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn function_literals_share_assigned_locals_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Probe {
+                static function each(items:Array<Int>, visit:Int->Void):Void {
+                    for (item in items) visit(item);
+                }
+                static function counted(start:Int):Int {
+                    var bump = function() { start++; return start; };
+                    bump();
+                    return bump() * 100 + start;
+                }
+                public static macro function check() {
+                    var seen = [];
+                    var found = false;
+                    each([1, 2, 3], function(x) { if (x == 2) found = true; });
+                    seen.push(found);
+                    var count = 0;
+                    var inc = function() { count++; };
+                    inc();
+                    inc();
+                    seen.push(count);
+                    count = 10;
+                    inc();
+                    seen.push(count);
+                    var total = 0;
+                    each([1, 2, 3], function(x) { total += x; });
+                    total *= 2;
+                    seen.push(total);
+                    var run = null;
+                    run = function(n:Int):Int { return n <= 1 ? 1 : n * run(n - 1); };
+                    seen.push(run(5));
+                    var fs = [];
+                    for (i in 0...3) {
+                        var n = i * 10;
+                        fs.push(function() { n++; return n; });
+                    }
+                    seen.push(fs[0]());
+                    seen.push(fs[1]());
+                    seen.push(fs[2]());
+                    seen.push(fs[0]());
+                    seen.push(counted(5));
+                    var obj = {a: 1};
+                    var swap = function(o) { obj = o; };
+                    obj.a = 5;
+                    swap({a: 7});
+                    obj.a += 1;
+                    seen.push(obj.a);
+                    var list = [];
+                    var reset = function() { list = []; };
+                    list.push(1);
+                    list.push(2);
+                    seen.push(list.length);
+                    reset();
+                    list.push(9);
+                    seen.push(list.length);
+                    return seen.join(",");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::String(Arc::from("true,2,11,12,120,1,11,21,2,707,8,2,1")),
+                    "threshold {threshold:?}"
+                );
+            }
+            assert_eq!(
+                interp.is_compiled("Probe.check"),
+                threshold.is_some(),
+                "the VM should take a body whose function literals share assigned locals"
+            );
         }
     }
 

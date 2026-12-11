@@ -26,6 +26,8 @@ pub struct Facts {
     pub receivers: BTreeSet<String>,
     /// A function literal, which keeps the variables it names after it is built.
     pub retains: bool,
+    /// Every identifier named inside a function literal.
+    pub captured: BTreeSet<String>,
     /// How many reifications enclose the syntax being read. Inside one, `this`,
     /// `break`, function literals and assignments are the syntax being built.
     quote: u32,
@@ -106,6 +108,18 @@ fn pattern_facts(pattern: &Pattern, facts: &mut Facts) {
             pattern_facts(pattern, facts);
         }
     }
+}
+
+/// Reads the syntax of a function literal, and records the identifiers it names
+/// as captured.
+fn inside_literal(facts: &mut Facts, read: impl FnOnce(&mut Facts)) {
+    let outer = std::mem::take(&mut facts.idents);
+    read(facts);
+    let named = std::mem::replace(&mut facts.idents, outer);
+    if facts.quote == 0 {
+        facts.captured.extend(named.iter().cloned());
+    }
+    facts.idents.extend(named);
 }
 
 fn block_facts(items: &[BlockElement], facts: &mut Facts) {
@@ -190,7 +204,7 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             facts
                 .declared
                 .extend(params.iter().map(|param| param.name.clone()));
-            expr_facts(expr, facts);
+            inside_literal(facts, |facts| expr_facts(expr, facts));
         }
         Call { expr, args } => {
             if let Field { expr: base, .. } = &expr.kind
@@ -266,14 +280,16 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             facts
                 .declared
                 .extend(function.params.iter().map(|param| param.name.clone()));
-            for param in &function.params {
-                if let Some(default) = &param.default_value {
-                    expr_facts(default, facts);
+            inside_literal(facts, |facts| {
+                for param in &function.params {
+                    if let Some(default) = &param.default_value {
+                        expr_facts(default, facts);
+                    }
                 }
-            }
-            if let Some(body) = &function.body {
-                expr_facts(body, facts);
-            }
+                if let Some(body) = &function.body {
+                    expr_facts(body, facts);
+                }
+            });
         }
         If {
             cond,

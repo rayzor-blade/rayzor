@@ -14,6 +14,8 @@ pub struct ScopedLocal {
     pub slot: u16,
     /// A method is called on it somewhere in the function.
     pub receiver: bool,
+    /// Its value is in a cell that function literals share, not in the slot.
+    pub boxed: bool,
 }
 
 /// The locals one `EvalScoped` copies in and out.
@@ -44,6 +46,8 @@ pub struct Chunk {
     /// Parameters occupy the first slots.
     pub param_count: u16,
     pub local_count: u16,
+    /// Some locals are in cells.
+    pub has_cells: bool,
     /// Where each instruction is, for the file the chunk first ran in.
     pub(crate) locations: OnceLock<(Option<String>, Vec<SourceLocation>)>,
 }
@@ -63,6 +67,7 @@ impl Chunk {
             scopes: Vec::new(),
             param_count: 0,
             local_count: 0,
+            has_cells: false,
             locations: OnceLock::new(),
         }
     }

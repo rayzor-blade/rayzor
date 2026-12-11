@@ -12,6 +12,11 @@ pub const NO_PLACE: u16 = u16::MAX;
 /// `WriteBack` stores the receiver the method returns.
 pub const WRITE_BACK: u16 = u16::MAX - 1;
 
+/// Set on the `place` of a method call whose receiver is a shared local: the
+/// rest of the value is the local's slot, and the receiver the method returns
+/// goes to its cell. Locals are below it.
+pub const CELL_PLACE: u16 = 0x4000;
+
 /// A method the VM runs itself when the receiver has the type that has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fast {
@@ -45,6 +50,13 @@ pub enum Insn {
     Load(u16),
     /// Pop into local `slot`.
     Store(u16),
+    /// Move local `slot`, which holds a fresh value, into a new cell that
+    /// function literals can share. The slot holds nothing afterwards.
+    BoxLocal(u16),
+    /// Push the value in the cell of local `slot`.
+    LoadCell(u16),
+    /// Pop into the cell of local `slot`.
+    StoreCell(u16),
     /// Pop right and left, push `left op right`.
     Binary(BinaryOp),
     /// `current op= right` on `[right, current]`.
@@ -164,12 +176,14 @@ impl Insn {
             | Int(_)
             | Dup
             | Load(_)
+            | LoadCell(_)
             | GetLocalField { .. }
             | IncDec { .. }
             | EvalHost(_)
             | EvalScoped { .. } => 1,
             Pop
             | Store(_)
+            | StoreCell(_)
             | Binary(_)
             | Compound(_)
             | JumpIfFalse(_)
@@ -179,6 +193,7 @@ impl Insn {
             | IterStart
             | Math { .. } => -1,
             Unary(_)
+            | BoxLocal(_)
             | Jump(_)
             | AndShort(_)
             | OrShort(_)
