@@ -595,8 +595,18 @@ impl BytecodeCompiler {
     }
 
     fn assign(&mut self, left: &Expr, op: &AssignOp, right: &Expr, wanted: bool) -> Compiled {
+        if let ExprKind::Field {
+            expr: base,
+            field,
+            is_optional: false,
+        } = &left.kind
+            && let ExprKind::Ident(local) = &base.kind
+            && let Some(slot) = self.resolve(local)
+        {
+            return self.assign_field(slot, left, field, op, right, wanted);
+        }
         let ExprKind::Ident(name) = &left.kind else {
-            return self.refuse("assignment to something other than a local");
+            return self.refuse("assignment to something other than a local or a field of one");
         };
         let Some(slot) = self.resolve(name) else {
             return self.refuse(format!("assignment to `{name}`, which is not a local"));
@@ -604,27 +614,45 @@ impl BytecodeCompiler {
         self.value(right)?;
         self.span = left.span;
         if *op != AssignOp::Assign {
-            let binary = match op {
-                AssignOp::AddAssign => BinaryOp::Add,
-                AssignOp::SubAssign => BinaryOp::Sub,
-                AssignOp::MulAssign => BinaryOp::Mul,
-                AssignOp::DivAssign => BinaryOp::Div,
-                AssignOp::ModAssign => BinaryOp::Mod,
-                AssignOp::AndAssign => BinaryOp::BitAnd,
-                AssignOp::OrAssign => BinaryOp::BitOr,
-                AssignOp::XorAssign => BinaryOp::BitXor,
-                AssignOp::ShlAssign => BinaryOp::Shl,
-                AssignOp::ShrAssign => BinaryOp::Shr,
-                AssignOp::UshrAssign => BinaryOp::Ushr,
-                AssignOp::Assign => unreachable!(),
-            };
             self.emit(Insn::Load(slot));
-            self.emit(Insn::Compound(binary));
+            self.emit(Insn::Compound(compound_operator(op)));
         }
         if wanted {
             self.emit(Insn::Dup);
         }
         self.emit(Insn::Store(slot));
+        Ok(())
+    }
+
+    /// `local.field = right`, or `local.field op= right`, where the field is
+    /// read and written through the same name.
+    fn assign_field(
+        &mut self,
+        slot: u16,
+        left: &Expr,
+        field: &str,
+        op: &AssignOp,
+        right: &Expr,
+        wanted: bool,
+    ) -> Compiled {
+        self.value(right)?;
+        self.span = left.span;
+        let name = self.chunk.string(field);
+        if *op != AssignOp::Assign {
+            let cache = self.chunk.field_cache();
+            self.emit(Insn::GetLocalField {
+                slot,
+                name,
+                length: field == "length",
+                cache,
+            });
+            self.emit(Insn::Compound(compound_operator(op)));
+        }
+        if wanted {
+            self.emit(Insn::Dup);
+        }
+        let cache = self.chunk.field_cache();
+        self.emit(Insn::SetLocalField { slot, name, cache });
         Ok(())
     }
 
@@ -1043,5 +1071,23 @@ impl BytecodeCompiler {
             }
         }
         Ok(())
+    }
+}
+
+/// The operator a compound assignment applies.
+fn compound_operator(op: &AssignOp) -> BinaryOp {
+    match op {
+        AssignOp::AddAssign => BinaryOp::Add,
+        AssignOp::SubAssign => BinaryOp::Sub,
+        AssignOp::MulAssign => BinaryOp::Mul,
+        AssignOp::DivAssign => BinaryOp::Div,
+        AssignOp::ModAssign => BinaryOp::Mod,
+        AssignOp::AndAssign => BinaryOp::BitAnd,
+        AssignOp::OrAssign => BinaryOp::BitOr,
+        AssignOp::XorAssign => BinaryOp::BitXor,
+        AssignOp::ShlAssign => BinaryOp::Shl,
+        AssignOp::ShrAssign => BinaryOp::Shr,
+        AssignOp::UshrAssign => BinaryOp::Ushr,
+        AssignOp::Assign => unreachable!("a plain assignment applies no operator"),
     }
 }

@@ -275,6 +275,35 @@ impl ObjectFields {
         Some(&self.slots[position])
     }
 
+    /// `set`, going through `cache` for a shared shape: a hit replaces the slot,
+    /// and a miss looks the name up and fills the cache. A name that is not
+    /// there is added and leaves the cache alone.
+    #[inline]
+    pub fn set_cached(
+        &mut self,
+        name: &str,
+        value: MacroValue,
+        cache: &FieldCache,
+    ) -> Option<MacroValue> {
+        let id = self.shape.id;
+        let entry = cache.0.load(Ordering::Relaxed);
+        if id != 0
+            && entry >> 32 == u64::from(id)
+            && let Some(slot) = self.slots.get_mut(entry as u32 as usize)
+        {
+            return Some(std::mem::replace(slot, value));
+        }
+        let Some(position) = self.shape.position(name) else {
+            return self.set(name, value);
+        };
+        if id != 0 {
+            cache
+                .0
+                .store(FieldCache::pack(id, position), Ordering::Relaxed);
+        }
+        Some(std::mem::replace(&mut self.slots[position], value))
+    }
+
     pub fn get_mut(&mut self, name: &str) -> Option<&mut MacroValue> {
         let position = self.shape.position(name)?;
         Some(&mut self.slots[position])
@@ -600,6 +629,45 @@ mod tests {
             assert_eq!(forward.get_cached("x", &site), Some(&MacroValue::Int(0)));
             assert_eq!(backward.get_cached("x", &site), Some(&MacroValue::Int(1)));
         }
+    }
+
+    #[test]
+    fn a_write_through_a_cache_replaces_the_slot_and_adds_a_missing_field() {
+        let site = FieldCache::default();
+        let mut first = built(&names(4));
+        let mut second = built(&names(4));
+        assert_eq!(
+            first.set_cached("field2", MacroValue::Int(20), &site),
+            Some(MacroValue::Int(2))
+        );
+        assert_eq!(
+            second.set_cached("field2", MacroValue::Int(30), &site),
+            Some(MacroValue::Int(2))
+        );
+        assert_eq!(first.get("field2"), Some(&MacroValue::Int(20)));
+        assert_eq!(second.get("field2"), Some(&MacroValue::Int(30)));
+        assert_eq!(
+            first.set_cached("extra", MacroValue::Int(7), &FieldCache::default()),
+            None
+        );
+        assert_eq!(first.len(), 5);
+        assert_eq!(first.keys().last().map(String::as_str), Some("extra"));
+        let backward = built(&["field3".to_string(), "field2".to_string()]);
+        let mut other = backward.clone();
+        assert_eq!(
+            other.set_cached("field2", MacroValue::Int(9), &site),
+            Some(MacroValue::Int(1))
+        );
+        assert_eq!(other.get("field3"), Some(&MacroValue::Int(0)));
+        let mut wide = built(&names(SHAPE_LIMIT + 4));
+        let last = name(SHAPE_LIMIT + 3);
+        let wide_site = FieldCache::default();
+        assert!(
+            wide.set_cached(&last, MacroValue::Int(-1), &wide_site)
+                .is_some()
+        );
+        assert_eq!(wide_site.0.load(Ordering::Relaxed), 0);
+        assert_eq!(wide.get(&last), Some(&MacroValue::Int(-1)));
     }
 
     #[test]

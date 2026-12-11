@@ -92,6 +92,12 @@ pub enum Insn {
         length: bool,
         cache: u16,
     },
+    /// Pop a value into the field `name` of local `slot`.
+    SetLocalField {
+        slot: u16,
+        name: u16,
+        cache: u16,
+    },
     /// `local.name` for a local `slot`, read without copying the local.
     GetLocalField {
         slot: u16,
@@ -167,6 +173,7 @@ impl Insn {
             | Binary(_)
             | Compound(_)
             | JumpIfFalse(_)
+            | SetLocalField { .. }
             | Return
             | GetIndex
             | IterStart

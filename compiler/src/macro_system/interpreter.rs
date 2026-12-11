@@ -8875,6 +8875,12 @@ class Probe {
                 while (i < n) { total += o.f11 + o.f8 + o.f5 + o.f2; i++; }
                 return total;
             }
+            public static macro function field_writes(n:Int):Int {
+                var o = {a: 0, b: 0};
+                var i = 0;
+                while (i < n) { o.a = i; o.b += 1; i++; }
+                return o.a + o.b;
+            }
             public static macro function instance_reads(n:Int):Int {
                 var p = new P(1, 2);
                 var total = 0;
@@ -8935,6 +8941,7 @@ class Probe {
             "creates",
             "instance_reads",
             "wide_reads",
+            "field_writes",
         ] {
             if pick.as_deref().is_some_and(|pick| pick != name) {
                 continue;
@@ -9338,6 +9345,72 @@ class Probe {
             panic!("a string, got {:?}", results[0]);
         };
         assert!(text.starts_with("5,3,") && text.ends_with(",3"), "{text}");
+    }
+
+    #[test]
+    fn field_assignments_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Counter {
+                public var n:Int;
+                public var label:String;
+                public function new() { n = 0; label = "c"; }
+            }
+            class Probe { public static macro function check() {
+                var o = {a: 1, b: 2};
+                o.a = 10;
+                o.c = 3;
+                o.b += 5;
+                o.a *= 2;
+                var seen = [];
+                seen.push(o.a);
+                seen.push(o.b);
+                seen.push(o.c);
+                var chain = (o.d = 4);
+                seen.push(chain);
+                var counter = new Counter();
+                counter.n = 5;
+                counter.n += 2;
+                counter.label += "!";
+                seen.push(counter.n);
+                seen.push(counter.label);
+                var alias = o;
+                alias.a = 99;
+                seen.push(o.a);
+                var objs:Array<Dynamic> = [{x: 1}, {y: 0, x: 2}, new Counter(), {x: 3}];
+                for (item in objs) { item.x = 7; }
+                for (item in objs) seen.push(item.x);
+                Reflect.deleteField(o, "a");
+                o.a = 5;
+                seen.push(Reflect.fields(o).join("|"));
+                return seen.join(",");
+            }}"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::String(Arc::from("20,7,3,4,7,c!,99,7,7,7,7,b|c|d|a")),
+                    "threshold {threshold:?}"
+                );
+            }
+        }
     }
 
     #[test]

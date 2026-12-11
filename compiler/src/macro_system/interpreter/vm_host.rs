@@ -182,6 +182,29 @@ impl MacroInterpreter {
             .map(|_| ())
     }
 
+    /// `base.field = value` for a local that holds anything but an object: a
+    /// reified expression yields a new value, which replaces the local and
+    /// every alias of the old one.
+    pub(crate) fn vm_set_field(
+        &mut self,
+        base: &mut MacroValue,
+        field: &str,
+        value: MacroValue,
+        location: SourceLocation,
+    ) -> Result<(), MacroError> {
+        let old = base.clone();
+        let mut new = old.clone();
+        if !new.set_field(field, value) {
+            return Err(MacroError::TypeError {
+                message: format!("cannot assign field '{field}' on {}", old.type_name()),
+                location,
+            });
+        }
+        self.replace_references(&old, &new);
+        *base = new;
+        Ok(())
+    }
+
     pub(crate) fn vm_index(
         &mut self,
         base: &MacroValue,

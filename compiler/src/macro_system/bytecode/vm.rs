@@ -8,6 +8,7 @@ use super::chunk::Chunk;
 use super::insn::{Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
 use crate::macro_system::errors::MacroError;
 use crate::macro_system::interpreter::MacroInterpreter;
+use crate::macro_system::object_fields::FieldCache;
 use crate::macro_system::value::{MacroValue, ObjectFields, Shared};
 use parser::BinaryOp;
 use std::cmp::Ordering;
@@ -479,6 +480,23 @@ impl MacroVm {
                     let value = field!(&self.stack[slot as usize], name, length, cache);
                     self.stack.push(value);
                 }
+                Insn::SetLocalField { slot, name, cache } => {
+                    let value = self.pop();
+                    let MacroValue::String(field) = &chunk.constants[name as usize] else {
+                        unreachable!("a field name is a string constant")
+                    };
+                    let cache = &chunk.field_caches[cache as usize];
+                    if let Some(value) =
+                        write_object_field(&self.stack[slot as usize], field, value, cache)
+                    {
+                        host.vm_set_field(
+                            &mut self.stack[slot as usize],
+                            field,
+                            value,
+                            location!(),
+                        )?;
+                    }
+                }
                 Insn::Math { func, callee } => {
                     let right = self.pop();
                     let left = self.pop();
@@ -601,6 +619,25 @@ fn number(value: &MacroValue) -> Option<f64> {
         MacroValue::Float(number) => Some(*number),
         _ => None,
     }
+}
+
+/// Writes `value` to the field `field` of `base`, which is an object, and
+/// gives `value` back when it is not.
+#[inline(never)]
+fn write_object_field(
+    base: &MacroValue,
+    field: &str,
+    value: MacroValue,
+    cache: &FieldCache,
+) -> Option<MacroValue> {
+    let MacroValue::Object(object) = base else {
+        return Some(value);
+    };
+    let old = object.write(|fields| fields.set_cached(field, value, cache));
+    if let Some(old) = old {
+        discard(old);
+    }
+    None
 }
 
 /// Drops `value`, which needs no destructor when it owns nothing.
