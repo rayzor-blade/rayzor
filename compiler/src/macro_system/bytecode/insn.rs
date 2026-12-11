@@ -85,10 +85,12 @@ pub enum Insn {
     },
     /// Push the value of `exprs[i]`, evaluated by the interpreter.
     EvalHost(u16),
-    /// `base.name`; `length` marks a field named `length`.
+    /// `base.name`; `length` marks a field named `length`, and `cache` is the
+    /// site's entry in the chunk's field caches.
     GetField {
         name: u16,
         length: bool,
+        cache: u16,
     },
     /// `Math.f(a, b)`, or the call `exprs[callee]` where `Math` is not the standard one.
     Math {

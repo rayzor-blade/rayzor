@@ -14,6 +14,7 @@ use super::bytecode::{BytecodeCompiler, MacroVm};
 use super::class_registry::{ClassRegistry, MethodInfo};
 use super::environment::Environment;
 use super::errors::MacroError;
+use super::object_fields::FieldCache;
 use super::registry::MacroRegistry;
 use super::reification::ReificationEngine;
 use super::value::{MacroFunction, MacroParam, MacroValue, ObjectFields, Primitive, Shared};
@@ -497,6 +498,28 @@ impl MacroInterpreter {
         field: &str,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
+        self.read_field(base_val, field, None, location)
+    }
+
+    /// `field_of_value` for a compiled read site, which finds the field of an
+    /// object through its cache.
+    pub(crate) fn field_of_cached(
+        &mut self,
+        base_val: MacroValue,
+        field: &str,
+        cache: &FieldCache,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        self.read_field(base_val, field, Some(cache), location)
+    }
+
+    fn read_field(
+        &mut self,
+        base_val: MacroValue,
+        field: &str,
+        cache: Option<&FieldCache>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
         if let MacroValue::Class(name) = &base_val
             && let Some(value) = self.read_class_static(Some(name), field)?
         {
@@ -508,7 +531,11 @@ impl MacroInterpreter {
                 let value = if field == "length" {
                     None
                 } else {
-                    fields.get(field).cloned()
+                    match cache {
+                        Some(cache) => fields.get_cached(field, cache),
+                        None => fields.get(field),
+                    }
+                    .cloned()
                 };
                 (fields.class_of().cloned(), value)
             });
@@ -9186,6 +9213,71 @@ class Probe {
                         .call_macro_def(&def, vec![], SourceLocation::unknown())
                         .unwrap(),
                     MacroValue::Bool(true),
+                    "threshold {threshold:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_read_site_follows_objects_of_every_shape_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Plain {
+                public var x:Int;
+                public var y:Int;
+                public function new(x:Int, y:Int) { this.x = x; this.y = y; }
+            }
+            class Lazy {
+                public var x:Int;
+                public var twice(get, never):Int;
+                public function new(x:Int) { this.x = x; }
+                function get_twice():Int { return x * 2; }
+            }
+            class Probe {
+                static function readX(o:Dynamic):Dynamic { return o.x; }
+                static function readTwice(o:Dynamic):Dynamic { return o.twice; }
+                public static macro function check() {
+                    var seen = [];
+                    var things:Array<Dynamic> = [{x: 1}, {y: 0, x: 2}, {x: 3, y: 0},
+                        new Plain(4, 0), new Lazy(5), {a: 1, b: 2, c: 3, x: 6}];
+                    for (round in 0...3) for (thing in things) seen.push(readX(thing));
+                    var moved = {p: 1, x: 2, q: 3};
+                    seen.push(readX(moved));
+                    Reflect.deleteField(moved, "p");
+                    seen.push(readX(moved));
+                    Reflect.setField(moved, "p", 9);
+                    Reflect.setField(moved, "x", 7);
+                    seen.push(readX(moved));
+                    seen.push(readTwice(new Lazy(8)));
+                    seen.push(readTwice(new Lazy(9)));
+                    return seen.join(",");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::String(Arc::from(
+                        "1,2,3,4,5,6,1,2,3,4,5,6,1,2,3,4,5,6,2,2,7,16,18"
+                    )),
                     "threshold {threshold:?}"
                 );
             }

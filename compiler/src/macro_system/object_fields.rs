@@ -12,7 +12,7 @@
 use super::value::MacroValue;
 use rustc_hash::FxHashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 
 /// A shape with more names than this finds them through an index.
@@ -23,7 +23,10 @@ const SHAPE_LIMIT: usize = 32;
 const SHAPE_BUDGET: usize = 100_000;
 
 static SHAPES: AtomicUsize = AtomicUsize::new(0);
-static ROOT: LazyLock<Arc<Shape>> = LazyLock::new(|| Arc::new(Shape::new(Vec::new(), true)));
+/// The id of the empty shape. Ids of the shapes made after it follow, and a
+/// shape of one object has none.
+const ROOT_ID: u32 = 1;
+static ROOT: LazyLock<Arc<Shape>> = LazyLock::new(|| Arc::new(Shape::new(Vec::new(), ROOT_ID)));
 
 /// The ordered field names of a group of objects.
 pub struct Shape {
@@ -37,19 +40,19 @@ pub struct Shape {
     first: OnceLock<(String, Arc<Shape>)>,
     /// The shapes for the other names. Empty for a shape of one object.
     transitions: RwLock<FxHashMap<String, Arc<Shape>>>,
-    /// Whether the shape is shared and so never changes.
-    shared: bool,
+    /// Names a shared shape, which never changes; zero for a shape of one object.
+    id: u32,
 }
 
 impl Shape {
-    fn new(names: Vec<String>, shared: bool) -> Self {
+    fn new(names: Vec<String>, id: u32) -> Self {
         let mut shape = Self {
             names,
             index: None,
             type_slot: None,
             first: OnceLock::new(),
             transitions: RwLock::new(FxHashMap::default()),
-            shared,
+            id,
         };
         shape.reindex();
         shape
@@ -98,7 +101,7 @@ impl Shape {
         for name in names {
             match shape.child(name) {
                 Some(child) => shape = child,
-                None => return Arc::new(Self::new(names.to_vec(), false)),
+                None => return Arc::new(Self::new(names.to_vec(), 0)),
             }
         }
         shape
@@ -122,7 +125,7 @@ impl Shape {
     /// The shared shape with `name` added last, or none when this shape is not
     /// shared, is full, or the process holds as many shapes as it keeps.
     fn child(&self, name: &str) -> Option<Arc<Shape>> {
-        if !self.shared || self.names.len() >= SHAPE_LIMIT {
+        if self.id == 0 || self.names.len() >= SHAPE_LIMIT {
             return None;
         }
         if let Some((first, child)) = self.first.get()
@@ -151,14 +154,15 @@ impl Shape {
         if let Some(child) = transitions.get(name) {
             return Some(Arc::clone(child));
         }
-        if SHAPES.fetch_add(1, Ordering::Relaxed) >= SHAPE_BUDGET {
+        let made = SHAPES.fetch_add(1, Ordering::Relaxed);
+        if made >= SHAPE_BUDGET {
             SHAPES.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
         let mut names = Vec::with_capacity(self.names.len() + 1);
         names.extend(self.names.iter().cloned());
         names.push(name.to_string());
-        let child = Arc::new(Self::new(names, true));
+        let child = Arc::new(Self::new(names, ROOT_ID + 1 + made as u32));
         // The write lock makes this the only place a first name is chosen.
         if self
             .first
@@ -174,13 +178,37 @@ impl Shape {
 impl Clone for Shape {
     /// A copy of the names that belongs to one object.
     fn clone(&self) -> Self {
-        Self::new(self.names.clone(), false)
+        Self::new(self.names.clone(), 0)
     }
 }
 
 impl fmt::Debug for Shape {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(&self.names).finish()
+    }
+}
+
+/// Where one read site found its field last: the shape and the slot. A site
+/// reads one name. A shared shape never changes, so a later object of that
+/// shape has the field at that slot. Zero is empty.
+#[derive(Default)]
+pub struct FieldCache(AtomicU64);
+
+impl FieldCache {
+    fn pack(shape: u32, slot: usize) -> u64 {
+        (u64::from(shape) << 32) | slot as u64
+    }
+}
+
+impl Clone for FieldCache {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl fmt::Debug for FieldCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FieldCache")
     }
 }
 
@@ -229,6 +257,24 @@ impl ObjectFields {
             .map(|position| &self.slots[position])
     }
 
+    /// `get`, going through `cache` for a shared shape: a hit is an index, and a
+    /// miss looks the name up and fills the cache.
+    #[inline]
+    pub fn get_cached(&self, name: &str, cache: &FieldCache) -> Option<&MacroValue> {
+        let id = self.shape.id;
+        let entry = cache.0.load(Ordering::Relaxed);
+        if id != 0 && entry >> 32 == u64::from(id) {
+            return self.slots.get(entry as u32 as usize);
+        }
+        let position = self.shape.position(name)?;
+        if id != 0 {
+            cache
+                .0
+                .store(FieldCache::pack(id, position), Ordering::Relaxed);
+        }
+        Some(&self.slots[position])
+    }
+
     pub fn get_mut(&mut self, name: &str) -> Option<&mut MacroValue> {
         let position = self.shape.position(name)?;
         Some(&mut self.slots[position])
@@ -245,7 +291,7 @@ impl ObjectFields {
 
     /// Makes the shape one this object alone changes.
     fn own_shape(&mut self) {
-        let owned = !self.shape.shared && Arc::get_mut(&mut self.shape).is_some();
+        let owned = self.shape.id == 0 && Arc::get_mut(&mut self.shape).is_some();
         if !owned {
             self.shape = Arc::new(Shape::clone(&self.shape));
         }
@@ -517,6 +563,84 @@ mod tests {
         longer.insert("more".to_string(), MacroValue::Null);
         assert!(!longer.same_shape(&by_insertion));
         assert_eq!(by_insertion.len(), 5);
+    }
+
+    #[test]
+    fn a_cache_reads_the_slot_for_every_object_of_its_shape() {
+        let cache = FieldCache::default();
+        let first = built(&names(4));
+        assert_eq!(
+            first.get_cached("field2", &cache),
+            Some(&MacroValue::Int(2))
+        );
+        let mut second = built(&names(4));
+        second.set("field2", MacroValue::Int(20));
+        assert_eq!(
+            second.get_cached("field2", &cache),
+            Some(&MacroValue::Int(20))
+        );
+        let other = built(&names(6));
+        assert_eq!(
+            other.get_cached("field2", &cache),
+            Some(&MacroValue::Int(2))
+        );
+        assert_eq!(
+            other.get_cached("field5", &FieldCache::default()),
+            Some(&MacroValue::Int(5))
+        );
+        assert_eq!(
+            first.get_cached("field2", &cache),
+            Some(&MacroValue::Int(2))
+        );
+        assert_eq!(first.get_cached("missing", &FieldCache::default()), None);
+        let forward = built(&["x".to_string(), "y".to_string()]);
+        let backward = built(&["y".to_string(), "x".to_string()]);
+        let site = FieldCache::default();
+        for _ in 0..2 {
+            assert_eq!(forward.get_cached("x", &site), Some(&MacroValue::Int(0)));
+            assert_eq!(backward.get_cached("x", &site), Some(&MacroValue::Int(1)));
+        }
+    }
+
+    #[test]
+    fn a_cache_follows_a_field_that_moves_when_another_is_removed() {
+        let cache = FieldCache::default();
+        let mut object = built(&names(4));
+        assert_eq!(
+            object.get_cached("field3", &cache),
+            Some(&MacroValue::Int(3))
+        );
+        object.remove("field1");
+        assert_eq!(
+            object.get_cached("field3", &cache),
+            Some(&MacroValue::Int(3))
+        );
+        object.set("field1", MacroValue::Int(9));
+        assert_eq!(
+            object.get_cached("field1", &FieldCache::default()),
+            Some(&MacroValue::Int(9))
+        );
+        assert_eq!(
+            object.get_cached("field3", &cache),
+            Some(&MacroValue::Int(3))
+        );
+    }
+
+    #[test]
+    fn a_cache_is_not_filled_from_an_object_with_a_shape_of_its_own() {
+        let cache = FieldCache::default();
+        let wide = built(&names(SHAPE_LIMIT + 4));
+        let last = name(SHAPE_LIMIT + 3);
+        assert_eq!(
+            wide.get_cached(&last, &cache),
+            Some(&MacroValue::Int(SHAPE_LIMIT as i64 + 3))
+        );
+        assert_eq!(cache.0.load(Ordering::Relaxed), 0);
+        let small = built(&names(2));
+        assert_eq!(
+            small.get_cached("field1", &cache),
+            Some(&MacroValue::Int(1))
+        );
     }
 
     #[test]

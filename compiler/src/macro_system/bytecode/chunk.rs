@@ -1,7 +1,7 @@
 //! A compiled function body.
 
 use super::insn::Insn;
-use crate::macro_system::object_fields::Shape;
+use crate::macro_system::object_fields::{FieldCache, Shape};
 use crate::macro_system::value::MacroValue;
 use crate::tast::SourceLocation;
 use parser::{Expr, ExprKind, Pattern, Span, Type};
@@ -36,6 +36,8 @@ pub struct Chunk {
     pub types: Vec<Type>,
     /// The field names of each object literal, in evaluation order.
     pub shapes: Vec<Arc<Shape>>,
+    /// One for each `GetField`, where it found its field last.
+    pub field_caches: Vec<FieldCache>,
     /// The `switch` patterns, each with the names it captures and their locals.
     pub patterns: Vec<(Pattern, Vec<(String, u16)>)>,
     pub scopes: Vec<Scope>,
@@ -56,12 +58,19 @@ impl Chunk {
             exprs: Vec::new(),
             types: Vec::new(),
             shapes: Vec::new(),
+            field_caches: Vec::new(),
             patterns: Vec::new(),
             scopes: Vec::new(),
             param_count: 0,
             local_count: 0,
             locations: OnceLock::new(),
         }
+    }
+
+    /// A cache for one field read site.
+    pub fn field_cache(&mut self) -> u16 {
+        self.field_caches.push(FieldCache::default());
+        u16::try_from(self.field_caches.len() - 1).expect("field cache overflow")
     }
 
     pub fn constant(&mut self, value: MacroValue) -> u16 {

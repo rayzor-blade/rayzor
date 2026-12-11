@@ -468,9 +468,11 @@ impl BytecodeCompiler {
                 self.expr(base)?;
                 self.span = expr.span;
                 let name = self.chunk.string(field);
+                let cache = self.chunk.field_cache();
                 self.emit(Insn::GetField {
                     name,
                     length: field == "length",
+                    cache,
                 });
             }
             ExprKind::Index { expr: base, index } => {

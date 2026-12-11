@@ -420,7 +420,11 @@ impl MacroVm {
                         Err(error) => return Err(error),
                     }
                 }
-                Insn::GetField { name, length } => {
+                Insn::GetField {
+                    name,
+                    length,
+                    cache,
+                } => {
                     let base = self.pop();
                     let value = match (&base, length) {
                         (MacroValue::String(text), true) => {
@@ -433,7 +437,12 @@ impl MacroVm {
                             let MacroValue::String(field) = &chunk.constants[name as usize] else {
                                 unreachable!("a field name is a string constant")
                             };
-                            host.field_of_value(base, field, location!())?
+                            host.field_of_cached(
+                                base,
+                                field,
+                                &chunk.field_caches[cache as usize],
+                                location!(),
+                            )?
                         }
                     };
                     self.stack.push(value);
