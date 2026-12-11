@@ -8868,6 +8868,13 @@ class Probe {
                 while (i < n) { last = {a: i, b: 2, c: 3, d: 4}; i++; }
                 return last.a;
             }
+            public static macro function wide_reads(n:Int):Int {
+                var o = {f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8, f8: 9, f9: 10, f10: 11, f11: 12};
+                var total = 0;
+                var i = 0;
+                while (i < n) { total += o.f11 + o.f8 + o.f5 + o.f2; i++; }
+                return total;
+            }
             public static macro function instance_reads(n:Int):Int {
                 var p = new P(1, 2);
                 var total = 0;
@@ -8921,7 +8928,14 @@ class Probe {
         };
         let only = std::env::var("BENCH_ENGINE").ok();
         let pick = std::env::var("BENCH_ONLY").ok();
-        for name in ["plain", "reads", "assigns", "creates", "instance_reads"] {
+        for name in [
+            "plain",
+            "reads",
+            "assigns",
+            "creates",
+            "instance_reads",
+            "wide_reads",
+        ] {
             if pick.as_deref().is_some_and(|pick| pick != name) {
                 continue;
             }
