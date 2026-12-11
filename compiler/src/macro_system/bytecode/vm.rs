@@ -222,21 +222,31 @@ impl MacroVm {
                 Insn::False => self.stack.push(MacroValue::Bool(false)),
                 Insn::Int(value) => self.stack.push(MacroValue::Int(value)),
                 Insn::Pop => {
-                    self.pop();
+                    let value = self.pop();
+                    discard(value);
                 }
                 Insn::Dup => {
                     let top = self.stack.last().expect("VM stack underflow").clone();
                     self.stack.push(top);
                 }
                 Insn::Load(slot) => {
-                    let value = self.stack[slot as usize].clone();
+                    let value = copy_of(&self.stack[slot as usize]);
                     self.stack.push(value);
                 }
                 Insn::Store(slot) => {
                     let value = self.pop();
-                    self.stack[slot as usize] = value;
+                    let old = std::mem::replace(&mut self.stack[slot as usize], value);
+                    discard(old);
                 }
                 Insn::Binary(op) => {
+                    let at = self.stack.len() - 2;
+                    if let [MacroValue::Int(a), MacroValue::Int(b)] = self.stack[at..] {
+                        if let Some(value) = int_binary(op, a, b) {
+                            self.stack.pop();
+                            self.stack[at] = value;
+                            continue;
+                        }
+                    }
                     let right = self.pop();
                     let left = self.pop();
                     let value = match fast_binary(op, &left, &right) {
@@ -286,8 +296,9 @@ impl MacroVm {
                             });
                         }
                     };
-                    let result = if pre { new.clone() } else { old.clone() };
-                    self.stack[slot as usize] = new;
+                    let result = if pre { copy_of(&new) } else { copy_of(old) };
+                    let old = std::mem::replace(&mut self.stack[slot as usize], new);
+                    discard(old);
                     self.stack.push(result);
                 }
                 Insn::Jump(target) => {
@@ -297,7 +308,13 @@ impl MacroVm {
                     ip = target as usize;
                 }
                 Insn::JumpIfFalse(target) => {
-                    if !self.pop().is_truthy() {
+                    let value = self.pop();
+                    let truthy = match value {
+                        MacroValue::Bool(flag) => flag,
+                        _ => value.is_truthy(),
+                    };
+                    discard(value);
+                    if !truthy {
                         ip = target as usize;
                     }
                 }
@@ -582,6 +599,47 @@ fn number(value: &MacroValue) -> Option<f64> {
     match value {
         MacroValue::Int(number) => Some(*number as f64),
         MacroValue::Float(number) => Some(*number),
+        _ => None,
+    }
+}
+
+/// Drops `value`, which needs no destructor when it owns nothing.
+#[inline(always)]
+fn discard(value: MacroValue) {
+    match value {
+        MacroValue::Null | MacroValue::Bool(_) | MacroValue::Int(_) | MacroValue::Float(_) => {
+            std::mem::forget(value)
+        }
+        other => drop(other),
+    }
+}
+
+/// A copy of `value`, made without a call when it owns nothing.
+#[inline(always)]
+fn copy_of(value: &MacroValue) -> MacroValue {
+    match value {
+        MacroValue::Null => MacroValue::Null,
+        MacroValue::Bool(flag) => MacroValue::Bool(*flag),
+        MacroValue::Int(number) => MacroValue::Int(*number),
+        MacroValue::Float(number) => MacroValue::Float(*number),
+        other => other.clone(),
+    }
+}
+
+/// `a op b` on two integers, for the operators `fast_binary` computes on them.
+#[inline(always)]
+fn int_binary(op: BinaryOp, a: i64, b: i64) -> Option<MacroValue> {
+    use MacroValue::{Bool, Int};
+    match op {
+        BinaryOp::Add => Some(Int(a + b)),
+        BinaryOp::Sub => Some(Int(a - b)),
+        BinaryOp::Mul => Some(Int(a * b)),
+        BinaryOp::Mod if b != 0 => Some(Int(a % b)),
+        BinaryOp::Eq => Some(Bool(a == b)),
+        BinaryOp::NotEq => Some(Bool(a != b)),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            Some(Bool(ordered(op, a.cmp(&b))))
+        }
         _ => None,
     }
 }
