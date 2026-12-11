@@ -498,14 +498,14 @@ impl MacroInterpreter {
         field: &str,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
-        self.read_field(base_val, field, None, location)
+        self.read_field(&base_val, field, None, location)
     }
 
     /// `field_of_value` for a compiled read site, which finds the field of an
     /// object through its cache.
     pub(crate) fn field_of_cached(
         &mut self,
-        base_val: MacroValue,
+        base_val: &MacroValue,
         field: &str,
         cache: &FieldCache,
         location: SourceLocation,
@@ -515,17 +515,17 @@ impl MacroInterpreter {
 
     fn read_field(
         &mut self,
-        base_val: MacroValue,
+        base_val: &MacroValue,
         field: &str,
         cache: Option<&FieldCache>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
-        if let MacroValue::Class(name) = &base_val
+        if let MacroValue::Class(name) = base_val
             && let Some(value) = self.read_class_static(Some(name), field)?
         {
             return Ok(value);
         }
-        if let MacroValue::Object(object) = &base_val {
+        if let MacroValue::Object(object) = base_val {
             // One lock gives the class the object is an instance of and the field.
             let (owner, value) = object.with(|fields| {
                 let value = if field == "length" {
@@ -561,7 +561,7 @@ impl MacroInterpreter {
                 return Ok(value);
             }
         }
-        self.field_access(&base_val, field, location)
+        self.field_access(base_val, field, location)
     }
 
     /// Where `span` is, in the file being run.
@@ -9296,6 +9296,48 @@ class Probe {
                 );
             }
         }
+    }
+
+    #[test]
+    fn length_reads_of_locals_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Probe { public static macro function check() {
+                var text = "hello";
+                var items = [1, 2, 3];
+                var named = {length: 7};
+                var nested = {inner: items};
+                return text.length + "," + items.length + "," + named.length + ","
+                    + nested.inner.length;
+            }}"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut results = Vec::new();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            results.push(
+                interp
+                    .call_macro_def(&def, vec![], SourceLocation::unknown())
+                    .unwrap(),
+            );
+        }
+        assert_eq!(results[0], results[1]);
+        let MacroValue::String(text) = &results[0] else {
+            panic!("a string, got {:?}", results[0]);
+        };
+        assert!(text.starts_with("5,3,") && text.ends_with(",3"), "{text}");
     }
 
     #[test]

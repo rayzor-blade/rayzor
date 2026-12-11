@@ -188,6 +188,30 @@ impl MacroVm {
                 }
             }};
         }
+        // `base.name` on a value that stays where it is.
+        macro_rules! field {
+            ($base:expr, $name:expr, $length:expr, $cache:expr) => {
+                match ($base, $length) {
+                    (MacroValue::String(text), true) => {
+                        MacroValue::Int(host.vm_string_length(text))
+                    }
+                    (MacroValue::Array(array), true) => {
+                        MacroValue::Int(array.with(Vec::len) as i64)
+                    }
+                    (base, _) => {
+                        let MacroValue::String(field) = &chunk.constants[$name as usize] else {
+                            unreachable!("a field name is a string constant")
+                        };
+                        host.field_of_cached(
+                            base,
+                            field,
+                            &chunk.field_caches[$cache as usize],
+                            location!(),
+                        )?
+                    }
+                }
+            };
+        }
         loop {
             let insn = code[ip];
             ip += 1;
@@ -426,25 +450,16 @@ impl MacroVm {
                     cache,
                 } => {
                     let base = self.pop();
-                    let value = match (&base, length) {
-                        (MacroValue::String(text), true) => {
-                            MacroValue::Int(host.vm_string_length(text))
-                        }
-                        (MacroValue::Array(array), true) => {
-                            MacroValue::Int(array.with(Vec::len) as i64)
-                        }
-                        _ => {
-                            let MacroValue::String(field) = &chunk.constants[name as usize] else {
-                                unreachable!("a field name is a string constant")
-                            };
-                            host.field_of_cached(
-                                base,
-                                field,
-                                &chunk.field_caches[cache as usize],
-                                location!(),
-                            )?
-                        }
-                    };
+                    let value = field!(&base, name, length, cache);
+                    self.stack.push(value);
+                }
+                Insn::GetLocalField {
+                    slot,
+                    name,
+                    length,
+                    cache,
+                } => {
+                    let value = field!(&self.stack[slot as usize], name, length, cache);
                     self.stack.push(value);
                 }
                 Insn::Math { func, callee } => {

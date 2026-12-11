@@ -465,14 +465,29 @@ impl BytecodeCompiler {
                 if *is_optional {
                     return self.refuse("optional chaining");
                 }
-                self.expr(base)?;
+                let local = match &base.kind {
+                    ExprKind::Ident(name) => self.resolve(name),
+                    _ => None,
+                };
+                if local.is_none() {
+                    self.expr(base)?;
+                }
                 self.span = expr.span;
                 let name = self.chunk.string(field);
                 let cache = self.chunk.field_cache();
-                self.emit(Insn::GetField {
-                    name,
-                    length: field == "length",
-                    cache,
+                let length = field == "length";
+                self.emit(match local {
+                    Some(slot) => Insn::GetLocalField {
+                        slot,
+                        name,
+                        length,
+                        cache,
+                    },
+                    None => Insn::GetField {
+                        name,
+                        length,
+                        cache,
+                    },
                 });
             }
             ExprKind::Index { expr: base, index } => {

@@ -92,6 +92,13 @@ pub enum Insn {
         length: bool,
         cache: u16,
     },
+    /// `local.name` for a local `slot`, read without copying the local.
+    GetLocalField {
+        slot: u16,
+        name: u16,
+        length: bool,
+        cache: u16,
+    },
     /// `Math.f(a, b)`, or the call `exprs[callee]` where `Math` is not the standard one.
     Math {
         func: MathFn,
@@ -151,6 +158,7 @@ impl Insn {
             | Int(_)
             | Dup
             | Load(_)
+            | GetLocalField { .. }
             | IncDec { .. }
             | EvalHost(_)
             | EvalScoped { .. } => 1,
