@@ -1,10 +1,11 @@
 //! A compiled function body.
 
 use super::insn::Insn;
+use crate::macro_system::interpreter::{expr_enum_value, pattern_of_expr};
 use crate::macro_system::object_fields::{FieldCache, Shape};
 use crate::macro_system::value::MacroValue;
 use crate::tast::SourceLocation;
-use parser::{Expr, ExprKind, Pattern, Span, Type};
+use parser::{BinaryOp, Expr, ExprKind, Pattern, Span, Type};
 use std::sync::{Arc, OnceLock};
 
 /// A local an expression evaluated by the interpreter reads.
@@ -40,14 +41,17 @@ pub struct Chunk {
     pub shapes: Vec<Arc<Shape>>,
     /// One for each `GetField`, where it found its field last.
     pub field_caches: Vec<FieldCache>,
-    /// The `switch` patterns, each with the names it captures and their locals.
-    pub patterns: Vec<(Pattern, Vec<(String, u16)>)>,
+    /// The `switch` patterns, each with the names it captures and their locals,
+    /// and what the VM can tell of it without the interpreter.
+    pub patterns: Vec<(Pattern, Vec<(String, u16)>, Quick)>,
     pub scopes: Vec<Scope>,
     /// Parameters occupy the first slots.
     pub param_count: u16,
     pub local_count: u16,
     /// Some locals are in cells.
     pub has_cells: bool,
+    /// The syntax the compiler left to the interpreter, and why.
+    pub delegated: Vec<(String, String)>,
     /// Where each instruction is, for the file the chunk first ran in.
     pub(crate) locations: OnceLock<(Option<String>, Vec<SourceLocation>)>,
 }
@@ -68,6 +72,7 @@ impl Chunk {
             param_count: 0,
             local_count: 0,
             has_cells: false,
+            delegated: Vec::new(),
             locations: OnceLock::new(),
         }
     }
@@ -111,7 +116,8 @@ impl Chunk {
     }
 
     pub fn pattern(&mut self, pattern: &Pattern, captures: Vec<(String, u16)>) -> u16 {
-        self.patterns.push((pattern.clone(), captures));
+        self.patterns
+            .push((pattern.clone(), captures, Quick::of(pattern)));
         u16::try_from(self.patterns.len() - 1).expect("pattern pool overflow")
     }
 
@@ -129,6 +135,85 @@ impl Chunk {
     pub fn ty(&mut self, ty: &Type) -> u16 {
         self.types.push(ty.clone());
         u16::try_from(self.types.len() - 1).expect("type pool overflow")
+    }
+}
+
+/// What the VM decides about a pattern against a value without the
+/// interpreter's matcher, for the patterns that capture nothing.
+#[derive(Debug, Clone)]
+pub enum Quick {
+    /// Nothing: the interpreter's matcher decides.
+    No,
+    /// `_`.
+    Always,
+    /// `null`.
+    Null,
+    /// Literals, alone or alternatives: a value equal to one of them matches.
+    Literals(Vec<MacroValue>),
+    /// A constructor named without arguments, such as `OpAdd`.
+    Nullary(Arc<str>),
+    /// A constructor with arguments: an enum value of another name does not
+    /// match, and any other value is for the matcher.
+    Variant(Arc<str>),
+}
+
+impl Quick {
+    pub fn of(pattern: &Pattern) -> Self {
+        match pattern {
+            Pattern::Underscore => Self::Always,
+            Pattern::Null => Self::Null,
+            Pattern::Var(name) if expr_enum_value(name).is_some() => {
+                Self::Nullary(Arc::from(name.as_str()))
+            }
+            Pattern::Const(expr) => match &expr.kind {
+                ExprKind::Int(number) => Self::Literals(vec![MacroValue::Int(*number)]),
+                ExprKind::Float(number) => Self::Literals(vec![MacroValue::Float(*number)]),
+                ExprKind::String(text) => {
+                    Self::Literals(vec![MacroValue::String(Arc::from(text.as_str()))])
+                }
+                ExprKind::Bool(flag) => Self::Literals(vec![MacroValue::Bool(*flag)]),
+                ExprKind::Binary {
+                    op: BinaryOp::BitOr,
+                    ..
+                } => Self::of(&pattern_of_expr(expr)),
+                _ => Self::No,
+            },
+            Pattern::Or(alternatives) => {
+                let mut all = Vec::new();
+                for alternative in alternatives {
+                    match Self::of(alternative) {
+                        Self::Literals(items) => all.extend(items),
+                        _ => return Self::No,
+                    }
+                }
+                if all.is_empty() {
+                    Self::No
+                } else {
+                    Self::Literals(all)
+                }
+            }
+            Pattern::Constructor { path, .. } => Self::Variant(Arc::from(path.name.as_str())),
+            _ => Self::No,
+        }
+    }
+
+    /// Whether `value` matches, when that is known.
+    #[inline]
+    pub fn decide(&self, value: &MacroValue) -> Option<bool> {
+        match self {
+            Self::No => None,
+            Self::Always => Some(true),
+            Self::Null => Some(matches!(value, MacroValue::Null)),
+            Self::Literals(items) => Some(items.iter().any(|item| value == item)),
+            Self::Nullary(name) => Some(matches!(
+                value,
+                MacroValue::Enum(_, variant, args) if **variant == **name && args.is_empty()
+            )),
+            Self::Variant(name) => match value {
+                MacroValue::Enum(_, variant, _) if **variant != **name => Some(false),
+                _ => None,
+            },
+        }
     }
 }
 

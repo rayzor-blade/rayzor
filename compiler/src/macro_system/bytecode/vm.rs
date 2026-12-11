@@ -578,8 +578,16 @@ impl MacroVm {
                     self.stack.push(MacroValue::array(items));
                 }
                 Insn::Match { pattern, miss } => {
-                    let (pattern, captures) = &chunk.patterns[pattern as usize];
+                    let (pattern, captures, quick) = &chunk.patterns[pattern as usize];
                     let value = self.stack.last().expect("VM stack underflow");
+                    match quick.decide(value) {
+                        Some(false) => {
+                            ip = miss as usize;
+                            continue;
+                        }
+                        Some(true) if captures.is_empty() => continue,
+                        _ => {}
+                    }
                     match host.vm_match(value, pattern, captures, location!())? {
                         Some(values) => {
                             for ((_, slot), value) in captures.iter().zip(values) {

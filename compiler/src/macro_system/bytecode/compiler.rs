@@ -42,6 +42,7 @@ pub const UPDATED: &str = "__vm_updated";
 /// The compiler's position, to return to when syntax is handed to the interpreter.
 struct Mark {
     code: usize,
+    delegated: usize,
     depth: i32,
     scopes: usize,
     loops: usize,
@@ -219,7 +220,9 @@ impl BytecodeCompiler {
         match self.effect_native(expr) {
             Err(refusal) if Self::scopable(expr) => {
                 self.rewind(&mark);
+                let reason = refusal.message.clone();
                 self.scoped(expr).map_err(|why| refusal.also_scoped(why))?;
+                self.delegate(expr, reason);
                 self.emit(Insn::Pop);
                 Ok(())
             }
@@ -268,15 +271,26 @@ impl BytecodeCompiler {
         match self.expr_native(expr) {
             Err(refusal) if Self::scopable(expr) => {
                 self.rewind(&mark);
-                self.scoped(expr).map_err(|why| refusal.also_scoped(why))
+                let reason = refusal.message.clone();
+                self.scoped(expr).map_err(|why| refusal.also_scoped(why))?;
+                self.delegate(expr, reason);
+                Ok(())
             }
             result => result,
         }
     }
 
+    /// Records why `expr` is left to the interpreter.
+    fn delegate(&mut self, expr: &Expr, reason: String) {
+        self.chunk
+            .delegated
+            .push((super::chunk::site_name(expr), reason));
+    }
+
     fn mark(&self) -> Mark {
         Mark {
             code: self.chunk.code.len(),
+            delegated: self.chunk.delegated.len(),
             depth: self.depth,
             scopes: self.scopes.len(),
             loops: self.loops.len(),
@@ -287,6 +301,7 @@ impl BytecodeCompiler {
     fn rewind(&mut self, mark: &Mark) {
         self.chunk.code.truncate(mark.code);
         self.chunk.spans.truncate(mark.code);
+        self.chunk.delegated.truncate(mark.delegated);
         self.depth = mark.depth;
         self.scopes.truncate(mark.scopes);
         self.loops.truncate(mark.loops);
@@ -955,7 +970,21 @@ impl BytecodeCompiler {
                 self.captures(pattern, out)?;
                 add(out, name);
             }
-            Pattern::Extractor { .. } => return self.refuse("an extractor pattern"),
+            Pattern::Extractor { expr, value } => {
+                // The interpreter evaluates the extractor, with the value as `_`,
+                // where the function's locals are not.
+                let facts = walk::facts(expr);
+                if facts.this
+                    || facts.quoted
+                    || facts
+                        .idents
+                        .iter()
+                        .any(|name| name != "_" && self.bound.contains(name))
+                {
+                    return self.refuse("an extractor pattern that reads a local");
+                }
+                self.captures(value, out)?;
+            }
         }
         Ok(())
     }

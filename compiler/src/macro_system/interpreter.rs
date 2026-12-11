@@ -2507,6 +2507,9 @@ impl MacroInterpreter {
         let tier = match compiled {
             Ok(chunk) => {
                 vm_trace("compiled", name, &chunk.scoped_kinds().join(","));
+                for (site, reason) in &chunk.delegated {
+                    vm_trace("delegated", name, &format!("{site} {reason}"));
+                }
                 BodyTier::Compiled(Arc::new(chunk))
             }
             Err((reason, span)) => {
@@ -8881,6 +8884,15 @@ class Probe {
                 while (i < n) { o.a = i; o.b += 1; i++; }
                 return o.a + o.b;
             }
+            public static macro function switches(n:Int):Int {
+                var total = 0;
+                var i = 0;
+                while (i < n) {
+                    total += switch (i % 4) { case 0: 1; case 1: 2; case 2 | 3: 3; default: 0; };
+                    i++;
+                }
+                return total;
+            }
             public static macro function instance_reads(n:Int):Int {
                 var p = new P(1, 2);
                 var total = 0;
@@ -8942,6 +8954,7 @@ class Probe {
             "instance_reads",
             "wide_reads",
             "field_writes",
+            "switches",
         ] {
             if pick.as_deref().is_some_and(|pick| pick != name) {
                 continue;
@@ -9503,6 +9516,98 @@ class Probe {
                 threshold.is_some(),
                 "the VM should take a body whose function literals share assigned locals"
             );
+        }
+    }
+
+    #[test]
+    fn switch_patterns_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Probe {
+                public static macro function check() {
+                    var out = [];
+                    for (word in ["abc", "ABC", "xyz", "q"]) {
+                        out.push(switch (word) {
+                            case _.toUpperCase() => "ABC": "match";
+                            case _.length => 1: "short";
+                            default: "other";
+                        });
+                    }
+                    out.push(switch ("a,b") {
+                        case _.split(",") => [first, second]: first + second;
+                        default: "none";
+                    });
+                    for (n in [0, 1, 2, 3, 7]) {
+                        out.push(switch (n) {
+                            case 0: "zero";
+                            case 1 | 2: "small";
+                            case 3: "three";
+                            default: "big";
+                        });
+                    }
+                    for (s in ["+", "-", "*"]) {
+                        out.push(switch (s) { case "+" | "-": "add"; case "*": "mul"; default: "?"; });
+                    }
+                    out.push(switch (true) { case true: "yes"; case false: "no"; });
+                    var nothing = null;
+                    out.push(switch (nothing) { case null: "null"; default: "value"; });
+                    out.push(switch (1.5) { case 1.5: "float"; default: "other"; });
+                    out.push(switch (1) { case 1.0: "equal"; default: "no"; });
+                    return out.join("|");
+                }
+                public static macro function kinds() {
+                    var out = [];
+                    for (source in [macro 1 + 2, macro 5, macro a - b, macro "s", macro x]) {
+                        out.push(switch (source.expr) {
+                            case EBinop(OpAdd, _, _): "plus";
+                            case EBinop(_, _, _): "binop";
+                            case EConst(CInt(_)): "int";
+                            case EConst(_): "const";
+                            default: "other";
+                        });
+                    }
+                    return out.join("|");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        for (name, expected) in [
+            (
+                "check",
+                "match|match|other|short|ab|zero|small|small|three|big|add|add|mul|yes|null|float|equal",
+            ),
+            ("kinds", "plus|int|binop|const|const"),
+        ] {
+            for threshold in [None, Some(0)] {
+                let mut classes = ClassRegistry::new();
+                classes.register_file(&file);
+                let mut registry = MacroRegistry::new();
+                registry.scan_and_register(&file, &file.filename).unwrap();
+                let qualified = format!("Probe.{name}");
+                let def = registry.get_macro(&qualified).unwrap().clone();
+                let mut interp = MacroInterpreter::with_class_registry(
+                    registry,
+                    Default::default(),
+                    Arc::new(classes),
+                );
+                interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+                for _ in 0..3 {
+                    assert_eq!(
+                        interp
+                            .call_macro_def(&def, vec![], SourceLocation::unknown())
+                            .unwrap(),
+                        MacroValue::String(Arc::from(expected)),
+                        "{name}, threshold {threshold:?}"
+                    );
+                }
+                assert_eq!(
+                    interp.is_compiled(&qualified),
+                    threshold.is_some(),
+                    "{name}: the VM should take a body whose switches use extractors"
+                );
+            }
         }
     }
 
