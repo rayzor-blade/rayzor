@@ -2321,7 +2321,7 @@ impl MacroInterpreter {
     /// Execute a MacroFunction with given arguments
     fn call_function(
         &mut self,
-        func: &MacroFunction,
+        func: &Arc<MacroFunction>,
         args: Vec<MacroValue>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
@@ -2395,7 +2395,7 @@ impl MacroInterpreter {
     #[allow(clippy::too_many_arguments)]
     fn run_body(
         &mut self,
-        named: Option<&MacroFunction>,
+        named: Option<&Arc<MacroFunction>>,
         params: &[MacroParam],
         body: &Arc<Expr>,
         return_type: Option<&parser::Type>,
@@ -2406,7 +2406,12 @@ impl MacroInterpreter {
     ) -> Result<MacroValue, MacroError> {
         if self.scheduler.is_some()
             && captures.is_empty()
-            && let Some(chunk) = self.tier_up(body, params, named, this.is_some())
+            && let Some(chunk) = self.tier_up(
+                body,
+                params,
+                named.map(|function| function.as_ref()),
+                this.is_some(),
+            )
         {
             return self.run_compiled(
                 named,
@@ -2434,7 +2439,7 @@ impl MacroInterpreter {
         if let Some(func) = named {
             if !func.name.is_empty() && !func.name.contains('.') && !func.name.starts_with('<') {
                 self.env
-                    .define(&func.name, MacroValue::Function(Arc::new(func.clone())));
+                    .define(&func.name, MacroValue::Function(Arc::clone(func)));
             }
         }
 
@@ -2643,7 +2648,7 @@ impl MacroInterpreter {
     /// Run a compiled body the way `run_body` runs an interpreted one.
     fn run_compiled(
         &mut self,
-        named: Option<&MacroFunction>,
+        named: Option<&Arc<MacroFunction>>,
         params: &[MacroParam],
         chunk: &super::bytecode::Chunk,
         return_type: Option<&parser::Type>,
@@ -2664,7 +2669,7 @@ impl MacroInterpreter {
             && !func.name.starts_with('<')
         {
             self.env
-                .define(&func.name, MacroValue::Function(Arc::new(func.clone())));
+                .define(&func.name, MacroValue::Function(Arc::clone(func)));
         }
         let this = this.map(|this| this.lock().expect("macro variable lock poisoned").clone());
         let result = self.run_compiled_frame(
@@ -2974,7 +2979,7 @@ impl MacroInterpreter {
             .replace(Arc::from(def.source_file.as_str()));
         let caller_imports = self.take_import_map();
         self.set_import_map(def.imports.clone());
-        let result = self.call_function(&func, args, location);
+        let result = self.call_function(&Arc::new(func), args, location);
         self.source_file = caller_source;
         self.set_import_map(caller_imports);
         if class_name.is_some() {
@@ -5090,7 +5095,7 @@ impl MacroInterpreter {
             MacroValue::Object(obj) => {
                 // Check if the field is a function
                 if let Some(MacroValue::Function(func)) = obj.read().get(method) {
-                    self.call_function(func.as_ref(), args, location)
+                    self.call_function(func, args, location)
                 } else if method == "get" && args.is_empty() && obj.read().contains_key("__ref__") {
                     Ok(obj
                         .read()
@@ -5278,8 +5283,7 @@ impl MacroInterpreter {
                 if let Some(MacroValue::Function(func)) = args.first() {
                     let mut result = Vec::with_capacity(arr.len());
                     for item in arr.iter() {
-                        let mapped =
-                            self.call_function(func.as_ref(), vec![item.clone()], location)?;
+                        let mapped = self.call_function(func, vec![item.clone()], location)?;
                         result.push(mapped);
                     }
                     Ok(MacroValue::array(result))
@@ -5294,8 +5298,7 @@ impl MacroInterpreter {
                 if let Some(MacroValue::Function(func)) = args.first() {
                     let mut result = Vec::new();
                     for item in arr.iter() {
-                        let keep =
-                            self.call_function(func.as_ref(), vec![item.clone()], location)?;
+                        let keep = self.call_function(func, vec![item.clone()], location)?;
                         if keep.is_truthy() {
                             result.push(item.clone());
                         }
@@ -6033,7 +6036,7 @@ impl MacroInterpreter {
                 return_type: None,
                 static_target: None,
             };
-            let result = self.call_function(&constructor, args, _location);
+            let result = self.call_function(&Arc::new(constructor), args, _location);
             match result {
                 Ok(_) | Err(MacroError::Return { .. }) => {}
                 Err(e) => {
@@ -10123,6 +10126,97 @@ class Probe {
         assert_eq!(fields[3], "10");
         assert_eq!(fields[5], "5,7,7,5,5,3,2");
         assert_eq!(fields[7], "0");
+    }
+
+    #[test]
+    fn nullable_and_void_hints_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Hints {
+                var kept:Array<String> = [];
+                public function new() {}
+                public function name(n:String):Null<String> {
+                    return n == "" ? null : n + "!";
+                }
+                public function scale(n:Null<Int>):Null<Float> {
+                    return n == null ? null : n * 1.5;
+                }
+                public function same(v:Int):Null<Int> {
+                    return v;
+                }
+                public function widen(v:Null<Float>):Null<Float> {
+                    return v;
+                }
+                public function note(text:String):Void {
+                    kept.push(text);
+                }
+                public function noted():String {
+                    return kept.join("+");
+                }
+            }
+            class Probe {
+                public static macro function check() {
+                    var hints = new Hints();
+                    var base = 10;
+                    function fact(n:Int):Int return n <= 1 ? 1 : n * fact(n - 1);
+                    function climb(depth:Int):Int {
+                        return depth == 0 ? base : climb(depth - 1) + 1;
+                    }
+                    var out = [];
+                    for (round in 0...3) {
+                        out.push(hints.name("a"));
+                        out.push(hints.name("") == null);
+                        out.push(hints.scale(4));
+                        out.push(hints.scale(null) == null);
+                        out.push(hints.same(3));
+                        out.push(hints.widen(2));
+                        hints.note("n" + round);
+                    }
+                    out.push(hints.noted());
+                    out.push(fact(5));
+                    out.push(climb(3));
+                    return out.join("/");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut results = Vec::new();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                let value = interp
+                    .call_macro_def(&def, vec![], SourceLocation::unknown())
+                    .unwrap();
+                results.push((threshold, value));
+            }
+        }
+        let first = &results[0].1;
+        for (threshold, value) in &results {
+            assert_eq!(value, first, "threshold {threshold:?}");
+        }
+        let MacroValue::String(text) = first else {
+            panic!("a string: {first:?}")
+        };
+        let fields: Vec<&str> = text.split('/').collect();
+        assert_eq!(fields.len(), 3 * 6 + 3, "{text}");
+        assert_eq!(fields[0], "a!");
+        assert_eq!(fields[1], "true");
+        assert_eq!(fields[3], "true");
+        assert_eq!(fields[18], "n0+n1+n2");
+        assert_eq!(fields[19], "120");
+        assert_eq!(fields[20], "13");
     }
 
     #[test]

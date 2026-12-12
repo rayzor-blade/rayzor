@@ -67,20 +67,30 @@ pub enum Primitive {
     Bool,
     Array,
     Dynamic,
+    /// Converts nothing, whatever it is given.
+    Void,
 }
 
 impl Primitive {
-    pub const NAMES: [&'static str; 6] = ["String", "Int", "Float", "Bool", "Array", "Dynamic"];
+    pub const NAMES: [&'static str; 7] =
+        ["String", "Int", "Float", "Bool", "Array", "Dynamic", "Void"];
 
-    /// The primitive `ty` names, when it is that bare name.
+    /// The primitive `ty` names, when it is that bare name or `Null` of one.
     pub fn of(ty: &parser::Type) -> Option<Self> {
-        let parser::Type::Path { path, .. } = ty else {
+        let parser::Type::Path { path, params, .. } = ty else {
             return None;
         };
         if !path.package.is_empty() || path.sub.is_some() {
             return None;
         }
         Some(match path.name.as_str() {
+            "Null" => {
+                return match params.as_slice() {
+                    [inner] => Self::of(inner),
+                    _ => None,
+                };
+            }
+            "Void" => Self::Void,
             "String" => Self::String,
             "Int" => Self::Int,
             "Float" => Self::Float,
@@ -92,6 +102,9 @@ impl Primitive {
     }
 
     pub fn accepts(self, value: &MacroValue) -> bool {
+        if self == Self::Void {
+            return !matches!(value, MacroValue::Abstract(..));
+        }
         matches!(
             (self, value),
             (Self::String, MacroValue::String(_))

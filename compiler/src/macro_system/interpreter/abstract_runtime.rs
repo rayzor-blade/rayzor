@@ -208,6 +208,12 @@ impl MacroInterpreter {
                 Ok(value)
             }
             Type::Path { path, params, .. } => {
+                if path.name == "Null" {
+                    return match params.first() {
+                        Some(inner) => self.coerce_type(value, inner, location, depth + 1),
+                        None => Ok(value),
+                    };
+                }
                 if path.package.is_empty()
                     && path.sub.is_none()
                     && !self.import_map.contains_key(&path.name)
@@ -225,19 +231,12 @@ impl MacroInterpreter {
                 }
                 if path.package.is_empty()
                     && path.sub.is_none()
-                    && path.name != "Null"
                     && !matches!(value, MacroValue::Abstract(..))
                     && self.is_plain_type(path)
                 {
                     return Ok(value);
                 }
                 let name = self.type_name_path(path);
-                if path.name == "Null" {
-                    return match params.first() {
-                        Some(inner) => self.coerce_type(value, inner, location, depth + 1),
-                        None => Ok(value),
-                    };
-                }
                 if let Some((target, imports)) = self
                     .class_registry
                     .as_ref()
@@ -863,7 +862,7 @@ impl MacroInterpreter {
                 .env
                 .capture_used(&std::collections::BTreeSet::from(["this".to_string()]));
         }
-        let result = self.call_function(&func, args, location);
+        let result = self.call_function(&Arc::new(func), args, location);
         let updated = self.env.get("this");
         self.env.pop_scope();
         self.updated_this = None;
