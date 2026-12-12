@@ -419,6 +419,7 @@ impl CompilationUnit {
             macro_diagnostics: _,
             file_macro_diagnostics: _,
             macro_expansions: _,
+            expansion_keys: _,
             symbol_references: _,
             macro_statics: _,
             macro_dependencies: _,

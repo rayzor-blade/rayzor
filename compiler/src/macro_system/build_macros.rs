@@ -355,12 +355,12 @@ fn build_origins(
     };
     let mut origins = Vec::new();
     let mut added = Vec::new();
+    let mut earlier: rustc_hash::FxHashMap<&str, &ClassField> = rustc_hash::FxHashMap::default();
+    for old in &original.fields {
+        earlier.entry(field_name(old)).or_insert(old);
+    }
     for field in &class.fields {
-        let Some(before) = original
-            .fields
-            .iter()
-            .find(|old| field_name(old) == field_name(field))
-        else {
+        let Some(&before) = earlier.get(field_name(field)) else {
             added.push(field_source(field));
             continue;
         };
@@ -381,12 +381,9 @@ fn build_origins(
             origins.push(origin);
         }
     }
+    let kept: rustc_hash::FxHashSet<&str> = class.fields.iter().map(field_name).collect();
     for field in &original.fields {
-        if !class
-            .fields
-            .iter()
-            .any(|new| field_name(new) == field_name(field))
-        {
+        if !kept.contains(field_name(field)) {
             let mut origin = template.clone();
             origin.call_span = field.span;
             origin.expanded_text = Some(format!("// Removed field {}", field_name(field)));

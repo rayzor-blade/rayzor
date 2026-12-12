@@ -931,6 +931,8 @@ impl CompilationUnit {
                     {
                         wrapper.expanded_span = origin.expanded_span;
                         wrapper.expanded_text = origin.expanded_text.clone();
+                        // An entry changed after it was kept: its key is read again.
+                        self.expansion_keys = ExpansionKeys::default();
                     }
                 }
                 self.macro_expansions.push(origin);
@@ -1758,17 +1760,27 @@ impl CompilationUnit {
     }
 
     /// Retrying a file expands the same calls again; each expansion is kept once.
-    fn dedupe_macro_expansions(&mut self) {
-        let mut seen = std::collections::BTreeSet::new();
+    pub(super) fn dedupe_macro_expansions(&mut self) {
+        let keys = &mut self.expansion_keys;
+        if keys.checked > self.macro_expansions.len() {
+            *keys = ExpansionKeys::default();
+        }
+        // What was kept before stays; only what came after is checked.
+        let mut index = 0;
+        let checked = keys.checked;
         self.macro_expansions.retain(|origin| {
-            seen.insert((
-                origin.macro_name.clone(),
-                origin.call_site.file_id,
-                origin.call_span.start,
-                origin.call_span.end,
-                origin.expanded_text.clone(),
-            ))
+            let keep = index < checked
+                || keys.seen.insert((
+                    origin.macro_name.clone(),
+                    origin.call_site.file_id,
+                    origin.call_span.start,
+                    origin.call_span.end,
+                    origin.expanded_text.clone(),
+                ));
+            index += 1;
+            keep
         });
+        keys.checked = self.macro_expansions.len();
     }
 
     fn record_source_symbols(&mut self, typed_file: &TypedFile, filename: &str, source: &str) {

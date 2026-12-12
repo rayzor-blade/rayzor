@@ -286,6 +286,14 @@ fn retain_referenced_stdlib_functions(
     before.saturating_sub(stdlib_mir.functions.len())
 }
 
+/// The macro expansions kept so far, by the call they came from.
+#[derive(Default)]
+struct ExpansionKeys {
+    /// How many leading expansions are in `seen`.
+    checked: usize,
+    seen: BTreeSet<(String, u32, usize, usize, Option<String>)>,
+}
+
 /// Represents a complete compilation unit with multiple source files
 pub struct CompilationUnit {
     /// Stdlib files (loaded first with haxe.* package)
@@ -329,6 +337,9 @@ pub struct CompilationUnit {
     /// Latest macro diagnostics from each source's lowering attempt.
     file_macro_diagnostics: BTreeMap<PathBuf, Vec<crate::macro_system::MacroDiagnostic>>,
     pub macro_expansions: Vec<crate::macro_system::expander::ExpansionOrigin>,
+    /// The expansions already kept once, so a retry's repeats are found without
+    /// reading the rest again.
+    expansion_keys: ExpansionKeys,
     /// Where each resolved name in a compiled file sits, and what it names.
     pub symbol_references: Vec<crate::tast::references::SymbolReference>,
     /// Errors held back until the end of `lower_to_tast`, for files whose
@@ -778,6 +789,7 @@ impl CompilationUnit {
             macro_diagnostics: Vec::new(),
             file_macro_diagnostics: BTreeMap::new(),
             macro_expansions: Vec::new(),
+            expansion_keys: ExpansionKeys::default(),
             symbol_references: Vec::new(),
             deferred_errors: Vec::new(),
             blade_functions: None,
@@ -1940,5 +1952,57 @@ mod tests {
         let typed_files = unit.lower_to_tast().expect("Failed to lower to TAST");
 
         assert!(typed_files.len() > 0, "Should have typed files");
+    }
+
+    #[test]
+    fn repeated_macro_expansions_are_kept_once() {
+        let origin = |name: &str, start: usize, text: Option<&str>| {
+            crate::macro_system::expander::ExpansionOrigin {
+                macro_name: name.into(),
+                call_site: crate::tast::SourceLocation::new(1, 1, 1, start as u32),
+                call_span: parser::Span::new(start, start + 3),
+                definition_file: None,
+                definition_site: None,
+                expanded_span: parser::Span::new(start, start + 3),
+                expanded_text: text.map(Into::into),
+            }
+        };
+        let kept = |unit: &CompilationUnit| {
+            unit.macro_expansions
+                .iter()
+                .map(|origin| (origin.macro_name.clone(), origin.call_span.start))
+                .collect::<Vec<_>>()
+        };
+        let mut unit = CompilationUnit::new(CompilationConfig::default());
+        unit.macro_expansions
+            .extend([origin("a", 0, Some("1")), origin("b", 4, None)]);
+        unit.dedupe_macro_expansions();
+        // A retry expands the same calls again, and a new one.
+        unit.macro_expansions.extend([
+            origin("a", 0, Some("1")),
+            origin("c", 8, None),
+            origin("b", 4, None),
+            origin("a", 0, Some("2")),
+        ]);
+        unit.dedupe_macro_expansions();
+        assert_eq!(
+            kept(&unit),
+            [
+                ("a".into(), 0),
+                ("b".into(), 4),
+                ("c".into(), 8),
+                ("a".into(), 0)
+            ]
+        );
+        // An entry that changed after it was kept is read again.
+        unit.macro_expansions[1].expanded_text = Some("2".into());
+        unit.macro_expansions[1].macro_name = "a".into();
+        unit.macro_expansions[1].call_span = parser::Span::new(0, 3);
+        unit.expansion_keys = ExpansionKeys::default();
+        unit.dedupe_macro_expansions();
+        assert_eq!(
+            kept(&unit),
+            [("a".into(), 0), ("a".into(), 0), ("c".into(), 8)]
+        );
     }
 }
