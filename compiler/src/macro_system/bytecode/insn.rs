@@ -80,6 +80,18 @@ pub enum Insn {
     Jump(u32),
     /// Pop; jump when the value is falsy.
     JumpIfFalse(u32),
+    /// Pop; jump when the value is truthy.
+    JumpIfTrue(u32),
+    /// `local op value` as `LocalInt` computes it, for a comparison `op`; jump
+    /// to `target` when the result is truthy if `when` and falsy otherwise.
+    /// Pushes nothing.
+    LocalIntJump {
+        op: BinaryOp,
+        slot: u16,
+        value: i32,
+        when: bool,
+        target: u32,
+    },
     /// `&&`: when the left operand is a falsy Bool or Null, replace it with
     /// `false` and jump; otherwise leave it.
     AndShort(u32),
@@ -262,6 +274,7 @@ impl Insn {
             | Binary(_)
             | Compound(_)
             | JumpIfFalse(_)
+            | JumpIfTrue(_)
             | SetLocalField { .. }
             | SetThisName { .. }
             | SetThisField { .. }
@@ -281,6 +294,7 @@ impl Insn {
             | HintName { .. }
             | ThisLength { .. }
             | ThisChar { .. }
+            | LocalIntJump { .. }
             | IterNext { .. }
             | IterEnd => 0,
             CallValue(nargs) => -(nargs as i32),

@@ -38,10 +38,14 @@ const MAX_IDLE_VMS: usize = 64;
 
 /// `RAYZOR_MACRO_VM_TRACE=1` logs every bytecode decision to stderr; it changes no behaviour.
 fn vm_trace(event: &str, name: &str, detail: &str) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("RAYZOR_MACRO_VM_TRACE").is_some()) {
+    if vm_trace_on() {
         eprintln!("macro-vm {event} {name} {detail}");
     }
+}
+
+fn vm_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAYZOR_MACRO_VM_TRACE").is_some())
 }
 
 /// Decides when a function body is compiled to bytecode.
@@ -2587,6 +2591,11 @@ impl MacroInterpreter {
         let tier = match compiled {
             Ok(chunk) => {
                 vm_trace("compiled", name, &chunk.scoped_kinds().join(","));
+                if vm_trace_on() {
+                    for (at, insn) in chunk.code.iter().enumerate() {
+                        vm_trace("code", name, &format!("{at} {insn:?}"));
+                    }
+                }
                 for (site, reason) in &chunk.delegated {
                     vm_trace("delegated", name, &format!("{site} {reason}"));
                 }
@@ -10217,6 +10226,131 @@ class Probe {
         assert_eq!(fields[18], "n0+n1+n2");
         assert_eq!(fields[19], "120");
         assert_eq!(fields[20], "13");
+    }
+
+    #[test]
+    fn conditions_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Conds {
+                public var hits = 0;
+                public function new() {}
+                function tick(value:Bool):Bool {
+                    hits++;
+                    return value;
+                }
+                public function classify(c:Int):String {
+                    var out = "";
+                    if (c == " ".code || c == "\t".code || c == 0x0C) out += "w";
+                    else if (c >= "0".code && c <= "9".code) out += "d";
+                    else if (!(c < 65) && c != 91 || c == 95) out += "a";
+                    else out += "?";
+                    return out;
+                }
+                public function scan(text:String):String {
+                    var out = "";
+                    var i = 0;
+                    while (i < text.length && !(text.charCodeAt(i) == "!".code)) {
+                        out += classify(text.charCodeAt(i));
+                        i++;
+                    }
+                    return out;
+                }
+                public function lazy():String {
+                    hits = 0;
+                    var a = tick(true) || tick(false);
+                    if (tick(false) && tick(true)) hits += 100;
+                    if (tick(true) || tick(true)) hits += 10;
+                    if (!tick(false) && (tick(true) || tick(false))) hits += 1000;
+                    return (a ? "y" : "n") + "," + hits;
+                }
+                public function numbers(x:Float, n:Null<Bool>):String {
+                    var out = [];
+                    var k = 3;
+                    if (x < 2) out.push("lt");
+                    if (x == 2) out.push("eq");
+                    if (k == 3 && x >= 2) out.push("both");
+                    if (n != null && n) out.push("n");
+                    var t = k > 2 && x > 1 ? "T" : "F";
+                    out.push(t);
+                    do {
+                        k--;
+                    } while (k > 0 && k != 1);
+                    out.push(k);
+                    return out.join(",");
+                }
+            }
+            class Probe {
+                public static macro function check() {
+                    var conds = new Conds();
+                    var out = [];
+                    out.push(conds.scan("ab 12_!zz"));
+                    out.push(conds.lazy());
+                    out.push(conds.numbers(1.5, null));
+                    out.push(conds.numbers(2, true));
+                    out.push(conds.numbers(3.5, false));
+                    return out.join("/");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut results = Vec::new();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                let value = interp
+                    .call_macro_def(&def, vec![], SourceLocation::unknown())
+                    .unwrap();
+                results.push((threshold, value));
+            }
+            if threshold.is_some() {
+                use crate::macro_system::bytecode::insn::Insn;
+                let classify = interp.method_chunk("Conds", "classify").unwrap();
+                assert!(
+                    classify
+                        .code
+                        .iter()
+                        .any(|insn| matches!(insn, Insn::LocalIntJump { .. }))
+                );
+                assert!(
+                    !classify
+                        .code
+                        .iter()
+                        .any(|insn| matches!(insn, Insn::AndShort(_) | Insn::OrShort(_)))
+                );
+                let scan = interp.method_chunk("Conds", "scan").unwrap();
+                assert!(
+                    scan.code
+                        .iter()
+                        .any(|insn| matches!(insn, Insn::JumpIfTrue(_)))
+                );
+            }
+        }
+        let first = &results[0].1;
+        for (threshold, value) in &results {
+            assert_eq!(value, first, "threshold {threshold:?}");
+        }
+        let MacroValue::String(text) = first else {
+            panic!("a string: {first:?}")
+        };
+        let fields: Vec<&str> = text.split('/').collect();
+        assert_eq!(fields[0], "aawdda");
+        assert_eq!(fields[1], "y,1015");
+        assert_eq!(fields[2], "lt,T,1");
+        assert_eq!(fields[3], "eq,both,n,T,1");
+        assert_eq!(fields[4], "both,T,1");
     }
 
     #[test]

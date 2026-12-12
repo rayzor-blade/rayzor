@@ -401,6 +401,45 @@ impl MacroVm {
                         ip = target as usize;
                     }
                 }
+                Insn::JumpIfTrue(target) => {
+                    let value = self.pop();
+                    let truthy = match value {
+                        MacroValue::Bool(flag) => flag,
+                        _ => value.is_truthy(),
+                    };
+                    discard(value);
+                    if truthy {
+                        ip = target as usize;
+                    }
+                }
+                Insn::LocalIntJump {
+                    op,
+                    slot,
+                    value,
+                    when,
+                    target,
+                } => {
+                    let right = i64::from(value);
+                    let truthy = if let MacroValue::Int(left) = self.stack[slot as usize] {
+                        int_test(op, left, right)
+                    } else {
+                        let left = copy_of(&self.stack[slot as usize]);
+                        let right = MacroValue::Int(right);
+                        let result = match fast_binary(op, &left, &right) {
+                            Some(result) => result,
+                            None => host.binary_values(&op, left, right, location!())?,
+                        };
+                        let truthy = match result {
+                            MacroValue::Bool(flag) => flag,
+                            _ => result.is_truthy(),
+                        };
+                        discard(result);
+                        truthy
+                    };
+                    if truthy == when {
+                        ip = target as usize;
+                    }
+                }
                 Insn::AndShort(target) => {
                     let top = self.stack.last_mut().expect("VM stack underflow");
                     if matches!(top, MacroValue::Bool(_) | MacroValue::Null) && !top.is_truthy() {
@@ -993,6 +1032,15 @@ fn copy_of(value: &MacroValue) -> MacroValue {
 
 /// `a op b` on two integers, for the operators `fast_binary` computes on them.
 #[inline(always)]
+/// `a op b` for a comparison `op`.
+fn int_test(op: BinaryOp, a: i64, b: i64) -> bool {
+    match op {
+        BinaryOp::Eq => a == b,
+        BinaryOp::NotEq => a != b,
+        _ => ordered(op, a.cmp(&b)),
+    }
+}
+
 fn int_binary(op: BinaryOp, a: i64, b: i64) -> Option<MacroValue> {
     use MacroValue::{Bool, Int};
     match op {

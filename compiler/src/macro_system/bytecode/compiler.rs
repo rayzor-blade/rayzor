@@ -38,6 +38,24 @@ impl CompileError {
 
 type Compiled<T = ()> = Result<T, CompileError>;
 
+/// The integer `expr` stands for in the source: a literal, or `"x".code`.
+fn int_constant(expr: &Expr) -> Option<i32> {
+    match &expr.kind {
+        ExprKind::Int(value) => i32::try_from(*value).ok(),
+        ExprKind::Field {
+            expr: base,
+            field,
+            is_optional: false,
+        } if field == "code" => {
+            let ExprKind::String(text) = &base.kind else {
+                return None;
+            };
+            i32::try_from(text.chars().next()? as u32).ok()
+        }
+        _ => None,
+    }
+}
+
 /// The interpreter-side name a `WriteBack` gives the receiver a method returned.
 pub const UPDATED: &str = "__vm_updated";
 
@@ -201,6 +219,8 @@ impl<'s> BytecodeCompiler<'s> {
         match &mut self.chunk.code[at] {
             Insn::Jump(to)
             | Insn::JumpIfFalse(to)
+            | Insn::JumpIfTrue(to)
+            | Insn::LocalIntJump { target: to, .. }
             | Insn::AndShort(to)
             | Insn::OrShort(to)
             | Insn::Match { miss: to, .. }
@@ -986,8 +1006,7 @@ impl<'s> BytecodeCompiler<'s> {
         ) && let ExprKind::Ident(name) = &left.kind
             && let Some(slot) = self.resolve(name)
             && !self.is_boxed(slot)
-            && let ExprKind::Int(value) = &right.kind
-            && let Ok(value) = i32::try_from(*value)
+            && let Some(value) = int_constant(right)
         {
             self.span = right.span;
             self.emit(Insn::LocalInt { op, slot, value });
@@ -1067,6 +1086,80 @@ impl<'s> BytecodeCompiler<'s> {
         Ok(())
     }
 
+    fn patch_all(&mut self, jumps: &[usize]) {
+        for &at in jumps {
+            self.patch(at);
+        }
+    }
+
+    /// Code that jumps when `cond` is truthy if `when` and falsy otherwise, and
+    /// falls through in the other case, without making a value of `&&`, `||` or
+    /// `!`. Returns the jumps for the caller to patch to the target.
+    fn jump_when(&mut self, cond: &Expr, when: bool) -> Compiled<Vec<usize>> {
+        // A condition that reads no local is the interpreter's to evaluate whole.
+        let structural = !self.hosted(cond);
+        match &cond.kind {
+            ExprKind::Paren(inner) => return self.jump_when(inner, when),
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+            } if structural => return self.jump_when(inner, !when),
+            ExprKind::Binary {
+                left,
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                right,
+            } if structural => {
+                // `a && b` fails when either fails, and `a || b` holds when either does.
+                let decides = *op == BinaryOp::Or;
+                if when == decides {
+                    let mut jumps = self.jump_when(left, when)?;
+                    jumps.extend(self.jump_when(right, when)?);
+                    return Ok(jumps);
+                }
+                let past = self.jump_when(left, decides)?;
+                let jumps = self.jump_when(right, when)?;
+                self.patch_all(&past);
+                return Ok(jumps);
+            }
+            ExprKind::Binary { left, op, right }
+                if structural
+                    && matches!(
+                        op,
+                        BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                    ) =>
+            {
+                if let ExprKind::Ident(name) = &left.kind
+                    && let Some(slot) = self.resolve(name)
+                    && !self.is_boxed(slot)
+                    && let Some(value) = int_constant(right)
+                {
+                    self.span = right.span;
+                    let at = self.emit(Insn::LocalIntJump {
+                        op: *op,
+                        slot,
+                        value,
+                        when,
+                        target: 0,
+                    });
+                    return Ok(vec![at]);
+                }
+            }
+            _ => {}
+        }
+        self.expr(cond)?;
+        let at = self.emit(if when {
+            Insn::JumpIfTrue(0)
+        } else {
+            Insn::JumpIfFalse(0)
+        });
+        Ok(vec![at])
+    }
+
     fn branch(
         &mut self,
         cond: &Expr,
@@ -1074,8 +1167,7 @@ impl<'s> BytecodeCompiler<'s> {
         else_branch: Option<&Expr>,
         wanted: bool,
     ) -> Compiled {
-        self.expr(cond)?;
-        let to_else = self.emit(Insn::JumpIfFalse(0));
+        let to_else = self.jump_when(cond, false)?;
         let depth = self.depth;
         let run = |this: &mut Self, branch: &Expr| {
             if wanted {
@@ -1086,10 +1178,10 @@ impl<'s> BytecodeCompiler<'s> {
         };
         run(self, then_branch)?;
         match (else_branch, wanted) {
-            (None, false) => self.patch(to_else),
+            (None, false) => self.patch_all(&to_else),
             (else_branch, _) => {
                 let to_end = self.emit(Insn::Jump(0));
-                self.patch(to_else);
+                self.patch_all(&to_else);
                 self.depth = depth;
                 match else_branch {
                     Some(branch) => run(self, branch)?,
@@ -1292,11 +1384,10 @@ impl<'s> BytecodeCompiler<'s> {
     fn while_loop(&mut self, cond: &Expr, body: &Expr) -> Compiled {
         let start = self.here();
         self.loop_start(Some(start));
-        self.expr(cond)?;
-        let exit = self.emit(Insn::JumpIfFalse(0));
+        let exit = self.jump_when(cond, false)?;
         self.effect(body)?;
         self.emit(Insn::Jump(start));
-        self.patch(exit);
+        self.patch_all(&exit);
         self.loop_end(start);
         self.emit(Insn::Null);
         Ok(())
@@ -1307,10 +1398,9 @@ impl<'s> BytecodeCompiler<'s> {
         self.loop_start(None);
         self.effect(body)?;
         let test = self.here();
-        self.expr(cond)?;
-        let exit = self.emit(Insn::JumpIfFalse(0));
+        let exit = self.jump_when(cond, false)?;
         self.emit(Insn::Jump(start));
-        self.patch(exit);
+        self.patch_all(&exit);
         self.loop_end(test);
         self.emit(Insn::Null);
         Ok(())
