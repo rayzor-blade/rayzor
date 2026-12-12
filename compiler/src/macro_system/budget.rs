@@ -63,8 +63,17 @@ pub fn require_effects(location: crate::tast::SourceLocation) -> Result<(), supe
     if previewing() {
         Err(super::MacroError::PreviewPending { location })
     } else {
+        EFFECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+}
+
+static EFFECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many external effects macros have been allowed to have, which a
+/// lookup of the file system outlasts only while it is unchanged.
+pub fn effects_allowed() -> u64 {
+    EFFECTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Restores the previous budget when dropped.

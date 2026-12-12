@@ -3,7 +3,7 @@
 use super::insn::Insn;
 use crate::macro_system::interpreter::{expr_enum_value, pattern_of_expr};
 use crate::macro_system::object_fields::{FieldCache, Shape};
-use crate::macro_system::value::MacroValue;
+use crate::macro_system::value::{MacroValue, Primitive};
 use crate::tast::SourceLocation;
 use parser::{BinaryOp, Expr, ExprKind, Pattern, Span, Type};
 use std::sync::{Arc, OnceLock};
@@ -37,6 +37,8 @@ pub struct Chunk {
     /// Syntax the interpreter evaluates or resolves a call against.
     pub exprs: Vec<Arc<Expr>>,
     pub types: Vec<Type>,
+    /// The basic type each of `types` names, if it is one.
+    pub type_primitives: Vec<Option<Primitive>>,
     /// The field names of each object literal, in evaluation order.
     pub shapes: Vec<Arc<Shape>>,
     /// One for each `GetField`, where it found its field last.
@@ -65,6 +67,7 @@ impl Chunk {
             constants: Vec::new(),
             exprs: Vec::new(),
             types: Vec::new(),
+            type_primitives: Vec::new(),
             shapes: Vec::new(),
             field_caches: Vec::new(),
             patterns: Vec::new(),
@@ -134,6 +137,7 @@ impl Chunk {
 
     pub fn ty(&mut self, ty: &Type) -> u16 {
         self.types.push(ty.clone());
+        self.type_primitives.push(Primitive::of(ty));
         u16::try_from(self.types.len() - 1).expect("type pool overflow")
     }
 }

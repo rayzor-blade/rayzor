@@ -26,6 +26,7 @@ pub struct MethodInfo {
     pub params: Vec<FunctionParam>,
     pub body: Arc<Expr>,
     pub is_static: bool,
+    pub is_inline: bool,
     pub return_type: Option<parser::Type>,
     pub owner: String,
     pub location: crate::tast::SourceLocation,
@@ -953,6 +954,7 @@ impl ClassRegistry {
                                 params: func.params.clone(),
                                 body,
                                 is_static,
+                                is_inline: field.modifiers.contains(&Modifier::Inline),
                                 return_type: func.return_type.clone(),
                                 owner: qualified_name.clone(),
                                 location: locations
@@ -1099,7 +1101,12 @@ impl ClassRegistry {
         let relative = format!("{}.hx", module.replace('.', "/"));
         let source = self.class_paths.iter().find_map(|root| {
             let path = root.join(&relative);
-            let path = path.canonicalize().unwrap_or(path);
+            // A path that is not there has no links to follow.
+            let path = if path.exists() {
+                path.canonicalize().unwrap_or(path)
+            } else {
+                path
+            };
             let source = self
                 .source_overrides
                 .get(&path)

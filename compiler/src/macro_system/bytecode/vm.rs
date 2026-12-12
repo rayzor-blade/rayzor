@@ -441,7 +441,9 @@ impl MacroVm {
                         unreachable!("a method name is a string constant")
                     };
                     let started = self.started();
-                    let (value, updated) = host.vm_method(&receiver, method, args, location!())?;
+                    let site = (std::ptr::from_ref(chunk) as usize, ip as u32);
+                    let (value, updated) =
+                        host.vm_method(&receiver, method, args, site, location!())?;
                     self.note(started, || format!("method.{method}"));
                     if let Some(updated) = updated {
                         if place == WRITE_BACK {
@@ -714,7 +716,14 @@ impl MacroVm {
                 }
                 Insn::Coerce(index) => {
                     let value = self.pop();
-                    let value = host.vm_coerce(value, &chunk.types[index as usize], location!())?;
+                    let value = match chunk.type_primitives[index as usize] {
+                        Some(primitive)
+                            if primitive.accepts(&value) && !host.vm_primitives_shadowed() =>
+                        {
+                            value
+                        }
+                        _ => host.vm_coerce(value, &chunk.types[index as usize], location!())?,
+                    };
                     self.stack.push(value);
                 }
                 Insn::IterStart => {

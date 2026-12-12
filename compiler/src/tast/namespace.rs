@@ -163,6 +163,37 @@ pub struct NamespaceResolver {
 
     /// Type names each module declares, by package path then module name
     module_types: BTreeMap<Vec<InternedString>, BTreeMap<InternedString, BTreeSet<InternedString>>>,
+
+    /// What searches of the file system found, as of the effects macros had
+    /// been allowed when they were made.
+    #[serde(skip)]
+    found: std::sync::Mutex<Probes>,
+}
+
+/// The answers the file system gave the resolver, good while macros have had
+/// no effect and the class paths are the same.
+#[derive(Default)]
+struct Probes {
+    generation: u64,
+    searched: rustc_hash::FxHashMap<String, std::sync::Arc<Searched>>,
+    /// Where each path that exists leads once links are followed.
+    canonical: rustc_hash::FxHashMap<PathBuf, PathBuf>,
+    /// The names in each directory looked into, none where it cannot be read.
+    listings: rustc_hash::FxHashMap<PathBuf, Option<BTreeSet<std::ffi::OsString>>>,
+}
+
+/// Where a qualified path was found.
+struct Searched {
+    /// Every module file of that name, in class path order.
+    modules: Vec<PathBuf>,
+    /// The module declaring it as a sub-type, when no module has its name.
+    declared: Option<PathBuf>,
+}
+
+impl Searched {
+    fn first(&self) -> Option<PathBuf> {
+        self.modules.first().or(self.declared.as_ref()).cloned()
+    }
 }
 
 impl NamespaceResolver {
@@ -177,6 +208,7 @@ impl NamespaceResolver {
             source_paths: Vec::new(),
             stdlib_paths: Vec::new(),
             module_types: BTreeMap::new(),
+            found: Default::default(),
         };
 
         // Create root package
@@ -190,6 +222,53 @@ impl NamespaceResolver {
     /// Set source paths for user code (checked first during import resolution)
     pub fn set_source_paths(&mut self, paths: Vec<PathBuf>) {
         self.source_paths = paths;
+        self.forget_searches();
+    }
+
+    fn forget_searches(&mut self) {
+        *self.found.get_mut().unwrap_or_else(|e| e.into_inner()) = Probes::default();
+    }
+
+    /// `base/rel` exists with every component of `rel` spelled as on disk. A
+    /// case-insensitive filesystem would otherwise give `MOTION.hx` for
+    /// `Motion.hx`, where Haxe resolves modules case-sensitively. A directory
+    /// is read once, so a module that is not there costs no lookup.
+    fn module_exists(&self, base: &std::path::Path, rel: &str) -> bool {
+        let mut dir = base.to_path_buf();
+        for part in rel.split('/').filter(|part| !part.is_empty()) {
+            let listed = self.probed(|probes| {
+                probes
+                    .listings
+                    .entry(dir.clone())
+                    .or_insert_with(|| {
+                        std::fs::read_dir(&dir).ok().map(|entries| {
+                            entries.flatten().map(|entry| entry.file_name()).collect()
+                        })
+                    })
+                    .as_ref()
+                    .map(|names| names.contains(std::ffi::OsStr::new(part)))
+            });
+            // An unreadable directory keeps the plain existence answer.
+            if listed == Some(false) {
+                return false;
+            }
+            dir.push(part);
+        }
+        base.join(rel).exists()
+    }
+
+    /// Runs `read` on the answers the file system has given, which are
+    /// dropped once macros have had an effect.
+    fn probed<R>(&self, read: impl FnOnce(&mut Probes) -> R) -> R {
+        let generation = crate::macro_system::budget::effects_allowed();
+        let mut probes = self.found.lock().unwrap_or_else(|e| e.into_inner());
+        if probes.generation != generation {
+            *probes = Probes {
+                generation,
+                ..Probes::default()
+            };
+        }
+        read(&mut probes)
     }
 
     /// Add an additional source path (e.g. from an rpkg package).
@@ -200,6 +279,7 @@ impl NamespaceResolver {
     pub fn add_source_path(&mut self, path: PathBuf) {
         if !self.source_paths.contains(&path) {
             self.source_paths.push(path);
+            self.forget_searches();
         }
     }
 
@@ -215,10 +295,12 @@ impl NamespaceResolver {
             .collect();
         self.source_paths.iter_mut().for_each(&moved);
         self.stdlib_paths.iter_mut().for_each(&moved);
+        self.forget_searches();
     }
 
     pub fn set_stdlib_paths(&mut self, paths: Vec<PathBuf>) {
         self.stdlib_paths = paths;
+        self.forget_searches();
     }
 
     /// Record the types declared by module `module` of `package`.
@@ -257,8 +339,17 @@ impl NamespaceResolver {
 
     /// Check if a file has been loaded
     pub fn is_file_loaded(&self, path: &std::path::Path) -> bool {
-        let identity = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        self.loaded_files.contains(&identity)
+        if let Some(identity) = self.probed(|probes| probes.canonical.get(path).cloned()) {
+            return self.loaded_files.contains(&identity);
+        }
+        match path.canonicalize() {
+            Ok(identity) => {
+                let loaded = self.loaded_files.contains(&identity);
+                self.probed(|probes| probes.canonical.insert(path.to_path_buf(), identity));
+                loaded
+            }
+            Err(_) => self.loaded_files.contains(path),
+        }
     }
 
     /// Get all loaded files
@@ -276,20 +367,10 @@ impl NamespaceResolver {
     /// Returns the first existing file path found, or None if not found
     /// Check if a qualified path refers to a file that is already loaded
     pub fn is_qualified_path_loaded(&self, qualified_path: &str) -> bool {
-        let file_path = qualified_path.replace('.', "/") + ".hx";
-        for source_path in &self.source_paths {
-            let full_path = source_path.join(&file_path);
-            if module_file_exists(source_path, &file_path) && self.is_file_loaded(&full_path) {
-                return true;
-            }
-        }
-        for stdlib_path in &self.stdlib_paths {
-            let full_path = stdlib_path.join(&file_path);
-            if module_file_exists(stdlib_path, &file_path) && self.is_file_loaded(&full_path) {
-                return true;
-            }
-        }
-        false
+        self.search(qualified_path)
+            .modules
+            .iter()
+            .any(|module| self.is_file_loaded(module))
     }
 
     pub fn resolve_qualified_path_to_file(&self, qualified_path: &str) -> Option<PathBuf> {
@@ -308,34 +389,60 @@ impl NamespaceResolver {
         qualified_path: &str,
         check_loaded: bool,
     ) -> Option<PathBuf> {
+        let found = self.find_module_file(qualified_path)?;
+        if check_loaded && self.is_file_loaded(&found) {
+            // Already loaded from cache - skip
+            return None;
+        }
+        Some(found)
+    }
+
+    /// The file `qualified_path` names.
+    fn find_module_file(&self, qualified_path: &str) -> Option<PathBuf> {
+        self.search(qualified_path).first()
+    }
+
+    /// Looks for `qualified_path` in the class paths, once while the file
+    /// system is unchanged by macros and the class paths are the same.
+    fn search(&self, qualified_path: &str) -> std::sync::Arc<Searched> {
+        if let Some(known) = self.probed(|probes| probes.searched.get(qualified_path).cloned()) {
+            return known;
+        }
+        let searched = std::sync::Arc::new(self.search_module_files(qualified_path));
+        self.probed(|probes| {
+            probes
+                .searched
+                .insert(qualified_path.to_string(), std::sync::Arc::clone(&searched))
+        });
+        searched
+    }
+
+    fn search_module_files(&self, qualified_path: &str) -> Searched {
         // Convert qualified path to file path
         // "haxe.iterators.ArrayIterator" -> "haxe/iterators/ArrayIterator.hx"
         let file_path = qualified_path.replace('.', "/") + ".hx";
 
-        // First check source paths (user workspace)
-        for source_path in &self.source_paths {
-            let full_path = source_path.join(&file_path);
-            if module_file_exists(source_path, &file_path) {
-                if check_loaded && self.is_file_loaded(&full_path) {
-                    // Already loaded from cache - skip
-                    return None;
-                }
-                return Some(full_path);
-            }
+        // Source paths (user workspace) come first, then the standard library.
+        let modules: Vec<PathBuf> = self
+            .source_paths
+            .iter()
+            .chain(self.stdlib_paths.iter())
+            .filter(|base| self.module_exists(base, &file_path))
+            .map(|base| base.join(&file_path))
+            .collect();
+        if !modules.is_empty() {
+            return Searched {
+                modules,
+                declared: None,
+            };
         }
-
-        // Then check stdlib paths
-        for stdlib_path in &self.stdlib_paths {
-            let full_path = stdlib_path.join(&file_path);
-            if module_file_exists(stdlib_path, &file_path) {
-                if check_loaded && self.is_file_loaded(&full_path) {
-                    // Already loaded from cache - skip
-                    return None;
-                }
-                return Some(full_path);
-            }
+        Searched {
+            modules,
+            declared: self.search_declaring_module(qualified_path),
         }
+    }
 
+    fn search_declaring_module(&self, qualified_path: &str) -> Option<PathBuf> {
         // Sub-type resolution: Haxe modules can contain multiple types.
         // For "rayzor.gpu.GraphicsTypes.TextureUsage", try each possible split:
         //   rayzor/gpu/GraphicsTypes.hx containing "class TextureUsage"
@@ -359,13 +466,10 @@ impl NamespaceResolver {
                 let all_paths = self.source_paths.iter().chain(self.stdlib_paths.iter());
                 for base in all_paths {
                     let full_path = base.join(&module_path);
-                    if module_file_exists(base, &module_path) {
+                    if self.module_exists(base, &module_path) {
                         if let Ok(content) = std::fs::read_to_string(&full_path) {
                             let declares = Self::declaring_keyword(&content, sub_type).is_some();
                             if declares {
-                                if check_loaded && self.is_file_loaded(&full_path) {
-                                    return None;
-                                }
                                 return Some(full_path);
                             }
                         }
@@ -408,12 +512,9 @@ impl NamespaceResolver {
     /// module at `qualified_path`, in declaration order: what `using` of that
     /// module brings into scope.
     pub fn module_class_names(&self, qualified_path: &str) -> Vec<String> {
-        let file_path = qualified_path.replace('.', "/") + ".hx";
-        self.source_paths
-            .iter()
-            .chain(self.stdlib_paths.iter())
-            .find(|base| module_file_exists(base, &file_path))
-            .map(|base| base.join(&file_path))
+        self.search(qualified_path)
+            .modules
+            .first()
             .and_then(|file| std::fs::read_to_string(file).ok())
             .map(|content| Self::top_level_class_names(&content))
             .unwrap_or_default()
@@ -637,40 +738,6 @@ impl NamespaceResolver {
     }
 }
 
-/// `base/rel` exists with every component of `rel` spelled as on disk. A
-/// case-insensitive filesystem would otherwise give `MOTION.hx` for `Motion.hx`,
-/// where Haxe resolves modules case-sensitively.
-fn module_file_exists(base: &std::path::Path, rel: &str) -> bool {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Mutex;
-    static LISTINGS: Mutex<BTreeMap<PathBuf, Option<BTreeSet<std::ffi::OsString>>>> =
-        Mutex::new(BTreeMap::new());
-    if !base.join(rel).exists() {
-        return false;
-    }
-    let mut dir = base.to_path_buf();
-    for part in rel.split('/').filter(|p| !p.is_empty()) {
-        let listed = {
-            let mut cache = LISTINGS.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .entry(dir.clone())
-                .or_insert_with(|| {
-                    std::fs::read_dir(&dir)
-                        .ok()
-                        .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
-                })
-                .as_ref()
-                .map(|names| names.contains(std::ffi::OsStr::new(part)))
-        };
-        // An unreadable directory keeps the plain existence answer.
-        if listed == Some(false) {
-            return false;
-        }
-        dir.push(part);
-    }
-    true
-}
-
 /// Import resolver for managing import visibility and precedence
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ImportResolver {
@@ -791,14 +858,15 @@ mod tests {
     #[test]
     fn module_files_match_case_exactly() {
         let dir = std::env::temp_dir().join(format!("rz-case-{}", std::process::id()));
+        let resolver = NamespaceResolver::new();
         std::fs::create_dir_all(dir.join("pkg")).unwrap();
         std::fs::write(dir.join("Motion.hx"), "class Motion {}").unwrap();
         std::fs::write(dir.join("pkg/Css.hx"), "class Css {}").unwrap();
-        assert!(module_file_exists(&dir, "Motion.hx"));
-        assert!(module_file_exists(&dir, "pkg/Css.hx"));
-        assert!(!module_file_exists(&dir, "MOTION.hx"));
-        assert!(!module_file_exists(&dir, "PKG/Css.hx"));
-        assert!(!module_file_exists(&dir, "pkg/CSS.hx"));
+        assert!(resolver.module_exists(&dir, "Motion.hx"));
+        assert!(resolver.module_exists(&dir, "pkg/Css.hx"));
+        assert!(!resolver.module_exists(&dir, "MOTION.hx"));
+        assert!(!resolver.module_exists(&dir, "PKG/Css.hx"));
+        assert!(!resolver.module_exists(&dir, "pkg/CSS.hx"));
         std::fs::remove_file(dir.join("Motion.hx")).ok();
         std::fs::remove_file(dir.join("pkg/Css.hx")).ok();
     }

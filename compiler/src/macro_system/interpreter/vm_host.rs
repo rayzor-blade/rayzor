@@ -12,8 +12,23 @@ impl MacroInterpreter {
         receiver: &MacroValue,
         method: &str,
         args: Vec<MacroValue>,
+        site: (usize, u32),
         location: SourceLocation,
     ) -> Result<(MacroValue, Option<MacroValue>), MacroError> {
+        if let MacroValue::Object(_) = receiver {
+            if let Some(call) = self.object_calls.get(&site)
+                && call.method.fits(args.len())
+                && is_class_of(Some(receiver), Some(&call.class))
+                && has_no_field(Some(receiver), method)
+            {
+                let method = Arc::clone(&call.method);
+                let cell = Arc::new(std::sync::Mutex::new(receiver.clone()));
+                let result = self.call_prepared(&method, args, Some(&cell), location);
+                self.updated_this = None;
+                return result.map(|value| (value, None));
+            }
+            return self.resolve_method(receiver, method, args, site, location);
+        }
         if let Some(result) = receiver.mutate_map(method, &args) {
             return Ok((result, None));
         }
@@ -24,6 +39,49 @@ impl MacroInterpreter {
             .take()
             .filter(|_| matches!(receiver, MacroValue::Abstract(..)));
         Ok((result, updated))
+    }
+
+    /// `vm_method` on an object that has no remembered target: resolved in
+    /// full, and remembered when it reached a method of its class.
+    #[inline(never)]
+    fn resolve_method(
+        &mut self,
+        receiver: &MacroValue,
+        method: &str,
+        args: Vec<MacroValue>,
+        site: (usize, u32),
+        location: SourceLocation,
+    ) -> Result<(MacroValue, Option<MacroValue>), MacroError> {
+        if let Some(result) = receiver.mutate_map(method, &args) {
+            return Ok((result, None));
+        }
+        let target = Arc::new(std::sync::Mutex::new(None));
+        self.record = Some(Record {
+            name: method.to_string(),
+            depth: self.call_depth,
+            target: Arc::clone(&target),
+        });
+        self.updated_this = None;
+        let result = self.method_call(receiver, method, args, location);
+        self.record = None;
+        self.updated_this = None;
+        let reached = target.lock().expect("call record lock poisoned").take();
+        if let Some((prepared, true)) = reached
+            && let MacroValue::Object(object) = receiver
+            && method != "toString"
+            && !object.with(|fields| fields.contains_key("expr"))
+            && let Some(class) = class_of_plain(Some(receiver))
+            && !HOST_TYPES.contains(&&*class)
+        {
+            self.object_calls.insert(
+                site,
+                ObjectCall {
+                    class,
+                    method: prepared,
+                },
+            );
+        }
+        result.map(|value| (value, None))
     }
 
     /// Match `value` against `pattern` with the interpreter's matcher. Returns
@@ -134,6 +192,7 @@ impl MacroInterpreter {
             && Arc::ptr_eq(&self.import_map, &call.imports)
             && call.method.fits(args.len())
             && is_class_of(this, call.this_class.as_ref())
+            && (!call.instance || has_no_field(this, name))
             && (!self.env.has_variables()
                 || (!self.env.contains(name)
                     && (call.this_class.is_some() || !self.env.contains("this"))))
@@ -155,9 +214,24 @@ impl MacroInterpreter {
             self.updated_this = None;
             return result;
         }
+        self.resolve_call(callee, name, site, args, this, location)
+    }
+
+    /// `vm_call_host` for a call that has no remembered target: resolved in
+    /// full, and remembered when it reached a sibling method.
+    #[inline(never)]
+    fn resolve_call(
+        &mut self,
+        callee: &Arc<Expr>,
+        name: &str,
+        site: usize,
+        args: Vec<MacroValue>,
+        this: Option<&MacroValue>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
         let target = Arc::new(std::sync::Mutex::new(None));
         self.record = Some(Record {
-            name: name.clone(),
+            name: name.to_string(),
             depth: self.call_depth,
             target: Arc::clone(&target),
         });
@@ -236,6 +310,11 @@ impl MacroInterpreter {
         location: SourceLocation,
     ) -> Result<(), MacroError> {
         self.assign_place(target, value, location).map(|_| ())
+    }
+
+    /// Whether an import in scope names a type like a basic one.
+    pub(crate) fn vm_primitives_shadowed(&mut self) -> bool {
+        self.primitives_shadowed()
     }
 
     pub(crate) fn vm_index(
@@ -384,6 +463,24 @@ impl MacroInterpreter {
     }
 }
 
+/// Classes whose instances the macro runtime implements itself, ahead of any
+/// method their source declares.
+const HOST_TYPES: [&str; 13] = [
+    "Date",
+    "haxe.io.Bytes",
+    "sys.io.FileInput",
+    "sys.io.FileOutput",
+    "sys.io.Stdout",
+    "sys.io.Stderr",
+    "EReg",
+    "StringBuf",
+    "sys.io.ProcessOutput",
+    "sys.io.ProcessStdout",
+    "sys.io.Process",
+    "haxe.iterators.ArrayIterator",
+    "IntIterator",
+];
+
 /// The class name of `this` when it is an instance of a class that holds no
 /// entries the macro runtime keeps for itself besides the class.
 fn class_of_plain(this: Option<&MacroValue>) -> Option<Arc<str>> {
@@ -399,6 +496,15 @@ fn class_of_plain(this: Option<&MacroValue>) -> Option<Arc<str>> {
             .all(|key| key == "__type__" || !ObjectFields::is_internal(key));
         plain.then(|| Arc::clone(class))
     })
+}
+
+/// Whether `value` is no object with a field named `name`, which a call of
+/// that name reaches before any method.
+fn has_no_field(value: Option<&MacroValue>, name: &str) -> bool {
+    match value {
+        Some(MacroValue::Object(object)) => !object.with(|fields| fields.contains_key(name)),
+        _ => true,
+    }
 }
 
 /// Whether `this` is an instance of the class `wanted`, or has none when

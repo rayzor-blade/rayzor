@@ -192,10 +192,19 @@ impl Environment {
         &self,
         used_names: &std::collections::BTreeSet<String>,
     ) -> BTreeMap<String, VariableBinding> {
+        self.capture_used_with(used_names, false)
+    }
+
+    /// `capture_used`, and `this` as well when `receiver` says so.
+    pub fn capture_used_with(
+        &self,
+        used_names: &std::collections::BTreeSet<String>,
+        receiver: bool,
+    ) -> BTreeMap<String, VariableBinding> {
         let mut captured = BTreeMap::new();
         // From outermost to innermost so inner scopes shadow outer
         for (name, value) in &self.vars {
-            if used_names.contains(name) {
+            if used_names.contains(name) || (receiver && name == "this") {
                 captured.insert(name.clone(), value.clone());
             }
         }

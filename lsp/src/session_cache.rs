@@ -31,6 +31,15 @@ pub(crate) struct Inputs {
     pub reusable: bool,
 }
 
+/// What reading a directory showed of one of its entries.
+enum Listed {
+    /// A class path root or a link, which is resolved and examined.
+    Unknown,
+    Dir,
+    /// A file named `.hx`.
+    Source,
+}
+
 impl Inputs {
     pub fn capture(key: &SessionKey, open_files: &HashMap<String, String>) -> Self {
         let mut inputs = Self {
@@ -60,27 +69,37 @@ impl Inputs {
             reusable: true,
         };
         let mut visited = BTreeSet::new();
-        let mut pending: Vec<_> = key
+        let mut pending: Vec<(PathBuf, Listed)> = key
             .class_paths
             .iter()
             .chain(&key.stdlib_paths)
-            .cloned()
+            .map(|path| (path.clone(), Listed::Unknown))
             .collect();
-        while let Some(path) = pending.pop() {
-            let is_source = path.extension().is_some_and(|extension| extension == "hx");
-            let path = canonical(&path);
+        while let Some((path, listed)) = pending.pop() {
+            // An entry of a directory that is not a link is canonical and its
+            // kind is known; a root or a link is resolved and examined.
+            let (path, is_dir, is_source) = match listed {
+                Listed::Dir => (path, true, false),
+                Listed::Source => (path, false, true),
+                Listed::Unknown => {
+                    let is_source = path.extension().is_some_and(|extension| extension == "hx");
+                    let path = canonical(&path);
+                    let Ok(metadata) = std::fs::metadata(&path) else {
+                        // A nonexistent optional class path is represented by its
+                        // absence; if it appears, the next capture differs.
+                        continue;
+                    };
+                    let is_dir = metadata.is_dir();
+                    (path, is_dir, is_source && !is_dir)
+                }
+            };
             if !visited.insert(path.clone()) {
                 continue;
             }
-            let Ok(metadata) = std::fs::metadata(&path) else {
-                // A nonexistent optional class path is represented by its
-                // absence; if it appears, the next capture differs.
-                continue;
-            };
-            if !metadata.is_dir() && is_source {
+            if is_source {
                 inputs.files.insert(path.clone());
             }
-            if metadata.is_dir() {
+            if is_dir {
                 match std::fs::read_dir(&path) {
                     Ok(entries) => {
                         for entry in entries {
@@ -108,14 +127,16 @@ impl Inputs {
                             {
                                 continue;
                             }
-                            if kind.is_dir()
-                                || kind.is_symlink()
-                                || entry
-                                    .path()
-                                    .extension()
-                                    .is_some_and(|extension| extension == "hx")
+                            if kind.is_dir() {
+                                pending.push((entry.path(), Listed::Dir));
+                            } else if kind.is_symlink() {
+                                pending.push((entry.path(), Listed::Unknown));
+                            } else if entry
+                                .path()
+                                .extension()
+                                .is_some_and(|extension| extension == "hx")
                             {
-                                pending.push(entry.path());
+                                pending.push((entry.path(), Listed::Source));
                             }
                         }
                     }

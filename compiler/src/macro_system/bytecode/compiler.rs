@@ -10,7 +10,9 @@ use super::insn::{CELL_PLACE, Fast, Insn, MathFn, NO_PLACE, WRITE_BACK};
 use super::walk;
 use crate::macro_system::interpreter::{expr_enum_value, pattern_of_expr};
 use crate::macro_system::value::{MacroParam, MacroValue};
-use parser::{AssignOp, BinaryOp, BlockElement, Case, Expr, ExprKind, Pattern, Span, UnaryOp};
+use parser::{
+    AssignOp, BinaryOp, BlockElement, Case, Expr, ExprKind, Pattern, Span, Type, UnaryOp,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -58,7 +60,35 @@ struct LoopContext {
     breaks: Vec<usize>,
 }
 
-pub struct BytecodeCompiler {
+/// A static method of the class being compiled, which a call to it names by
+/// its bare name and the compiler may expand in place.
+pub struct InlineMethod {
+    pub params: Vec<(String, Option<Type>)>,
+    pub body: Arc<Expr>,
+    pub return_type: Option<Type>,
+}
+
+/// The expression a method of one expression returns, when it has that shape.
+fn returned(body: &Expr) -> Option<&Expr> {
+    match &body.kind {
+        ExprKind::Return(Some(value)) => Some(value),
+        ExprKind::Block(items) => match items.as_slice() {
+            [BlockElement::Expr(item)] => match &item.kind {
+                ExprKind::Return(Some(value)) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Larger bodies are called, not expanded.
+const INLINE_NODES: usize = 48;
+/// How many expansions may nest.
+const INLINE_DEPTH: u32 = 3;
+
+pub struct BytecodeCompiler<'s> {
     chunk: Chunk,
     scopes: Vec<BTreeMap<String, u16>>,
     next_slot: u16,
@@ -73,12 +103,19 @@ pub struct BytecodeCompiler {
     boxed_slots: BTreeSet<u16>,
     /// The instance fields of the class, for the body of one of its methods.
     instance: Option<BTreeSet<String>>,
+    /// The static methods of the class that calls may expand.
+    statics: &'s dyn Fn(&str) -> Option<InlineMethod>,
+    /// How many expansions are being compiled. Inside one, only the method's
+    /// own parameters are locals and nothing is left to the interpreter.
+    inlining: u32,
+    /// The first of `scopes` that names resolve in.
+    barrier: usize,
     loops: Vec<LoopContext>,
     depth: i32,
     span: Span,
 }
 
-impl BytecodeCompiler {
+impl<'s> BytecodeCompiler<'s> {
     /// `instance` holds the instance fields of the class when `body` is one of
     /// its methods, which run with `this` bound.
     pub fn compile(
@@ -86,6 +123,7 @@ impl BytecodeCompiler {
         params: &[MacroParam],
         body: &Expr,
         instance: Option<BTreeSet<String>>,
+        statics: &'s dyn Fn(&str) -> Option<InlineMethod>,
     ) -> Compiled<Chunk> {
         let facts = walk::facts(body);
         if instance.is_some() && facts.this_assigned {
@@ -112,6 +150,9 @@ impl BytecodeCompiler {
             boxed,
             boxed_slots: BTreeSet::new(),
             instance,
+            statics,
+            inlining: 0,
+            barrier: 0,
             loops: Vec::new(),
             depth: 0,
             span: body.span,
@@ -175,7 +216,7 @@ impl BytecodeCompiler {
     fn define(&mut self, name: &str) -> u16 {
         let slot = self.next_slot;
         self.next_slot += 1;
-        if self.boxed.contains(name) {
+        if self.inlining == 0 && self.boxed.contains(name) {
             self.boxed_slots.insert(slot);
         }
         self.scopes
@@ -186,7 +227,7 @@ impl BytecodeCompiler {
     }
 
     fn resolve(&self, name: &str) -> Option<u16> {
-        self.scopes
+        self.scopes[self.barrier..]
             .iter()
             .rev()
             .find_map(|scope| scope.get(name).copied())
@@ -195,9 +236,11 @@ impl BytecodeCompiler {
     /// Whether the bare name is a field of the running instance, with no local
     /// of that name in scope.
     fn this_field(&self, name: &str) -> bool {
-        self.instance
-            .as_ref()
-            .is_some_and(|fields| fields.contains(name))
+        self.inlining == 0
+            && self
+                .instance
+                .as_ref()
+                .is_some_and(|fields| fields.contains(name))
             && self.resolve(name).is_none()
     }
 
@@ -262,7 +305,7 @@ impl BytecodeCompiler {
     fn effect(&mut self, expr: &Expr) -> Compiled {
         let mark = self.mark();
         match self.effect_native(expr) {
-            Err(refusal) if Self::scopable(expr) => {
+            Err(refusal) if self.inlining == 0 && Self::scopable(expr) => {
                 self.rewind(&mark);
                 let reason = refusal.message.clone();
                 self.scoped(expr).map_err(|why| refusal.also_scoped(why))?;
@@ -313,7 +356,7 @@ impl BytecodeCompiler {
     fn expr(&mut self, expr: &Expr) -> Compiled {
         let mark = self.mark();
         match self.expr_native(expr) {
-            Err(refusal) if Self::scopable(expr) => {
+            Err(refusal) if self.inlining == 0 && Self::scopable(expr) => {
                 self.rewind(&mark);
                 let reason = refusal.message.clone();
                 self.scoped(expr).map_err(|why| refusal.also_scoped(why))?;
@@ -1224,6 +1267,89 @@ impl BytecodeCompiler {
         Ok(())
     }
 
+    /// Expands the call `name(args)` to a static method of the class where
+    /// its body is one expression that reads nothing but its parameters.
+    /// Returns whether it did.
+    fn inline_call(&mut self, name: &str, call: &Expr, args: &[Expr]) -> bool {
+        if self.inlining >= INLINE_DEPTH || self.this_field(name) {
+            return false;
+        }
+        let Some(method) = (self.statics)(name) else {
+            return false;
+        };
+        if method.params.len() != args.len() {
+            return false;
+        }
+        let mark = self.mark();
+        if self.expand(&method, call, args).is_ok() {
+            return true;
+        }
+        self.rewind(&mark);
+        false
+    }
+
+    fn expand(&mut self, method: &InlineMethod, call: &Expr, args: &[Expr]) -> Compiled {
+        let Some(result) = returned(&method.body) else {
+            return self.refuse("a method that is not one returned expression");
+        };
+        let facts = walk::facts(result);
+        if facts.nodes > INLINE_NODES
+            || facts.this
+            || facts.quoted
+            || facts.opaque
+            || facts.loop_flow
+            || facts.retains
+            || !facts.assigned.is_empty()
+            || !facts.declared.is_empty()
+        {
+            return self.refuse("a method too large or too involved to expand");
+        }
+        // The arguments are the caller's, and are all evaluated before any
+        // parameter is bound.
+        for (arg, (_, ty)) in args.iter().zip(&method.params) {
+            self.value(arg)?;
+            if let Some(ty) = ty {
+                self.span = arg.span;
+                let index = self.chunk.ty(ty);
+                self.emit(Insn::Coerce(index));
+            }
+        }
+        let outer = self.barrier;
+        let added: Vec<String> = method
+            .params
+            .iter()
+            .filter(|(name, _)| !self.bound.contains(name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.bound.extend(added.iter().cloned());
+        self.scopes.push(BTreeMap::new());
+        self.barrier = self.scopes.len() - 1;
+        self.inlining += 1;
+        let slots: Vec<u16> = method
+            .params
+            .iter()
+            .map(|(name, _)| self.define(name))
+            .collect();
+        self.span = call.span;
+        for slot in slots.iter().rev() {
+            self.emit(Insn::Store(*slot));
+        }
+        let compiled = self.value(result).map(|()| {
+            if let Some(ty) = &method.return_type {
+                self.span = result.span;
+                let index = self.chunk.ty(ty);
+                self.emit(Insn::Coerce(index));
+            }
+        });
+        self.inlining -= 1;
+        self.barrier = outer;
+        self.scopes.pop();
+        for name in &added {
+            self.bound.remove(name);
+        }
+        compiled
+    }
+
     fn call(&mut self, call: &Expr, callee: &Expr, args: &[Expr]) -> Compiled {
         if args
             .iter()
@@ -1240,6 +1366,12 @@ impl BytecodeCompiler {
             u8::try_from(args.len()).or_else(|_| self.refuse("a call with many arguments"))?;
         match &callee.kind {
             ExprKind::Ident(name) if self.resolve(name).is_none() => {
+                if self.inline_call(name, call, args) {
+                    return Ok(());
+                }
+                if self.inlining > 0 && self.bound.contains(name) {
+                    return self.refuse("a call that a name of the caller could shadow");
+                }
                 for arg in args {
                     self.value(arg)?;
                 }

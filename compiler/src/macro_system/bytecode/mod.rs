@@ -20,6 +20,6 @@ pub mod vm;
 mod walk;
 
 pub use chunk::{Chunk, Scope, ScopedLocal};
-pub use compiler::{BytecodeCompiler, CompileError, UPDATED};
+pub use compiler::{BytecodeCompiler, CompileError, InlineMethod, UPDATED};
 pub(crate) use vm::Iter;
 pub use vm::MacroVm;

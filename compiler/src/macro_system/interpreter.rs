@@ -10,7 +10,7 @@
 //! - Built-in functions (trace, Std.string, etc.)
 
 use super::ast_bridge::{self, span_to_location};
-use super::bytecode::{BytecodeCompiler, MacroVm};
+use super::bytecode::{BytecodeCompiler, InlineMethod, MacroVm};
 use super::class_registry::{ClassRegistry, MethodInfo};
 use super::environment::Environment;
 use super::errors::MacroError;
@@ -148,6 +148,13 @@ struct SiblingCall {
     imports: Arc<BTreeMap<String, String>>,
 }
 
+/// Where a method call from compiled code on an instance of a class went, for
+/// the call site; valid for instances of the class it was resolved for.
+struct ObjectCall {
+    class: Arc<str>,
+    method: Arc<PreparedMethod>,
+}
+
 /// The method a resolved call reached, and whether it ran on an instance.
 type Reached = (Arc<PreparedMethod>, bool);
 
@@ -210,7 +217,7 @@ pub struct MacroInterpreter {
     field_sites: RefCell<rustc_hash::FxHashMap<usize, FieldSiteEntry>>,
     /// Free variables of function literal bodies, by body address.
     closure_vars:
-        RefCell<rustc_hash::FxHashMap<usize, (Arc<Expr>, std::collections::BTreeSet<String>)>>,
+        RefCell<rustc_hash::FxHashMap<usize, (Arc<Expr>, Arc<std::collections::BTreeSet<String>>)>>,
     /// Arrow function bodies copied for sharing, by the address of the original.
     arrow_bodies: RefCell<rustc_hash::FxHashMap<usize, Arc<Expr>>>,
     /// Static variables by class and name; none where the class declares no such variable.
@@ -224,6 +231,8 @@ pub struct MacroInterpreter {
     vms: Vec<MacroVm>,
     /// Sibling static methods that call sites of compiled code reached, by site address.
     sibling_calls: rustc_hash::FxHashMap<usize, SiblingCall>,
+    /// Where method calls on instances went, by chunk and instruction.
+    object_calls: rustc_hash::FxHashMap<(usize, u32), ObjectCall>,
     /// Whether the import map it names, kept alive here, names a basic type.
     primitive_shadow: Option<(Arc<BTreeMap<String, String>>, bool)>,
     record: Option<Record>,
@@ -315,6 +324,7 @@ impl MacroInterpreter {
             local_class: None,
             vms,
             sibling_calls: Default::default(),
+            object_calls: Default::default(),
             primitive_shadow: None,
             record: None,
             scheduler,
@@ -360,6 +370,7 @@ impl MacroInterpreter {
             local_class: None,
             vms,
             sibling_calls: Default::default(),
+            object_calls: Default::default(),
             primitive_shadow: None,
             record: None,
             scheduler,
@@ -411,6 +422,7 @@ impl MacroInterpreter {
             local_class: None,
             vms,
             sibling_calls: Default::default(),
+            object_calls: Default::default(),
             primitive_shadow: None,
             record: None,
             scheduler,
@@ -1302,13 +1314,13 @@ impl MacroInterpreter {
                     })
                 });
 
-                let mut free_vars = self.closure_free_vars(&body, &params);
-                self.capture_implicit_receiver(&mut free_vars);
+                let free_vars = self.closure_free_vars(&body, &params);
+                let receiver = self.captures_implicit_receiver(&free_vars);
                 let value = MacroValue::Function(Arc::new(MacroFunction {
                     name: func.name.clone(),
                     params,
                     body,
-                    captures: self.env.capture_used(&free_vars),
+                    captures: self.env.capture_used_with(&free_vars, receiver),
                     context: Some(self.function_context()),
                     return_type: func.return_type.clone(),
                     static_target: None,
@@ -1336,13 +1348,13 @@ impl MacroInterpreter {
                     .collect();
 
                 let arrow_body = self.arrow_body(body);
-                let mut free_vars = self.closure_free_vars(&arrow_body, &macro_params);
-                self.capture_implicit_receiver(&mut free_vars);
+                let free_vars = self.closure_free_vars(&arrow_body, &macro_params);
+                let receiver = self.captures_implicit_receiver(&free_vars);
                 Ok(MacroValue::Function(Arc::new(MacroFunction {
                     name: String::new(),
                     params: macro_params,
                     body: arrow_body,
-                    captures: self.env.capture_used(&free_vars),
+                    captures: self.env.capture_used_with(&free_vars, receiver),
                     context: Some(self.function_context()),
                     return_type: None,
                     static_target: None,
@@ -2530,8 +2542,37 @@ impl MacroInterpreter {
                 "a default value that is not a literal".to_string(),
                 body.span,
             )),
-            Some(fields) => BytecodeCompiler::compile(name, params, body, fields)
-                .map_err(|error| (error.message, error.span)),
+            Some(fields) => {
+                let registry = self.class_registry.clone();
+                let owner = self.macro_class_stack.last().cloned();
+                let wildcard = self.import_map.get(WILDCARD_OWNERS_KEY).is_some();
+                let instance = fields.is_some();
+                let statics = move |method: &str| -> Option<InlineMethod> {
+                    let (registry, owner) = (registry.as_ref()?, owner.as_ref()?);
+                    // A wildcard import, or an instance method of the same name, is tried first.
+                    if wildcard
+                        || (instance && registry.find_instance_method(owner, method).is_some())
+                    {
+                        return None;
+                    }
+                    let declared = registry.find_static_method(owner, method)?;
+                    declared.is_inline.then_some(())?;
+                    let mut params = Vec::new();
+                    for param in &declared.params {
+                        if param.optional || param.rest || param.default_value.is_some() {
+                            return None;
+                        }
+                        params.push((param.name.clone(), param.type_hint.clone()));
+                    }
+                    Some(InlineMethod {
+                        params,
+                        body: Arc::clone(&declared.body),
+                        return_type: declared.return_type.clone(),
+                    })
+                };
+                BytecodeCompiler::compile(name, params, body, fields, &statics)
+                    .map_err(|error| (error.message, error.span))
+            }
         };
         let tier = match compiled {
             Ok(chunk) => {
@@ -2565,6 +2606,19 @@ impl MacroInterpreter {
             .as_ref()?
             .find_instance_method(class, name)?;
         self.prepared_method(method).chunk.get().cloned()
+    }
+
+    /// The bytecode of the macro `qualified_name`, once compiled.
+    #[cfg(test)]
+    fn macro_chunk(&self, qualified_name: &str) -> Option<Arc<super::bytecode::Chunk>> {
+        let def = self.registry.get_macro(qualified_name)?;
+        match self.tiered.get(&(Arc::as_ptr(&def.body) as usize))? {
+            TieredBody {
+                tier: BodyTier::Compiled(chunk),
+                ..
+            } => Some(Arc::clone(chunk)),
+            _ => None,
+        }
     }
 
     /// Whether the macro `qualified_name` runs as bytecode.
@@ -2958,16 +3012,16 @@ impl MacroInterpreter {
         &self,
         body: &Arc<Expr>,
         params: &[MacroParam],
-    ) -> std::collections::BTreeSet<String> {
+    ) -> Arc<std::collections::BTreeSet<String>> {
         let key = Arc::as_ptr(body) as usize;
         if let Some((_, known)) = self.closure_vars.borrow().get(&key) {
-            return known.clone();
+            return Arc::clone(known);
         }
-        let free = get_free_vars_for_closure(body, params);
+        let free = Arc::new(get_free_vars_for_closure(body, params));
         // The entry holds the body, so its address names nothing else.
         self.closure_vars
             .borrow_mut()
-            .insert(key, (Arc::clone(body), free.clone()));
+            .insert(key, (Arc::clone(body), Arc::clone(&free)));
         free
     }
 
@@ -6497,11 +6551,13 @@ impl MacroInterpreter {
         }
     }
 
-    fn capture_implicit_receiver(&self, free: &mut std::collections::BTreeSet<String>) {
+    /// Whether a function literal naming `free` reaches a field or method of
+    /// the running instance by a bare name, so it must keep `this`.
+    fn captures_implicit_receiver(&self, free: &std::collections::BTreeSet<String>) -> bool {
         let Some(this) = self.env.get("this") else {
-            return;
+            return false;
         };
-        let implicit = free.iter().any(|name| {
+        free.iter().any(|name| {
             !self.env.contains(name)
                 && (this
                     .as_object()
@@ -6512,10 +6568,7 @@ impl MacroInterpreter {
                             .and_then(|registry| registry.find_instance_method(owner, name))
                             .is_some()
                     }))
-        });
-        if implicit {
-            free.insert("this".into());
-        }
+        })
     }
 
     fn resolve_name_splice(&mut self, name: String) -> Result<String, MacroError> {
@@ -9765,6 +9818,14 @@ class Probe {
                         out.push(base.twice());
                         out.push(child.twice());
                     }
+                    for (o in [base, child, child, base]) out.push(o.twice());
+                    var dyn = new Base();
+                    var seen = [];
+                    for (round in 0...3) {
+                        seen.push(dyn.twice());
+                        if (round == 1) Reflect.setField(dyn, "twice", function() return "dyn");
+                    }
+                    out.push(seen.join(","));
                     return out.join("|");
                 }
             }"#,
@@ -9773,7 +9834,7 @@ class Probe {
             false,
         )
         .unwrap();
-        let expected = "12|345|7|-1|11/6/9/nnnn/11|24|19|15|30|15/6/9/nnnn/15|base1base1|child1child1|base1base1|child1child1|base1base1|child1child1";
+        let expected = "12|345|7|-1|11/6/9/nnnn/11|24|19|15|30|15/6/9/nnnn/15|base1base1|child1child1|base1base1|child1child1|base1base1|child1child1|base1base1|child1child1|child1child1|base1base1|base1base1,base1base1,dyn";
         for threshold in [None, Some(0)] {
             let mut classes = ClassRegistry::new();
             classes.register_file(&file);
@@ -9822,6 +9883,119 @@ class Probe {
                     "fields are read and written natively: {native}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inline_helpers_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Reader {
+                final text:String;
+                var at = 0;
+                public function new(text:String) { this.text = text; }
+                static inline function isDigit(c:Int):Bool return c >= "0".code && c <= "9".code;
+                public function digits():Int {
+                    var n = 0;
+                    while (at < text.length && isDigit(text.charCodeAt(at))) { at++; n++; }
+                    return n;
+                }
+            }
+            class Probe {
+                static var base = 100;
+                static inline function digit(c:Int):Bool return c >= "0".code && c <= "9".code;
+                static inline function twice(n:Int):Int return n * 2;
+                static inline function both(a:Int, b:Int):Int return twice(a) + twice(b);
+                static inline function sub(a:Int, b:Int):Int return a - b;
+                static inline function plusBase(n:Int):Int return n + base;
+                static inline function addTo(base:Int):Int return base + 1;
+                static inline function half(n:Float):Int return Std.int(n / 2);
+                public static macro function check() {
+                    var out = [];
+                    var n = 5;
+                    var a = 3;
+                    var b = 4;
+                    out.push(twice(n));
+                    out.push(both(a, b));
+                    out.push(sub(b, a));
+                    out.push(sub(a, b));
+                    var base = 1;
+                    out.push(plusBase(base));
+                    out.push(half(9));
+                    var count = 0;
+                    for (i in 0..."a1b22c".length) if (digit("a1b22c".charCodeAt(i))) count++;
+                    out.push(count);
+                    var c = 7;
+                    out.push(sub(c, 1));
+                    out.push(twice(c) + c);
+                    var x = 10;
+                    out.push(sub(sub(x, 1), sub(2, 1)));
+                    var k = 0;
+                    out.push(twice(k++) + twice(k++));
+                    out.push(k);
+                    out.push(addTo(5));
+                    out.push(new Reader("123ab").digits());
+                    return out.join("|");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let expected = "10|14|1|-1|101|4|3|6|21|8|2|2|6|3";
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::String(Arc::from(expected)),
+                    "threshold {threshold:?}"
+                );
+            }
+            if threshold.is_none() {
+                continue;
+            }
+            let called = |chunk: &crate::macro_system::bytecode::Chunk| -> Vec<String> {
+                chunk
+                    .code
+                    .iter()
+                    .filter_map(|insn| match insn {
+                        crate::macro_system::bytecode::insn::Insn::CallHost { callee, .. } => {
+                            match &chunk.exprs[*callee as usize].kind {
+                                ExprKind::Ident(name) => Some(name.clone()),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let check = interp.macro_chunk("Probe.check").unwrap();
+            let mut left = called(&check);
+            left.sort();
+            assert_eq!(
+                left,
+                ["plusBase"],
+                "the helpers that read nothing but their parameters are expanded"
+            );
+            let digits = interp.method_chunk("Reader", "digits").unwrap();
+            assert!(
+                called(&digits).is_empty(),
+                "a static helper is expanded in a method: {:?}",
+                called(&digits)
+            );
         }
     }
 

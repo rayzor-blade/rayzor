@@ -14,6 +14,8 @@ pub struct Facts {
     pub this: bool,
     /// `this` is assigned.
     pub this_assigned: bool,
+    /// How many syntax nodes were read.
+    pub nodes: usize,
     /// Reification, which reads the variables its splices name.
     pub quoted: bool,
     /// Type declarations and the like, which read the scope in ways the
@@ -144,6 +146,7 @@ fn block_facts(items: &[BlockElement], facts: &mut Facts) {
 
 fn expr_facts(expr: &Expr, facts: &mut Facts) {
     use ExprKind::*;
+    facts.nodes += 1;
     match &expr.kind {
         Int(_) | Float(_) | String(_) | Bool(_) | Null | Regex { .. } => {}
         This | Super => facts.this |= facts.quote == 0,
