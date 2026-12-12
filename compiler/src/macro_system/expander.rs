@@ -108,6 +108,8 @@ pub struct MacroExpander {
     deferred_classes: std::collections::BTreeSet<String>,
     /// Runtime names in the current lexical scope take precedence over macros.
     bound_names: std::collections::BTreeSet<String>,
+    /// The names each open scope added to `bound_names`, innermost last.
+    bound_log: Vec<String>,
     /// Import map for the current file: short name → qualified name
     import_map: BTreeMap<String, String>,
     /// Set while a deferred call's result is walked with the typer live.
@@ -137,6 +139,7 @@ impl MacroExpander {
             hooks: Vec::new(),
             deferred_classes: std::collections::BTreeSet::new(),
             bound_names: std::collections::BTreeSet::new(),
+            bound_log: Vec::new(),
             import_map: BTreeMap::new(),
             expanding_deferred_result: false,
             file_imports: Vec::new(),
@@ -162,6 +165,7 @@ impl MacroExpander {
             hooks: Vec::new(),
             deferred_classes: std::collections::BTreeSet::new(),
             bound_names: std::collections::BTreeSet::new(),
+            bound_log: Vec::new(),
             import_map: BTreeMap::new(),
             expanding_deferred_result: false,
             file_imports: Vec::new(),
@@ -187,6 +191,7 @@ impl MacroExpander {
             hooks: Vec::new(),
             deferred_classes: std::collections::BTreeSet::new(),
             bound_names: std::collections::BTreeSet::new(),
+            bound_log: Vec::new(),
             import_map: BTreeMap::new(),
             expanding_deferred_result: false,
             file_imports: Vec::new(),
@@ -452,7 +457,7 @@ impl MacroExpander {
         match decl {
             TypeDeclaration::Class(mut class) => {
                 let mut changed = false;
-                self.bound_names = ordinary_fields(&class.fields);
+                self.reset_bindings(ordinary_fields(&class.fields));
                 let mut new_fields = Vec::with_capacity(class.fields.len());
                 for field in class.fields.drain(..) {
                     // Strip macro function definitions — they're compile-time only
@@ -471,7 +476,7 @@ impl MacroExpander {
                 (TypeDeclaration::Class(class), changed)
             }
             TypeDeclaration::Interface(mut iface) => {
-                self.bound_names = ordinary_fields(&iface.fields);
+                self.reset_bindings(ordinary_fields(&iface.fields));
                 let mut changed = false;
                 let mut new_fields = Vec::with_capacity(iface.fields.len());
                 for field in iface.fields.drain(..) {
@@ -488,7 +493,7 @@ impl MacroExpander {
             // functions are compile-time only as a class's are.
             TypeDeclaration::Abstract(mut abs) => {
                 let mut changed = false;
-                self.bound_names = ordinary_fields(&abs.fields);
+                self.reset_bindings(ordinary_fields(&abs.fields));
                 let mut new_fields = Vec::with_capacity(abs.fields.len());
                 for field in abs.fields.drain(..) {
                     if field.modifiers.contains(&parser::Modifier::Macro) {
@@ -622,11 +627,31 @@ impl MacroExpander {
         names: impl IntoIterator<Item = String>,
         walk: impl FnOnce(&mut Self) -> Result<T, MacroError>,
     ) -> Result<T, MacroError> {
-        let previous = self.bound_names.clone();
-        self.bound_names.extend(names);
+        let mark = self.bound_log.len();
+        for name in names {
+            self.bind(name);
+        }
         let result = walk(self);
-        self.bound_names = previous;
+        while self.bound_log.len() > mark {
+            if let Some(name) = self.bound_log.pop() {
+                self.bound_names.remove(&name);
+            }
+        }
         result
+    }
+
+    /// Adds `name` to the open scope; it goes when the scope closes.
+    fn bind(&mut self, name: String) {
+        if !self.bound_names.contains(&name) {
+            self.bound_names.insert(name.clone());
+            self.bound_log.push(name);
+        }
+    }
+
+    /// Starts a type's scope with its own fields.
+    fn reset_bindings(&mut self, names: std::collections::BTreeSet<String>) {
+        self.bound_names = names;
+        self.bound_log.clear();
     }
 
     /// Walk an expression tree, returning the expanded expression and whether it changed.
@@ -808,7 +833,9 @@ impl MacroExpander {
                         BlockElement::Expr(e) => {
                             let name = expression_binding(&e);
                             let (expanded, c) = this.walk_expr(e)?;
-                            this.bound_names.extend(name);
+                            if let Some(name) = name {
+                                this.bind(name);
+                            }
                             changed |= c;
                             new_elements.push(BlockElement::Expr(expanded));
                         }
@@ -2140,6 +2167,43 @@ mod tests {
                 .as_deref()
                 .is_some_and(|source| source.contains("42") && !source.contains("Macros.inner"))
         }));
+    }
+
+    #[test]
+    fn a_local_shadows_a_macro_only_inside_its_scope() {
+        let file = parse(
+            r#"
+            class Macros {
+                static macro function value() return macro 42;
+            }
+            class Test {
+                static function main() {
+                    {
+                        var Macros = { value: function() return 1 };
+                        var a = Macros.value();
+                    }
+                    var f = function(Macros:Dynamic) return Macros.value();
+                    var b = Macros.value();
+                }
+            }
+        "#,
+        );
+        let result = expand_macros(file);
+        let test = result
+            .file
+            .declarations
+            .iter()
+            .find_map(|decl| match decl {
+                TypeDeclaration::Class(class) if class.name == "Test" => Some(class),
+                _ => None,
+            })
+            .unwrap();
+        let parser::ClassFieldKind::Function(function) = &test.fields[0].kind else {
+            panic!("expected function")
+        };
+        let source = expanded_expr_source(function.body.as_ref().unwrap());
+        assert_eq!(source.matches("42").count(), 1, "{source}");
+        assert_eq!(source.matches("Macros.value()").count(), 2, "{source}");
     }
 
     #[test]
