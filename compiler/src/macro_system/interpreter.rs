@@ -177,6 +177,47 @@ struct CachedClassData {
     constructor: Option<(Arc<Expr>, Vec<parser::FunctionParam>)>,
 }
 
+/// The program a [`MacroInterpreter`] runs, ready to start another one on a
+/// worker thread.
+#[derive(Clone)]
+pub(crate) struct ForkSeed {
+    registry: MacroRegistry,
+    import_map: Arc<BTreeMap<String, String>>,
+    class_registry: Option<Arc<ClassRegistry>>,
+    compiler_defines: BTreeMap<String, String>,
+    source_file: Option<Arc<str>>,
+    local_imports: Vec<parser::Import>,
+    local_class: Option<String>,
+    macro_class_stack: Vec<Arc<str>>,
+    threshold: Option<u32>,
+    deadline: Option<std::time::Instant>,
+}
+
+impl ForkSeed {
+    /// An interpreter for the calling thread, with the seed's program and the
+    /// seeding thread's time limit. It has no macro context.
+    pub(crate) fn interpreter(&self) -> MacroInterpreter {
+        let mut interpreter = MacroInterpreter::new(self.registry.clone());
+        interpreter.import_map = Arc::clone(&self.import_map);
+        interpreter.class_registry = self.class_registry.clone();
+        interpreter.compiler_defines = self.compiler_defines.clone();
+        interpreter.source_file = self.source_file.clone();
+        interpreter.local_imports = self.local_imports.clone();
+        interpreter.local_class = self.local_class.clone();
+        interpreter.macro_class_stack = self.macro_class_stack.clone();
+        interpreter.scheduler = self
+            .threshold
+            .map(|threshold| MorselScheduler { threshold });
+        interpreter.vms = if self.threshold.is_some() {
+            vec![MacroVm::new()]
+        } else {
+            Vec::new()
+        };
+        super::budget::adopt(self.deadline);
+        interpreter
+    }
+}
+
 /// The macro interpreter evaluates Haxe AST expressions at compile time.
 pub struct MacroInterpreter {
     /// Variable environment with lexical scoping
@@ -267,6 +308,18 @@ pub struct MacroInterpreter {
 }
 
 impl MacroInterpreter {
+    /// The macro context, if the macro has one. A speculation never has it, so
+    /// asking for it ends the speculation.
+    fn ctx_mut(&mut self) -> Option<&mut super::context_api::MacroContext> {
+        super::parallel::abort();
+        self.macro_context.as_mut()
+    }
+
+    fn ctx_ref(&self) -> Option<&super::context_api::MacroContext> {
+        super::parallel::abort();
+        self.macro_context.as_ref()
+    }
+
     fn dependencies(&self) -> Option<&super::dependencies::Dependencies> {
         self.macro_context
             .as_ref()
@@ -496,8 +549,7 @@ impl MacroInterpreter {
     fn type_as_text(&mut self, value: MacroValue) -> MacroValue {
         match &value {
             MacroValue::Type(id) => self
-                .macro_context
-                .as_mut()
+                .ctx_mut()
                 .and_then(|ctx| ctx.format_type(*id, true))
                 .map(|s| MacroValue::String(Arc::from(s.as_str())))
                 .unwrap_or(value),
@@ -694,6 +746,7 @@ impl MacroInterpreter {
                         context: None,
                         return_type: method.return_type.clone(),
                         static_target: None,
+                        owner: super::parallel::owner(),
                     })));
                 }
                 // A bare method of the running instance, as a value bound to it.
@@ -731,6 +784,7 @@ impl MacroInterpreter {
                         context: Some(self.function_context()),
                         return_type: None,
                         static_target: None,
+                        owner: super::parallel::owner(),
                     })));
                 }
                 // Bare enum-constructor identifiers from haxe.macro.Expr —
@@ -1196,6 +1250,7 @@ impl MacroInterpreter {
                     return_type: signature
                         .and_then(|signature| signature.function.return_type.clone()),
                     static_target: Some((owner, field.clone())),
+                    owner: super::parallel::owner(),
                 })))
             }
             // `Binop.OpAdd`, `ExprDef.EBreak`: a qualified no-argument constructor.
@@ -1333,6 +1388,7 @@ impl MacroInterpreter {
                     context: Some(self.function_context()),
                     return_type: func.return_type.clone(),
                     static_target: None,
+                    owner: super::parallel::owner(),
                 }));
                 // `function f() {...}` in a body declares `f`; calls resolve
                 // through the live scopes, so the function reaches itself.
@@ -1367,6 +1423,7 @@ impl MacroInterpreter {
                     context: Some(self.function_context()),
                     return_type: None,
                     static_target: None,
+                    owner: super::parallel::owner(),
                 })))
             }
 
@@ -2333,6 +2390,10 @@ impl MacroInterpreter {
             return Err(MacroError::TimeBudgetExceeded { location });
         }
         let _profile = super::profile::enter(&func.name);
+        if func.owner != super::parallel::owner() && !func.captures.is_empty() {
+            // Its captured variables belong to another thread's run.
+            super::parallel::abort();
+        }
         if let Some((owner, method)) = &func.static_target {
             let found = match self.try_static_call(owner, method, &args, location)? {
                 Some(value) => Some(value),
@@ -2972,6 +3033,7 @@ impl MacroInterpreter {
             context: None,
             return_type: None,
             static_target: None,
+            owner: super::parallel::owner(),
         };
         // Track the class that contains this macro so bare-identifier calls
         // in the body (e.g. `parseValue(...)` inside `tink.Json.parse`)
@@ -3006,12 +3068,45 @@ impl MacroInterpreter {
     ) -> Result<Option<MacroValue>, MacroError> {
         match name {
             "trace" => {
+                super::parallel::refuse();
                 let parts: Vec<String> = args.iter().map(|v| v.to_display_string()).collect();
                 let msg = parts.join(", ");
                 self.trace_output.push(msg);
                 Ok(Some(MacroValue::Null))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// What a worker thread needs to run this interpreter's program: the
+    /// program itself and none of the run state.
+    pub(crate) fn seed(&self) -> ForkSeed {
+        ForkSeed {
+            registry: self.registry.clone(),
+            import_map: Arc::clone(&self.import_map),
+            class_registry: self.class_registry.clone(),
+            compiler_defines: self.compiler_defines.clone(),
+            source_file: self.source_file.clone(),
+            local_imports: self.local_imports.clone(),
+            local_class: self.local_class.clone(),
+            macro_class_stack: self.macro_class_stack.clone(),
+            threshold: self.scheduler.as_ref().map(|scheduler| scheduler.threshold),
+            deadline: super::budget::deadline(),
+        }
+    }
+
+    /// Runs `run` as a speculation: it changes nothing another thread can see,
+    /// and gives a value only when it did nothing it may not. None means the
+    /// caller has to do the work itself.
+    pub(crate) fn speculate(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<MacroValue, MacroError>,
+    ) -> Option<MacroValue> {
+        let speculation = super::parallel::begin();
+        let result = run(self);
+        match result {
+            Ok(value) if !speculation.aborted() => Some(value),
+            _ => None,
         }
     }
 
@@ -3838,6 +3933,10 @@ impl MacroInterpreter {
         let args = unwrapped.as_slice();
         // Resolve bare class names through imports
         let resolved = self.resolve_class_name(class_name);
+        if super::parallel::in_speculation() && super::parallel::forbids(&resolved, method) {
+            super::parallel::abort();
+            return Err(MacroError::TimeBudgetExceeded { location });
+        }
         if method == "parse"
             && matches!(resolved.as_str(), "Xml" | "haxe.xml.Parser")
             && let [MacroValue::String(text)] | [MacroValue::String(text), MacroValue::Bool(false)] =
@@ -3920,12 +4019,11 @@ impl MacroInterpreter {
                 };
                 let (imports, usings) = (strings(args.first()), strings(args.get(1)));
                 let token = self
-                    .macro_context
-                    .as_mut()
+                    .ctx_mut()
                     .and_then(|ctx| ctx.enter_imports(&imports, &usings));
                 let f = args.get(2).cloned().unwrap_or(MacroValue::Null);
                 let result = self.call_value(f, Vec::new(), location);
-                if let (Some(token), Some(ctx)) = (token, self.macro_context.as_mut()) {
+                if let (Some(token), Some(ctx)) = (token, self.ctx_mut()) {
                     ctx.exit_imports(token);
                 }
                 result.map(Some)
@@ -3993,10 +4091,8 @@ impl MacroInterpreter {
                     }
                     // A Type's rendering needs the live typer during re-expansion.
                     if let MacroValue::Type(id) = val {
-                        if let Some(rendered) = self
-                            .macro_context
-                            .as_mut()
-                            .and_then(|ctx| ctx.format_type(*id, true))
+                        if let Some(rendered) =
+                            self.ctx_mut().and_then(|ctx| ctx.format_type(*id, true))
                         {
                             return Ok(Some(MacroValue::String(Arc::from(rendered.as_str()))));
                         }
@@ -4454,7 +4550,7 @@ impl MacroInterpreter {
             }
             "haxe.macro.TypeTools" | "TypeTools" => match method {
                 "map" => {
-                    let Some(ctx) = self.macro_context.as_mut() else {
+                    let Some(ctx) = self.ctx_mut() else {
                         return Err(MacroError::NeedsTyper { location });
                     };
                     let id = args
@@ -4476,8 +4572,7 @@ impl MacroInterpreter {
                             location,
                         )?;
                         let child = self
-                            .macro_context
-                            .as_mut()
+                            .ctx_mut()
                             .and_then(|ctx| ctx.coerce_type_value(&value))
                             .ok_or_else(|| MacroError::TypeError {
                                 message: "TypeTools.map callback must return a Type".to_string(),
@@ -4486,20 +4581,19 @@ impl MacroInterpreter {
                         mapped.push(child);
                     }
                     let rebuilt = self
-                        .macro_context
-                        .as_mut()
+                        .ctx_mut()
                         .and_then(|ctx| ctx.rebuild_type(id, &mapped))
                         .ok_or(MacroError::NeedsTyper { location })?;
                     Ok(Some(MacroValue::Type(rebuilt)))
                 }
                 "follow" | "followWithAbstracts" | "applyTypeParameters" => {
-                    let Some(ctx) = self.macro_context.as_mut() else {
+                    let Some(ctx) = self.ctx_mut() else {
                         return Err(MacroError::NeedsTyper { location });
                     };
                     ctx.dispatch(method, args, location).map(Some)
                 }
                 "toComplexType" => {
-                    let result = match self.macro_context.as_mut() {
+                    let result = match self.ctx_mut() {
                         Some(ctx) => ctx.dispatch("toComplexType", args, location)?,
                         None => return Err(MacroError::NeedsTyper { location }),
                     };
@@ -4522,10 +4616,7 @@ impl MacroInterpreter {
                     other => other,
                 }) {
                     Some(MacroValue::Type(id)) => {
-                        let rendered = self
-                            .macro_context
-                            .as_mut()
-                            .and_then(|ctx| ctx.format_type(*id, false));
+                        let rendered = self.ctx_mut().and_then(|ctx| ctx.format_type(*id, false));
                         match rendered {
                             Some(text) => Ok(Some(MacroValue::String(Arc::from(text.as_str())))),
                             None => Err(MacroError::NeedsTyper { location }),
@@ -4571,7 +4662,7 @@ impl MacroInterpreter {
                 // Upstream: `Context.resolveType(c, Context.currentPos())`.
                 "toType" => match args.first() {
                     None | Some(MacroValue::Null) => Ok(Some(MacroValue::Null)),
-                    Some(_) => match self.macro_context.as_mut() {
+                    Some(_) => match self.ctx_mut() {
                         Some(ctx) => ctx.dispatch("resolveType", args, location).map(Some),
                         None => Err(MacroError::NeedsTyper { location }),
                     },
@@ -4659,6 +4750,12 @@ impl MacroInterpreter {
         };
         if let Some(value) = registry.static_value(&slot.key) {
             return Ok(Some(value));
+        }
+        if super::parallel::refuse() {
+            // Initialising a static is a write the caller has to make.
+            return Err(MacroError::TimeBudgetExceeded {
+                location: SourceLocation::unknown(),
+            });
         }
         let registry = Arc::clone(registry);
         let caller_imports = slot
@@ -4795,7 +4892,7 @@ impl MacroInterpreter {
                 Some((text, true))
             }
             MacroValue::Type(id) => {
-                let ctx = self.macro_context.as_mut()?;
+                let ctx = self.ctx_mut()?;
                 let text = ctx.format_type(*id, false)?;
                 let is_fun = ctx
                     .project_type(*id)
@@ -5057,8 +5154,7 @@ impl MacroInterpreter {
         match base {
             MacroValue::Type(id) if method == "get" && args.is_empty() => {
                 let view = self
-                    .macro_context
-                    .as_mut()
+                    .ctx_mut()
                     .and_then(|ctx| ctx.type_ref_view(*id))
                     .ok_or(MacroError::NeedsTyper { location })?;
                 Ok(self.class_registry.as_ref().map_or_else(
@@ -5520,8 +5616,7 @@ impl MacroInterpreter {
                 _ => location,
             };
             let typed = self
-                .macro_context
-                .as_mut()
+                .ctx_mut()
                 .ok_or(MacroError::NeedsTyper { location })?
                 .type_expr(source, position)?;
             if obj.get("__enum_value__") == Some(&MacroValue::Bool(true))
@@ -5897,6 +5992,9 @@ impl MacroInterpreter {
         args: Vec<MacroValue>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
+        if super::parallel::refuse() {
+            return Err(MacroError::TimeBudgetExceeded { location });
+        }
         let output = self.host_process_output("sys.io.Process", &args, location)?;
 
         let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
@@ -6044,6 +6142,7 @@ impl MacroInterpreter {
                 context: Some(self.function_context()),
                 return_type: None,
                 static_target: None,
+                owner: super::parallel::owner(),
             };
             let result = self.call_function(&Arc::new(constructor), args, _location);
             match result {
@@ -6090,6 +6189,7 @@ impl MacroInterpreter {
             context,
             return_type: method.return_type.clone(),
             static_target: None,
+            owner: super::parallel::owner(),
         })))
     }
 
@@ -6174,8 +6274,7 @@ impl MacroInterpreter {
                         let position = if expr.span.start >= super::errors::NAMED_FILE_SPAN {
                             span_to_location(expr.span)
                         } else {
-                            self.macro_context
-                                .as_ref()
+                            self.ctx_ref()
                                 .and_then(|context| {
                                     super::context_api::named_file(context.call_position.file_id)
                                 })
@@ -7017,10 +7116,7 @@ impl MacroInterpreter {
                 // constructor: project on demand and match structurally, the
                 // same way the Enum arm below does.
                 if let MacroValue::Type(id) = value {
-                    let projected = self
-                        .macro_context
-                        .as_mut()
-                        .and_then(|ctx| ctx.project_type(*id));
+                    let projected = self.ctx_mut().and_then(|ctx| ctx.project_type(*id));
                     let Some((variant, payload)) = projected else {
                         return Ok(false);
                     };
@@ -10226,6 +10322,107 @@ class Probe {
         assert_eq!(fields[18], "n0+n1+n2");
         assert_eq!(fields[19], "120");
         assert_eq!(fields[20], "13");
+    }
+
+    #[test]
+    fn speculations_agree_with_the_sequential_run_or_decline() {
+        let file = parser::rd::rd_parse(
+            r#"class Work {
+                static var table = [1, 2, 3];
+                static var counter = 0;
+                public static macro function pure(n:Int) {
+                    var out = [];
+                    for (i in 0...n) out.push(i * i);
+                    var total = 0;
+                    for (v in out) total += v;
+                    var named = {sum: total, size: out.length};
+                    named.size += 1;
+                    return named.sum + "/" + named.size;
+                }
+                public static macro function reads() {
+                    return table.length + counter;
+                }
+                public static macro function pushes() {
+                    table.push(9);
+                    return table.length;
+                }
+                public static macro function counts() {
+                    counter = counter + 1;
+                    return counter;
+                }
+                public static macro function tracing() {
+                    trace("seen");
+                    return 1;
+                }
+                public static macro function clock() {
+                    return Sys.time() > 0 ? 1 : 0;
+                }
+            }"#,
+            "Work.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut classes = ClassRegistry::new();
+        classes.register_file(&file);
+        let mut registry = MacroRegistry::new();
+        registry.scan_and_register(&file, &file.filename).unwrap();
+        let def = |name: &str| registry.get_macro(&format!("Work.{name}")).unwrap().clone();
+        let mut main = MacroInterpreter::with_class_registry(
+            registry.clone(),
+            Default::default(),
+            Arc::new(classes),
+        );
+        let call = |interp: &mut MacroInterpreter, name: &str, args: Vec<MacroValue>| {
+            interp.call_macro_def(&def(name), args, SourceLocation::unknown())
+        };
+        // Statics are initialised by the first sequential read.
+        let reads = call(&mut main, "reads", vec![]).unwrap();
+        let expected = call(&mut main, "pure", vec![MacroValue::Int(10)]).unwrap();
+        let seed = main.seed();
+        let outcomes: Vec<Vec<Option<MacroValue>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    let seed = &seed;
+                    let call = &call;
+                    std::thread::Builder::new()
+                        .stack_size(64 << 20)
+                        .spawn_scoped(scope, move || {
+                            let mut worker = seed.interpreter();
+                            let mut out = Vec::new();
+                            for (name, args) in [
+                                ("pure", vec![MacroValue::Int(10)]),
+                                ("reads", vec![]),
+                                ("pushes", vec![]),
+                                ("counts", vec![]),
+                                ("tracing", vec![]),
+                                ("clock", vec![]),
+                                ("pure", vec![MacroValue::Int(10)]),
+                            ] {
+                                out.push(worker.speculate(|worker| call(worker, name, args)));
+                            }
+                            out
+                        })
+                        .unwrap()
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for outcome in &outcomes {
+            assert_eq!(outcome[0].as_ref(), Some(&expected), "pure");
+            assert_eq!(outcome[1].as_ref(), Some(&reads), "reads a static");
+            assert!(outcome[2].is_none(), "writes a static container");
+            assert!(outcome[3].is_none(), "writes a static variable");
+            assert!(outcome[4].is_none(), "traces");
+            assert!(outcome[5].is_none(), "reads the clock");
+            assert_eq!(outcome[6].as_ref(), Some(&expected), "pure after a refusal");
+        }
+        // Nothing a worker tried reached the program.
+        assert_eq!(call(&mut main, "reads", vec![]).unwrap(), reads);
+        assert_eq!(
+            call(&mut main, "pushes", vec![]).unwrap(),
+            MacroValue::Int(4)
+        );
     }
 
     #[test]

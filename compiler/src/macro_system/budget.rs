@@ -22,6 +22,16 @@ pub struct State {
     preview: bool,
 }
 
+/// When this thread's budget runs out, if it has one.
+pub fn deadline() -> Option<Instant> {
+    DEADLINE.with(Cell::get)
+}
+
+/// Gives this thread the budget `deadline` ends.
+pub fn adopt(deadline: Option<Instant>) {
+    DEADLINE.set(deadline);
+}
+
 /// Exchanges the current thread's budget with a task's saved state.
 pub fn replace_state(state: State) -> State {
     let now = Instant::now();
@@ -117,6 +127,9 @@ pub fn invocation() -> Invocation {
 /// Whether the budget has run out. Cheap enough for every loop iteration and
 /// call: the clock is read once per 1024 checks.
 pub fn exhausted() -> bool {
+    if super::parallel::aborted() {
+        return true;
+    }
     crate::cooperative::checkpoint();
     let Some(deadline) = DEADLINE.with(Cell::get) else {
         return false;

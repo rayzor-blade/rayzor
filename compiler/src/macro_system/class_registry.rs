@@ -448,6 +448,9 @@ impl ClassRegistry {
     }
 
     pub fn set_static(&self, key: String, value: super::value::MacroValue) {
+        if super::parallel::refuse() {
+            return;
+        }
         if let Ok(mut statics) = self.statics.lock() {
             statics.insert(key, value);
         }

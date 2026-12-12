@@ -75,6 +75,7 @@ pub(crate) mod generic_build;
 pub mod interpreter;
 pub mod map_entries;
 pub mod object_fields;
+pub(crate) mod parallel;
 pub mod printer;
 pub mod profile;
 pub mod registry;

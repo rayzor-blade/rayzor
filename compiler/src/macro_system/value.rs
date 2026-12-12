@@ -19,6 +19,8 @@ pub struct MacroFunction {
     pub return_type: Option<parser::Type>,
     /// A static method reference forwards the caller's actual argument list.
     pub static_target: Option<(String, String)>,
+    /// The speculation that created this function, or 0.
+    pub owner: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +124,14 @@ impl Primitive {
 /// Reads take a snapshot of the current contents; a write changes the
 /// contents in place, so every alias observes it. A write copies the contents
 /// only while a snapshot of them is still held.
-pub struct Shared<T>(Arc<Mutex<Arc<T>>>);
+pub struct Shared<T>(Arc<Slot<T>>);
+
+/// The contents of one container, and the speculation that created it (0 for
+/// code running directly).
+struct Slot<T> {
+    owner: u32,
+    contents: Mutex<Arc<T>>,
+}
 
 impl<T> Shared<T> {
     /// Whether nothing else refers to this container.
@@ -131,13 +140,23 @@ impl<T> Shared<T> {
     }
 
     pub fn new(value: T) -> Self {
-        Self(Arc::new(Mutex::new(Arc::new(value))))
+        Self(Arc::new(Slot {
+            owner: super::parallel::owner(),
+            contents: Mutex::new(Arc::new(value)),
+        }))
     }
 
     fn cell(&self) -> std::sync::MutexGuard<'_, Arc<T>> {
         self.0
+            .contents
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether a speculation is running that did not create this container.
+    fn foreign(&self) -> bool {
+        let running = super::parallel::owner();
+        running != 0 && running != self.0.owner
     }
 
     /// The contents at this moment.
@@ -163,17 +182,29 @@ impl<T> Shared<T> {
 impl<T: Clone> Shared<T> {
     /// Change the contents in place. `change` must not read this container.
     pub fn write<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+        if self.foreign() {
+            // A speculation leaves what it did not create as it found it.
+            super::parallel::abort();
+            return change(&mut (*self.read()).clone());
+        }
         change(Arc::make_mut(&mut self.cell()))
     }
 
     /// Replace the contents.
     pub fn set(&self, value: T) {
+        if self.foreign() {
+            super::parallel::abort();
+            return;
+        }
         *self.cell() = Arc::new(value);
     }
 
     /// A new container holding the same contents.
     pub fn copy(&self) -> Self {
-        Self(Arc::new(Mutex::new(self.read())))
+        Self(Arc::new(Slot {
+            owner: super::parallel::owner(),
+            contents: Mutex::new(self.read()),
+        }))
     }
 }
 
@@ -460,6 +491,7 @@ impl MacroValue {
             context: None,
             return_type: None,
             static_target: None,
+            owner: super::parallel::owner(),
         }))
     }
 
@@ -485,6 +517,7 @@ impl MacroValue {
                 context: None,
                 return_type: None,
                 static_target: None,
+                owner: super::parallel::owner(),
             }))
         };
         Self::object(ObjectFields::from([

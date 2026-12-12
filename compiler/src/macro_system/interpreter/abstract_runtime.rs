@@ -854,6 +854,7 @@ impl MacroInterpreter {
             context,
             return_type,
             static_target: None,
+            owner: crate::macro_system::parallel::owner(),
         };
         self.env.push_scope();
         if let Some(value) = &this {
