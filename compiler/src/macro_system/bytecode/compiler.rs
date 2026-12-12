@@ -71,14 +71,30 @@ pub struct BytecodeCompiler {
     /// in cells the literal shares, not in stack slots.
     boxed: BTreeSet<String>,
     boxed_slots: BTreeSet<u16>,
+    /// The instance fields of the class, for the body of one of its methods.
+    instance: Option<BTreeSet<String>>,
     loops: Vec<LoopContext>,
     depth: i32,
     span: Span,
 }
 
 impl BytecodeCompiler {
-    pub fn compile(name: &str, params: &[MacroParam], body: &Expr) -> Compiled<Chunk> {
+    /// `instance` holds the instance fields of the class when `body` is one of
+    /// its methods, which run with `this` bound.
+    pub fn compile(
+        name: &str,
+        params: &[MacroParam],
+        body: &Expr,
+        instance: Option<BTreeSet<String>>,
+    ) -> Compiled<Chunk> {
         let facts = walk::facts(body);
+        if instance.is_some() && facts.this_assigned {
+            return Err(CompileError {
+                message: "an assignment to `this`".to_string(),
+                span: body.span,
+                scoped: false,
+            });
+        }
         let mut bound = facts.declared;
         bound.extend(params.iter().map(|param| param.name.clone()));
         let boxed = bound
@@ -95,6 +111,7 @@ impl BytecodeCompiler {
             receivers: facts.receivers,
             boxed,
             boxed_slots: BTreeSet::new(),
+            instance,
             loops: Vec::new(),
             depth: 0,
             span: body.span,
@@ -175,6 +192,20 @@ impl BytecodeCompiler {
             .find_map(|scope| scope.get(name).copied())
     }
 
+    /// Whether the bare name is a field of the running instance, with no local
+    /// of that name in scope.
+    fn this_field(&self, name: &str) -> bool {
+        self.instance
+            .as_ref()
+            .is_some_and(|fields| fields.contains(name))
+            && self.resolve(name).is_none()
+    }
+
+    /// The same, for a name that cannot be an enum constructor.
+    fn plain_this_field(&self, name: &str) -> bool {
+        self.this_field(name) && !name.starts_with(|first: char| first.is_uppercase())
+    }
+
     /// Whether the interpreter can evaluate `expr` alone: it reads no local.
     fn hosted(&self, expr: &Expr) -> bool {
         if matches!(
@@ -199,8 +230,21 @@ impl BytecodeCompiler {
         ) {
             return false;
         }
+        // A call to a bare name is the VM's to make, which remembers where it went.
+        if let ExprKind::Call { expr: callee, .. } = &expr.kind
+            && matches!(callee.kind, ExprKind::Ident(_))
+        {
+            return false;
+        }
         let facts = walk::facts(expr);
-        !facts.this && !facts.quoted && !facts.loop_flow && facts.idents.is_disjoint(&self.bound)
+        !facts.this
+            && !facts.quoted
+            && !facts.loop_flow
+            && facts.idents.is_disjoint(&self.bound)
+            && self
+                .instance
+                .as_ref()
+                .is_none_or(|fields| facts.idents.is_disjoint(fields))
     }
 
     /// An expression whose value is used, where `{}` is an empty object.
@@ -247,7 +291,7 @@ impl BytecodeCompiler {
                     op @ (UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr),
                 expr: target,
             } => {
-                self.inc_dec(op, target)?;
+                self.inc_dec(expr, op, target)?;
                 self.emit(Insn::Pop);
                 Ok(())
             }
@@ -334,7 +378,7 @@ impl BytecodeCompiler {
     /// The pool entries an `EvalScoped` or `WriteBack` of `expr` uses.
     fn scope_of(&mut self, expr: &Expr) -> Compiled<(u16, u16)> {
         let facts = walk::facts(expr);
-        if facts.this {
+        if facts.this && self.instance.is_none() {
             return self.refuse("syntax that reads `this`");
         }
         if facts.opaque {
@@ -378,6 +422,19 @@ impl BytecodeCompiler {
 
     fn expr_native(&mut self, expr: &Expr) -> Compiled {
         self.span = expr.span;
+        // `"x".code`
+        if let ExprKind::Field {
+            expr: base,
+            field,
+            is_optional: false,
+        } = &expr.kind
+            && field == "code"
+            && let ExprKind::String(text) = &base.kind
+            && let Some(character) = text.chars().next()
+        {
+            self.emit(Insn::Int(character as i64));
+            return Ok(());
+        }
         if self.hosted(expr) {
             return self.eval_host(expr);
         }
@@ -413,15 +470,24 @@ impl BytecodeCompiler {
                     };
                     self.emit(load);
                 }
+                None if self.this_field(name) => {
+                    let name = self.chunk.string(name);
+                    let cache = self.chunk.field_cache();
+                    let expr = self.chunk.expr(expr);
+                    self.emit(Insn::ThisName { name, cache, expr });
+                }
                 None => return self.refuse(format!("`{name}` is not a local here")),
             },
+            ExprKind::This if self.instance.is_some() => {
+                self.emit(Insn::This);
+            }
             ExprKind::Paren(inner) | ExprKind::Inline(inner) => self.expr(inner)?,
             ExprKind::Var { .. } | ExprKind::Final { .. } => self.declare(expr, true)?,
             ExprKind::Assign { left, op, right } => self.assign(left, op, right, true)?,
             ExprKind::Binary { left, op, right } => self.binary(left, *op, right)?,
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr => {
-                    self.inc_dec(op, inner)?
+                    self.inc_dec(expr, op, inner)?
                 }
                 _ => {
                     self.expr(inner)?;
@@ -633,7 +699,7 @@ impl BytecodeCompiler {
     /// interpreter resolves against the declared type of a variable.
     fn may_be_bare_constructor(&self, init: &Expr) -> bool {
         match &init.kind {
-            ExprKind::Ident(name) => self.resolve(name).is_none(),
+            ExprKind::Ident(name) => self.resolve(name).is_none() && !self.plain_this_field(name),
             ExprKind::Call { expr: callee, .. } => {
                 matches!(&callee.kind, ExprKind::Ident(name) if self.resolve(name).is_none())
             }
@@ -660,6 +726,22 @@ impl BytecodeCompiler {
             }
             return self.assign_field(slot, left, field, op, right, wanted);
         }
+        if self.instance.is_some() {
+            if let ExprKind::Field {
+                expr: base,
+                field,
+                is_optional: false,
+            } = &left.kind
+                && matches!(base.kind, ExprKind::This)
+            {
+                return self.assign_this_field(left, field, op, right, wanted);
+            }
+            if let ExprKind::Ident(name) = &left.kind
+                && self.this_field(name)
+            {
+                return self.assign_this_name(left, name, op, right, wanted);
+            }
+        }
         let ExprKind::Ident(name) = &left.kind else {
             return self.refuse("assignment to something other than a local or a field of one");
         };
@@ -685,6 +767,71 @@ impl BytecodeCompiler {
         } else {
             Insn::Store(slot)
         });
+        Ok(())
+    }
+
+    /// `name = right`, or `name op= right`, where `name` is a field of the
+    /// running instance.
+    fn assign_this_name(
+        &mut self,
+        left: &Expr,
+        name: &str,
+        op: &AssignOp,
+        right: &Expr,
+        wanted: bool,
+    ) -> Compiled {
+        self.value(right)?;
+        self.span = left.span;
+        let field = self.chunk.string(name);
+        let expr = self.chunk.expr(left);
+        if *op != AssignOp::Assign {
+            let cache = self.chunk.field_cache();
+            self.emit(Insn::ThisName {
+                name: field,
+                cache,
+                expr,
+            });
+            self.emit(Insn::Compound(compound_operator(op)));
+        }
+        if wanted {
+            self.emit(Insn::Dup);
+        }
+        let cache = self.chunk.field_cache();
+        self.emit(Insn::SetThisName {
+            name: field,
+            cache,
+            expr,
+        });
+        Ok(())
+    }
+
+    /// `this.field = right`, or `this.field op= right`.
+    fn assign_this_field(
+        &mut self,
+        left: &Expr,
+        field: &str,
+        op: &AssignOp,
+        right: &Expr,
+        wanted: bool,
+    ) -> Compiled {
+        self.value(right)?;
+        self.span = left.span;
+        let name = self.chunk.string(field);
+        if *op != AssignOp::Assign {
+            let cache = self.chunk.field_cache();
+            self.emit(Insn::This);
+            self.emit(Insn::GetField {
+                name,
+                length: field == "length",
+                cache,
+            });
+            self.emit(Insn::Compound(compound_operator(op)));
+        }
+        if wanted {
+            self.emit(Insn::Dup);
+        }
+        let cache = self.chunk.field_cache();
+        self.emit(Insn::SetThisField { name, cache });
         Ok(())
     }
 
@@ -720,11 +867,26 @@ impl BytecodeCompiler {
         Ok(())
     }
 
-    fn inc_dec(&mut self, op: &UnaryOp, target: &Expr) -> Compiled {
+    /// `whole` is the increment or decrement, `target` what it changes.
+    fn inc_dec(&mut self, whole: &Expr, op: &UnaryOp, target: &Expr) -> Compiled {
         let ExprKind::Ident(name) = &target.kind else {
             return self.refuse("increment of something other than a local");
         };
         let Some(slot) = self.resolve(name) else {
+            if self.this_field(name) {
+                self.span = target.span;
+                let field = self.chunk.string(name);
+                let cache = self.chunk.field_cache();
+                let expr = self.chunk.expr(whole);
+                self.emit(Insn::IncDecThis {
+                    name: field,
+                    cache,
+                    expr,
+                    incr: matches!(op, UnaryOp::PreIncr | UnaryOp::PostIncr),
+                    pre: matches!(op, UnaryOp::PreIncr | UnaryOp::PreDecr),
+                });
+                return Ok(());
+            }
             return self.refuse(format!("increment of `{name}`, which is not a local"));
         };
         if self.is_boxed(slot) {
@@ -743,7 +905,8 @@ impl BytecodeCompiler {
 
     fn binary(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> Compiled {
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
-            && matches!(&right.kind, ExprKind::Ident(name) if self.resolve(name).is_none())
+            && matches!(&right.kind, ExprKind::Ident(name)
+                if self.resolve(name).is_none() && !self.plain_this_field(name))
         {
             return self.refuse("a comparison with a bare name, which may be an enum constructor");
         }
@@ -1106,12 +1269,15 @@ impl BytecodeCompiler {
                         None => self.emit(Insn::CallHost { callee, nargs }),
                     };
                 } else {
-                    let element =
-                        matches!(base.kind, ExprKind::Field { .. } | ExprKind::Index { .. });
+                    let field_base =
+                        matches!(&base.kind, ExprKind::Ident(name) if self.this_field(name));
+                    let element = field_base
+                        || matches!(base.kind, ExprKind::Field { .. } | ExprKind::Index { .. });
                     let place = match &base.kind {
                         ExprKind::Ident(name) => match self.resolve(name) {
                             Some(slot) if self.is_boxed(slot) => slot | CELL_PLACE,
                             Some(slot) => slot,
+                            None if field_base => WRITE_BACK,
                             None => NO_PLACE,
                         },
                         _ if element => WRITE_BACK,

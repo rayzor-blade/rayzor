@@ -117,6 +117,37 @@ pub enum Insn {
         length: bool,
         cache: u16,
     },
+    /// Push the `this` of the running method.
+    This,
+    /// The bare name `name`, a field of the method's class: push that field of
+    /// `this`, or the value `exprs[expr]` names where `this` has none.
+    ThisName {
+        name: u16,
+        cache: u16,
+        expr: u16,
+    },
+    /// Pop into the field `name` of `this` when it has one, or assign to the
+    /// bare name `exprs[expr]` as the interpreter does.
+    SetThisName {
+        name: u16,
+        cache: u16,
+        expr: u16,
+    },
+    /// `++x`, `x--`, ... on a bare name that is a field of the method's class;
+    /// where `this` has no number in it, the value of the whole expression
+    /// `exprs[expr]`, which the interpreter evaluates.
+    IncDecThis {
+        name: u16,
+        cache: u16,
+        expr: u16,
+        incr: bool,
+        pre: bool,
+    },
+    /// Pop into the field `name` of `this`, which gains it when it has none.
+    SetThisField {
+        name: u16,
+        cache: u16,
+    },
     /// `Math.f(a, b)`, or the call `exprs[callee]` where `Math` is not the standard one.
     Math {
         func: MathFn,
@@ -178,6 +209,9 @@ impl Insn {
             | Load(_)
             | LoadCell(_)
             | GetLocalField { .. }
+            | This
+            | ThisName { .. }
+            | IncDecThis { .. }
             | IncDec { .. }
             | EvalHost(_)
             | EvalScoped { .. } => 1,
@@ -188,6 +222,8 @@ impl Insn {
             | Compound(_)
             | JumpIfFalse(_)
             | SetLocalField { .. }
+            | SetThisName { .. }
+            | SetThisField { .. }
             | Return
             | GetIndex
             | IterStart

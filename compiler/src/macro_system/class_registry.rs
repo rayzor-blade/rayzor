@@ -1781,6 +1781,30 @@ impl ClassRegistry {
         None
     }
 
+    /// The instance fields of the class `class_name` and its parents, when it
+    /// is a class whose methods run on instances of it.
+    pub fn instance_field_names(&self, class_name: &str) -> Option<BTreeSet<String>> {
+        let mut class = self.find_executable_class(class_name)?;
+        if class.abstract_decl.is_some() {
+            return None;
+        }
+        let mut names = BTreeSet::new();
+        for _ in 0..128 {
+            names.extend(
+                class
+                    .instance_vars
+                    .iter()
+                    .filter(|field| !field.is_static)
+                    .map(|field| field.name.clone()),
+            );
+            match self.parent_class(class) {
+                Some(parent) => class = parent,
+                None => break,
+            }
+        }
+        Some(names)
+    }
+
     /// Get the number of registered classes.
     pub fn class_count(&self) -> usize {
         self.iter_class_names().count()

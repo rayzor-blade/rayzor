@@ -12,6 +12,8 @@ pub struct Facts {
     /// catch variables and pattern variables.
     pub declared: BTreeSet<String>,
     pub this: bool,
+    /// `this` is assigned.
+    pub this_assigned: bool,
     /// Reification, which reads the variables its splices name.
     pub quoted: bool,
     /// Type declarations and the like, which read the scope in ways the
@@ -232,6 +234,7 @@ fn expr_facts(expr: &Expr, facts: &mut Facts) {
             expr_facts(right, facts);
         }
         Assign { left, right, .. } => {
+            facts.this_assigned |= facts.quote == 0 && matches!(left.kind, This);
             facts.write(left);
             expr_facts(left, facts);
             expr_facts(right, facts);

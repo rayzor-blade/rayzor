@@ -58,6 +58,8 @@ pub struct MacroVm {
     math_standard: Option<bool>,
     /// The receiver a method returned, for the `WriteBack` that follows it.
     pending: Option<MacroValue>,
+    /// The `this` of the running method.
+    this: Option<MacroValue>,
 }
 
 impl Default for MacroVm {
@@ -74,6 +76,7 @@ impl MacroVm {
             iters: Vec::new(),
             math_standard: None,
             pending: None,
+            this: None,
         }
     }
 
@@ -150,7 +153,9 @@ impl MacroVm {
         host: &mut MacroInterpreter,
         chunk: &Chunk,
         args: Vec<MacroValue>,
+        this: Option<MacroValue>,
     ) -> Result<MacroValue, MacroError> {
+        self.this = this;
         self.stack.clear();
         self.iters.clear();
         self.math_standard = None;
@@ -162,6 +167,7 @@ impl MacroVm {
             self.cells.resize(chunk.local_count as usize, None);
         }
         let result = self.run(host, chunk);
+        self.this = None;
         self.cells.clear();
         self.stack.clear();
         self.iters.clear();
@@ -202,6 +208,27 @@ impl MacroVm {
                     return Err(MacroError::TimeBudgetExceeded {
                         location: location!(),
                     });
+                }
+            }};
+        }
+        // Push the value of `exprs[$index]`, which the interpreter evaluates.
+        macro_rules! eval_host {
+            ($index:expr) => {{
+                tick!();
+                let started = self.started();
+                let result = host.eval_expr(&chunk.exprs[$index as usize]);
+                self.note(started, || {
+                    format!(
+                        "evalhost.{}",
+                        super::chunk::site_name(&chunk.exprs[$index as usize])
+                    )
+                });
+                match result {
+                    Ok(value) => self.stack.push(value),
+                    Err(MacroError::Return { value }) => {
+                        return Ok(value.map(|value| *value).unwrap_or(MacroValue::Null));
+                    }
+                    Err(error) => return Err(error),
                 }
             }};
         }
@@ -435,8 +462,12 @@ impl MacroVm {
                     let at = self.stack.len() - nargs as usize;
                     let args = self.stack.split_off(at);
                     let started = self.started();
-                    let value =
-                        host.vm_call_host(&chunk.exprs[callee as usize], args, location!())?;
+                    let value = host.vm_call_host(
+                        &chunk.exprs[callee as usize],
+                        args,
+                        self.this.as_ref(),
+                        location!(),
+                    )?;
                     self.note(started, || {
                         format!(
                             "host.{}",
@@ -458,24 +489,7 @@ impl MacroVm {
                         )?;
                     }
                 }
-                Insn::EvalHost(index) => {
-                    tick!();
-                    let started = self.started();
-                    let result = host.eval_expr(&chunk.exprs[index as usize]);
-                    self.note(started, || {
-                        format!(
-                            "evalhost.{}",
-                            super::chunk::site_name(&chunk.exprs[index as usize])
-                        )
-                    });
-                    match result {
-                        Ok(value) => self.stack.push(value),
-                        Err(MacroError::Return { value }) => {
-                            return Ok(value.map(|value| *value).unwrap_or(MacroValue::Null));
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
+                Insn::EvalHost(index) => eval_host!(index),
                 Insn::EvalScoped { expr, scope } => {
                     tick!();
                     let scope = &chunk.scopes[scope as usize];
@@ -534,6 +548,90 @@ impl MacroVm {
                             value,
                             location!(),
                         )?;
+                    }
+                }
+                Insn::This => {
+                    let Some(this) = &self.this else {
+                        return Err(MacroError::UndefinedVariable {
+                            name: "this".to_string(),
+                            location: location!(),
+                        });
+                    };
+                    let this = this.clone();
+                    self.stack.push(this);
+                }
+                Insn::ThisName { name, cache, expr } => {
+                    let MacroValue::String(field) = &chunk.constants[name as usize] else {
+                        unreachable!("a field name is a string constant")
+                    };
+                    let found = match &self.this {
+                        Some(MacroValue::Object(object)) => object.with(|fields| {
+                            fields
+                                .get_cached(field, &chunk.field_caches[cache as usize])
+                                .map(copy_of)
+                        }),
+                        _ => None,
+                    };
+                    match found {
+                        Some(value) => self.stack.push(value),
+                        None => eval_host!(expr),
+                    }
+                }
+                Insn::SetThisName { name, cache, expr } => {
+                    let value = self.pop();
+                    let MacroValue::String(field) = &chunk.constants[name as usize] else {
+                        unreachable!("a field name is a string constant")
+                    };
+                    let cache = &chunk.field_caches[cache as usize];
+                    let left = match &self.this {
+                        Some(MacroValue::Object(object)) => {
+                            replace_field(object, field, value, cache)
+                        }
+                        _ => Some(value),
+                    };
+                    if let Some(value) = left {
+                        host.vm_assign_name(&chunk.exprs[expr as usize], value, location!())?;
+                    }
+                }
+                Insn::IncDecThis {
+                    name,
+                    cache,
+                    expr,
+                    incr,
+                    pre,
+                } => {
+                    let MacroValue::String(field) = &chunk.constants[name as usize] else {
+                        unreachable!("a field name is a string constant")
+                    };
+                    let done = match &self.this {
+                        Some(MacroValue::Object(object)) => step_field(
+                            object,
+                            field,
+                            &chunk.field_caches[cache as usize],
+                            incr,
+                            pre,
+                        ),
+                        _ => None,
+                    };
+                    match done {
+                        Some(value) => self.stack.push(value),
+                        None => eval_host!(expr),
+                    }
+                }
+                Insn::SetThisField { name, cache } => {
+                    let value = self.pop();
+                    let MacroValue::String(field) = &chunk.constants[name as usize] else {
+                        unreachable!("a field name is a string constant")
+                    };
+                    let cache = &chunk.field_caches[cache as usize];
+                    let Some(this) = &mut self.this else {
+                        return Err(MacroError::UndefinedVariable {
+                            name: "this".to_string(),
+                            location: location!(),
+                        });
+                    };
+                    if let Some(value) = write_object_field(this, field, value, cache) {
+                        host.vm_set_field(this, field, value, location!())?;
                     }
                 }
                 Insn::Math { func, callee } => {
@@ -685,6 +783,53 @@ fn write_object_field(
         discard(old);
     }
     None
+}
+
+/// Replaces the field `field` of `object` with `value` when it has one, and
+/// gives `value` back when it has none.
+#[inline(never)]
+fn replace_field(
+    object: &Shared<ObjectFields>,
+    field: &str,
+    value: MacroValue,
+    cache: &FieldCache,
+) -> Option<MacroValue> {
+    object.write(|fields| match fields.get_mut_cached(field, cache) {
+        Some(slot) => {
+            discard(std::mem::replace(slot, value));
+            None
+        }
+        None => Some(value),
+    })
+}
+
+/// Adds one to or takes one from the number in the field `field` of `object`,
+/// and gives the value of the expression; None when the field holds no number.
+#[inline(never)]
+fn step_field(
+    object: &Shared<ObjectFields>,
+    field: &str,
+    cache: &FieldCache,
+    incr: bool,
+    pre: bool,
+) -> Option<MacroValue> {
+    object.write(|fields| {
+        let slot = fields.get_mut_cached(field, cache)?;
+        let old = match slot {
+            MacroValue::Int(number) => {
+                let old = *number;
+                *number = if incr { old + 1 } else { old - 1 };
+                MacroValue::Int(old)
+            }
+            MacroValue::Float(number) => {
+                let old = *number;
+                *number = if incr { old + 1.0 } else { old - 1.0 };
+                MacroValue::Float(old)
+            }
+            _ => return None,
+        };
+        Some(if pre { copy_of(slot) } else { old })
+    })
 }
 
 /// Drops `value`, which needs no destructor when it owns nothing.

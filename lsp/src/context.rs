@@ -661,6 +661,7 @@ impl LspContext {
             if let Some(report) = compiler::macro_system::profile::take_report(40) {
                 eprint!("{report}");
             }
+            compiler::macro_system::bytecode::MacroVm::profile_report();
         }
         session.indexes.insert(uri.to_string(), index.clone());
         drop(unit);

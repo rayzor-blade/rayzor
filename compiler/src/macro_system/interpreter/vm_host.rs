@@ -110,31 +110,36 @@ impl MacroInterpreter {
         Ok(result)
     }
 
-    /// The call `callee(args)`, made from compiled code. A bare name that
-    /// reached a sibling static method before goes straight to it, while the
-    /// class, the imports and the names in scope are the same; any other call,
-    /// and the first one at a site, is resolved in full.
+    /// The call `callee(args)`, made from compiled code, where `this` is the
+    /// caller's. A bare name that reached a sibling method before goes
+    /// straight to it, while the class, the imports, the class of `this` and
+    /// the names in scope are the same; any other call, and the first one at a
+    /// site, is resolved in full.
     pub(crate) fn vm_call_host(
         &mut self,
         callee: &Arc<Expr>,
         args: Vec<MacroValue>,
+        this: Option<&MacroValue>,
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         let ExprKind::Ident(name) = &callee.kind else {
             return self.call_resolved(callee, None, args, location);
         };
         let site = Arc::as_ptr(callee) as usize;
-        if let Some(call) = self.static_calls.get(&site)
+        if let Some(call) = self.sibling_calls.get(&site)
             && self
                 .macro_class_stack
                 .last()
                 .is_some_and(|top| Arc::ptr_eq(top, &call.owner) || top == &call.owner)
             && Arc::ptr_eq(&self.import_map, &call.imports)
             && call.method.fits(args.len())
+            && is_class_of(this, call.this_class.as_ref())
             && (!self.env.has_variables()
-                || (!self.env.contains(name) && !self.env.contains("this")))
+                || (!self.env.contains(name)
+                    && (call.this_class.is_some() || !self.env.contains("this"))))
         {
             let method = Arc::clone(&call.method);
+            let instance = call.instance;
             let same_scope = call.same_class
                 && self.source_file.as_ref().is_some_and(|source| {
                     method
@@ -142,7 +147,11 @@ impl MacroInterpreter {
                         .as_ref()
                         .is_some_and(|class| Arc::ptr_eq(source, &class.source_file))
                 });
-            let result = self.call_prepared_in(&method, args, None, location, same_scope);
+            let cell = match this {
+                Some(this) if instance => Some(Arc::new(std::sync::Mutex::new(this.clone()))),
+                _ => None,
+            };
+            let result = self.call_prepared_in(&method, args, cell.as_ref(), location, same_scope);
             self.updated_this = None;
             return result;
         }
@@ -155,20 +164,23 @@ impl MacroInterpreter {
         let result = self.call_resolved(callee, None, args, location);
         self.record = None;
         let reached = target.lock().expect("call record lock poisoned").take();
-        if let Some(method) = reached
-            && !self.env.contains("this")
+        let this_class = class_of_plain(this);
+        if let Some((method, instance)) = reached
+            && (this_class.is_some() || (this.is_none() && !instance && !self.env.contains("this")))
             && self.import_map.get(WILDCARD_OWNERS_KEY).is_none()
             && let Some(owner) = self.macro_class_stack.last()
         {
-            self.static_calls.insert(
+            self.sibling_calls.insert(
                 site,
-                StaticCall {
+                SiblingCall {
                     _site: Arc::clone(callee),
                     same_class: method.class.as_ref().is_some_and(|class| {
                         Arc::ptr_eq(&class.owner, owner)
                             && Arc::ptr_eq(&class.imports, &self.import_map)
                     }),
                     method,
+                    instance,
+                    this_class,
                     owner: Arc::clone(owner),
                     imports: Arc::clone(&self.import_map),
                 },
@@ -214,6 +226,16 @@ impl MacroInterpreter {
         self.replace_references(&old, &new);
         *base = new;
         Ok(())
+    }
+
+    /// `target = value` for the bare name `target`, which is not a local.
+    pub(crate) fn vm_assign_name(
+        &mut self,
+        target: &Expr,
+        value: MacroValue,
+        location: SourceLocation,
+    ) -> Result<(), MacroError> {
+        self.assign_place(target, value, location).map(|_| ())
     }
 
     pub(crate) fn vm_index(
@@ -359,5 +381,35 @@ impl MacroInterpreter {
             .map_or(MacroValue::Null, |character| {
                 MacroValue::Int(character as i64)
             })
+    }
+}
+
+/// The class name of `this` when it is an instance of a class that holds no
+/// entries the macro runtime keeps for itself besides the class.
+fn class_of_plain(this: Option<&MacroValue>) -> Option<Arc<str>> {
+    let MacroValue::Object(object) = this? else {
+        return None;
+    };
+    object.with(|fields| {
+        let MacroValue::String(class) = fields.class_of()? else {
+            return None;
+        };
+        let plain = fields
+            .keys()
+            .all(|key| key == "__type__" || !ObjectFields::is_internal(key));
+        plain.then(|| Arc::clone(class))
+    })
+}
+
+/// Whether `this` is an instance of the class `wanted`, or has none when
+/// `wanted` is None.
+fn is_class_of(this: Option<&MacroValue>, wanted: Option<&Arc<str>>) -> bool {
+    match (this, wanted) {
+        (Some(MacroValue::Object(object)), Some(wanted)) => object.with(|fields| {
+            matches!(fields.class_of(), Some(MacroValue::String(class))
+                if Arc::ptr_eq(class, wanted) || **class == **wanted)
+        }),
+        (_, None) => true,
+        _ => false,
     }
 }

@@ -304,6 +304,25 @@ impl ObjectFields {
         Some(std::mem::replace(&mut self.slots[position], value))
     }
 
+    /// `get_mut`, going through `cache` the way `get_cached` does.
+    #[inline]
+    pub fn get_mut_cached(&mut self, name: &str, cache: &FieldCache) -> Option<&mut MacroValue> {
+        let id = self.shape.id;
+        let entry = cache.0.load(Ordering::Relaxed);
+        let position = if id != 0 && entry >> 32 == u64::from(id) {
+            entry as u32 as usize
+        } else {
+            let position = self.shape.position(name)?;
+            if id != 0 {
+                cache
+                    .0
+                    .store(FieldCache::pack(id, position), Ordering::Relaxed);
+            }
+            position
+        };
+        self.slots.get_mut(position)
+    }
+
     pub fn get_mut(&mut self, name: &str) -> Option<&mut MacroValue> {
         let position = self.shape.position(name)?;
         Some(&mut self.slots[position])
