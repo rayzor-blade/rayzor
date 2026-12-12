@@ -25,10 +25,10 @@ The interpreter uses a morsel-parallelism-inspired **tiered execution** strategy
 
 ### Tree-Walker (Cold Path)
 
-The default execution path. A recursive evaluator (`interpreter.rs`, ~2400 lines) dispatches on `ExprKind` variants via a 35+ arm match. Variables are resolved by string-keyed scope chain lookup (O(n) depth).
+The path for cold macros. A recursive evaluator (`interpreter.rs`, ~2400 lines) dispatches on `ExprKind` variants via a 35+ arm match. Variables are resolved by string-keyed scope chain lookup (O(n) depth).
 
 Used for:
-- All macros when `RAYZOR_MACRO_VM` is not set
+- All macros when `RAYZOR_MACRO_VM=0`
 - Cold macros (called fewer than threshold times)
 - Fallback when bytecode compilation or VM execution fails
 
@@ -53,7 +53,7 @@ Call N+1..   → Bytecode VM (fast path)
 A **morsel** is a macro + its transitive class dependencies, batch-compiled as a unit. This amortizes compilation cost: one-shot macros never pay it, while hot macros amortize it over subsequent calls.
 
 **Configuration:**
-- `RAYZOR_MACRO_VM=1` — enable the bytecode VM and tiering scheduler
+- `RAYZOR_MACRO_VM=0` — turn the bytecode VM and tiering scheduler off (they are on by default)
 - `RAYZOR_MACRO_VM_THRESHOLD=N` — promote after N tree-walker calls (default: 2)
 
 ## Bytecode VM
@@ -202,7 +202,7 @@ Macro benchmarks (`compiler/benches/macro_bench.rs`) model real-world patterns:
 
 ### Performance
 
-With tiered VM (`RAYZOR_MACRO_VM=1`, threshold=2):
+With the tiered VM (the default, threshold=2):
 
 - **One-shot macros**: 0% overhead (never compiled, always tree-walker)
 - **Hot multi-call macros**: promoted to bytecode, ~neutral to slight improvement

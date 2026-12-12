@@ -322,7 +322,8 @@ fn macro_output_is_the_same_in_every_process() {
         let removed: &[&str] = if run.vm {
             &[]
         } else {
-            &["RAYZOR_MACRO_VM", "RAYZOR_MACRO_VM_THRESHOLD"]
+            envs.push(("RAYZOR_MACRO_VM", "0"));
+            &["RAYZOR_MACRO_VM_THRESHOLD"]
         };
         let output = child_output("macro_output_is_the_same_in_every_process", &envs, removed);
         results.push((run.name, output));

@@ -39,7 +39,7 @@
 //!   to bytecode ("morsel"), then executed by the stack-based VM (`bytecode/vm.rs`).
 //!
 //! This tiering is transparent — the same `call_macro_def()` entry point handles both
-//! paths. Enable via `RAYZOR_MACRO_VM=1`; tune threshold via `RAYZOR_MACRO_VM_THRESHOLD`.
+//! paths. The VM is on by default; `RAYZOR_MACRO_VM=0` turns it off, and `RAYZOR_MACRO_VM_THRESHOLD` sets the calls before a macro compiles.
 //!
 //! # Submodules
 //!

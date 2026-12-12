@@ -280,9 +280,14 @@ impl MacroInterpreter {
             .is_none_or(|ctx| ctx.is_expression_macro && !ctx.has_typer())
     }
 
-    /// Create a new scheduler+VM pool if bytecode tiering is enabled.
+    /// Whether `RAYZOR_MACRO_VM` leaves the bytecode tier on: it is, unless set to `0`, `off` or `false`.
+    fn vm_enabled(setting: Option<&str>) -> bool {
+        !matches!(setting, Some("0" | "off" | "false"))
+    }
+
+    /// Create a new scheduler+VM pool unless bytecode tiering is turned off.
     fn make_vm_and_scheduler() -> (Vec<MacroVm>, Option<MorselScheduler>) {
-        if std::env::var("RAYZOR_MACRO_VM").is_ok() {
+        if Self::vm_enabled(std::env::var("RAYZOR_MACRO_VM").ok().as_deref()) {
             let threshold = std::env::var("RAYZOR_MACRO_VM_THRESHOLD")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -7912,6 +7917,17 @@ pub fn build_import_map(imports: &[parser::Import]) -> BTreeMap<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bytecode_tier_is_on_unless_switched_off() {
+        assert!(MacroInterpreter::vm_enabled(None));
+        for on in ["1", "on", ""] {
+            assert!(MacroInterpreter::vm_enabled(Some(on)));
+        }
+        for off in ["0", "off", "false"] {
+            assert!(!MacroInterpreter::vm_enabled(Some(off)));
+        }
+    }
 
     fn eval(source: &str) -> Result<MacroValue, MacroError> {
         let full_source = format!("class Test {{ static function main() {{ {} }} }}", source);
