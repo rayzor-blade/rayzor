@@ -204,6 +204,7 @@ impl<'s> BytecodeCompiler<'s> {
             | Insn::AndShort(to)
             | Insn::OrShort(to)
             | Insn::Match { miss: to, .. }
+            | Insn::HintName { skip: to, .. }
             | Insn::IterNext { exit: to, .. } => *to = target,
             other => unreachable!("patching {other:?}"),
         }
@@ -948,10 +949,26 @@ impl<'s> BytecodeCompiler<'s> {
 
     fn binary(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> Compiled {
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
-            && matches!(&right.kind, ExprKind::Ident(name)
-                if self.resolve(name).is_none() && !self.plain_this_field(name))
+            && let ExprKind::Ident(name) = &right.kind
+            && self.resolve(name).is_none()
+            && !self.plain_this_field(name)
         {
-            return self.refuse("a comparison with a bare name, which may be an enum constructor");
+            // The name may be a constructor of the enum `left` belongs to.
+            self.value(left)?;
+            let name_constant = self.chunk.string(name);
+            let hint = self.emit(Insn::HintName {
+                name: name_constant,
+                skip: 0,
+            });
+            if self.this_field(name) {
+                self.value(right)?;
+            } else {
+                self.eval_host(right)?;
+            }
+            self.patch(hint);
+            self.span = right.span;
+            self.emit(Insn::Binary(op));
+            return Ok(());
         }
         self.value(left)?;
         let short = match op {

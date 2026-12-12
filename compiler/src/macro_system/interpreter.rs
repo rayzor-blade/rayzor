@@ -3531,6 +3531,10 @@ impl MacroInterpreter {
         let ExprKind::Ident(name) = &expr.kind else {
             return None;
         };
+        self.hinted_named(hint, name)
+    }
+
+    fn hinted_named(&self, hint: &MacroValue, name: &str) -> Option<MacroValue> {
         if self.env.get(name).is_some() {
             return None;
         }
@@ -3541,13 +3545,8 @@ impl MacroInterpreter {
             .class_registry
             .as_ref()?
             .enum_constructor(Some(&**owner), name)?;
-        (arity == 0).then(|| {
-            MacroValue::Enum(
-                Arc::from(owner),
-                Arc::from(name.as_str()),
-                Arc::new(Vec::new()),
-            )
-        })
+        (arity == 0)
+            .then(|| MacroValue::Enum(Arc::from(owner), Arc::from(name), Arc::new(Vec::new())))
     }
 
     /// `var x:E = Ctor(...)`: a bare constructor in result position belongs
@@ -9754,6 +9753,81 @@ class Probe {
                     interp.is_compiled(&qualified),
                     threshold.is_some(),
                     "{name}: the VM should take a body whose switches use extractors"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bare_name_comparisons_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"enum Color { Red; Green; Mix(a:Int); }
+            enum Shade { Red; Dark; }
+            class Probe {
+                static var Plain = 5;
+                static function pick(n:Int):Color {
+                    return switch (n) { case 0: Color.Red; case 1: Color.Green; default: Color.Mix(n); };
+                }
+                public static macro function check() {
+                    var out = [];
+                    for (n in [0, 1, 2]) {
+                        var c = pick(n);
+                        out.push(c == Red ? "r" : "-");
+                        out.push(c != Green ? "n" : "g");
+                    }
+                    var shade = Shade.Dark;
+                    out.push(shade == Red ? "shade-red" : "not-red");
+                    out.push(shade != Dark ? "moved" : "dark");
+                    var five = 5;
+                    out.push(five == Plain ? "same" : "differs");
+                    var nothing = null;
+                    out.push(nothing == Plain ? "same" : "differs");
+                    return out.join("|");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let expected = "r|n|-|g|-|n|not-red|dark|same|differs";
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                assert_eq!(
+                    interp
+                        .call_macro_def(&def, vec![], SourceLocation::unknown())
+                        .unwrap(),
+                    MacroValue::String(Arc::from(expected)),
+                    "threshold {threshold:?}"
+                );
+            }
+            if threshold.is_some() {
+                let check = interp.macro_chunk("Probe.check").unwrap();
+                assert!(
+                    check.code.iter().any(|insn| matches!(
+                        insn,
+                        crate::macro_system::bytecode::insn::Insn::HintName { .. }
+                    )),
+                    "the comparisons with bare names should compile"
+                );
+                assert!(
+                    check
+                        .delegated
+                        .iter()
+                        .all(|(_, why)| !why.contains("bare name")),
+                    "{:?}",
+                    check.delegated
                 );
             }
         }

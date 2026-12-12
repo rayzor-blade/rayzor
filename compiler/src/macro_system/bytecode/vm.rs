@@ -517,6 +517,16 @@ impl MacroVm {
                         Err(error) => return Err(error),
                     }
                 }
+                Insn::HintName { name, skip } => {
+                    let MacroValue::String(constructor) = &chunk.constants[name as usize] else {
+                        unreachable!("a constructor name is a string constant")
+                    };
+                    let left = self.stack.last().expect("VM stack underflow");
+                    if let Some(value) = host.vm_hinted_constructor(left, constructor) {
+                        self.stack.push(value);
+                        ip = skip as usize;
+                    }
+                }
                 Insn::GetField {
                     name,
                     length,

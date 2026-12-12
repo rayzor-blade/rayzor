@@ -97,6 +97,14 @@ pub enum Insn {
     },
     /// Push the value of `exprs[i]`, evaluated by the interpreter.
     EvalHost(u16),
+    /// `left == Ctor` and `left != Ctor` on `[left]`, for the bare name
+    /// `constants[name]`: when `left` is an enum value with a constructor of
+    /// that name and no arguments, push it and jump to `skip`; otherwise go on
+    /// to the code that evaluates the name.
+    HintName {
+        name: u16,
+        skip: u32,
+    },
     /// `base.name`; `length` marks a field named `length`, and `cache` is the
     /// site's entry in the chunk's field caches.
     GetField {
@@ -237,6 +245,7 @@ impl Insn {
             | Coerce(_)
             | WriteBack { .. }
             | Match { .. }
+            | HintName { .. }
             | IterNext { .. }
             | IterEnd => 0,
             CallValue(nargs) => -(nargs as i32),

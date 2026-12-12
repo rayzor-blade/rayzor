@@ -312,6 +312,15 @@ impl MacroInterpreter {
         self.assign_place(target, value, location).map(|_| ())
     }
 
+    /// `left == name`: the bare `name` as a constructor of the enum `left` is of.
+    pub(crate) fn vm_hinted_constructor(
+        &self,
+        left: &MacroValue,
+        name: &str,
+    ) -> Option<MacroValue> {
+        self.hinted_named(left, name)
+    }
+
     /// Whether an import in scope names a type like a basic one.
     pub(crate) fn vm_primitives_shadowed(&mut self) -> bool {
         self.primitives_shadowed()
