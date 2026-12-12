@@ -5,15 +5,82 @@
 //! it tries either the speculation is marked aborted. The caller then runs the
 //! work itself, so the result is always the one a sequential run gives.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, Ordering};
+use rustc_hash::FxHashSet;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
+
+static REGIONS: AtomicUsize = AtomicUsize::new(0);
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+static DECLINED: AtomicUsize = AtomicUsize::new(0);
+
+/// Notes a map that gave `items` to workers, of which `taken` were used.
+pub(crate) fn record(items: usize, taken: usize) {
+    REGIONS.fetch_add(1, Ordering::Relaxed);
+    TAKEN.fetch_add(taken, Ordering::Relaxed);
+    DECLINED.fetch_add(items - taken, Ordering::Relaxed);
+}
+
+/// Maps given to workers, and the items of them that were used and declined.
+pub(crate) fn counts() -> (usize, usize, usize) {
+    (
+        REGIONS.load(Ordering::Relaxed),
+        TAKEN.load(Ordering::Relaxed),
+        DECLINED.load(Ordering::Relaxed),
+    )
+}
 
 thread_local! {
     /// The speculation this thread runs; 0 on a thread running macros directly.
     static OWNER: Cell<u32> = const { Cell::new(0) };
     static ABORTED: Cell<bool> = const { Cell::new(false) };
+    /// Variable cells this speculation holds copies of, by address.
+    static FOREIGN: RefCell<FxHashSet<usize>> = RefCell::new(FxHashSet::default());
+}
+
+/// How much of a macro's work may run on worker threads.
+#[derive(Clone, Copy)]
+pub(crate) struct Policy {
+    /// Threads to run on; 1 runs everything on the calling thread.
+    pub(crate) threads: usize,
+    /// The fewest items a map has to have before it is worth a try.
+    pub(crate) minimum: usize,
+    /// How long the rest of a map has to take, judged from its first items.
+    pub(crate) worth: Duration,
+}
+
+impl Default for Policy {
+    /// `RAYZOR_MACRO_THREADS` (default 1), `RAYZOR_MACRO_PARALLEL_MIN` (32) and
+    /// `RAYZOR_MACRO_PARALLEL_WORTH_US` (2000). The output does not depend on
+    /// any of them.
+    fn default() -> Self {
+        let read = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        Self {
+            threads: read("RAYZOR_MACRO_THREADS", 1).max(1),
+            minimum: read("RAYZOR_MACRO_PARALLEL_MIN", 32),
+            worth: Duration::from_micros(read("RAYZOR_MACRO_PARALLEL_WORTH_US", 2000) as u64),
+        }
+    }
+}
+
+/// Notes that this speculation holds a copy of the variable cell at `address`.
+pub(crate) fn mark_foreign(address: usize) {
+    FOREIGN.with_borrow_mut(|cells| {
+        cells.insert(address);
+    });
+}
+
+/// Whether the variable cell at `address` is a copy this speculation holds of
+/// another thread's variable, which it may read and not assign.
+pub(crate) fn is_foreign(address: usize) -> bool {
+    in_speculation() && FOREIGN.with_borrow(|cells| cells.contains(&address))
 }
 
 /// The speculation running on this thread, or 0.
@@ -95,5 +162,6 @@ impl Drop for Speculation {
     fn drop(&mut self) {
         OWNER.set(self.previous);
         ABORTED.set(false);
+        FOREIGN.with_borrow_mut(FxHashSet::clear);
     }
 }

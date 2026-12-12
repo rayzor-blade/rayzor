@@ -133,6 +133,10 @@ impl MacroVm {
                 );
             }
         });
+        let (maps, taken, declined) = crate::macro_system::parallel::counts();
+        if maps > 0 {
+            eprintln!("macro-vm parallel maps={maps} taken={taken} declined={declined}");
+        }
     }
 
     #[inline]

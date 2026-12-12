@@ -177,6 +177,9 @@ struct CachedClassData {
     constructor: Option<(Arc<Expr>, Vec<parser::FunctionParam>)>,
 }
 
+/// The stack of a worker thread; macro code recurses.
+const WORKER_STACK: usize = 64 << 20;
+
 /// The program a [`MacroInterpreter`] runs, ready to start another one on a
 /// worker thread.
 #[derive(Clone)]
@@ -305,6 +308,8 @@ pub struct MacroInterpreter {
     /// by node address, with the enum the declaration names.
     expected_enums: rustc_hash::FxHashMap<usize, String>,
     characters: super::strings::Characters,
+    /// How much of a macro's work may run on worker threads.
+    parallel: super::parallel::Policy,
 }
 
 impl MacroInterpreter {
@@ -397,6 +402,7 @@ impl MacroInterpreter {
             expected_enums: Default::default(),
             updated_this: None,
             characters: Default::default(),
+            parallel: Default::default(),
         }
     }
 
@@ -443,6 +449,7 @@ impl MacroInterpreter {
             expected_enums: Default::default(),
             updated_this: None,
             characters: Default::default(),
+            parallel: Default::default(),
         }
     }
 
@@ -495,6 +502,7 @@ impl MacroInterpreter {
             expected_enums: Default::default(),
             updated_this: None,
             characters: Default::default(),
+            parallel: Default::default(),
         }
     }
 
@@ -2390,10 +2398,6 @@ impl MacroInterpreter {
             return Err(MacroError::TimeBudgetExceeded { location });
         }
         let _profile = super::profile::enter(&func.name);
-        if func.owner != super::parallel::owner() && !func.captures.is_empty() {
-            // Its captured variables belong to another thread's run.
-            super::parallel::abort();
-        }
         if let Some((owner, method)) = &func.static_target {
             let found = match self.try_static_call(owner, method, &args, location)? {
                 Some(value) => Some(value),
@@ -2493,9 +2497,17 @@ impl MacroInterpreter {
         self.call_frames.push(std::mem::take(&mut self.env));
         self.env.push_scope();
 
-        // Restore captured variables
+        // Restore captured variables; a speculation holds copies of another
+        // thread's, which it may read and not assign.
+        let foreign = super::parallel::in_speculation()
+            && named.is_none_or(|function| function.owner != super::parallel::owner());
         for (name, value) in captures {
-            self.env.define_binding(name, value.clone());
+            if foreign {
+                let held = value.lock().expect("macro variable lock poisoned").clone();
+                self.env.define_foreign(name, held);
+            } else {
+                self.env.define_binding(name, value.clone());
+            }
         }
         if let Some(this) = this {
             self.env.define_binding("this", Arc::clone(this));
@@ -3108,6 +3120,103 @@ impl MacroInterpreter {
             Ok(value) if !speculation.aborted() => Some(value),
             _ => None,
         }
+    }
+
+    /// `func` applied to each of `items`, in order. When the policy allows it
+    /// and the items take long enough, the work past the first few runs on
+    /// worker threads. The result is the sequential one: a worker refuses
+    /// anything but computing from what it was given, and everything from the
+    /// first item it refused on is done here.
+    fn apply_each(
+        &mut self,
+        func: &Arc<MacroFunction>,
+        items: &[MacroValue],
+        location: SourceLocation,
+    ) -> Result<Vec<MacroValue>, MacroError> {
+        const PROBE: usize = 4;
+        let mut out = Vec::with_capacity(items.len());
+        let policy = self.parallel;
+        if policy.threads > 1
+            && items.len() >= policy.minimum.max(PROBE + 1)
+            && !super::parallel::in_speculation()
+        {
+            let started = std::time::Instant::now();
+            for item in &items[..PROBE] {
+                out.push(self.call_function(func, vec![item.clone()], location)?);
+            }
+            let rest = &items[PROBE..];
+            let per_item = started.elapsed() / PROBE as u32;
+            if per_item.saturating_mul(rest.len() as u32) >= policy.worth {
+                let accepted = self.apply_in_parallel(func, rest, policy.threads, location);
+                super::parallel::record(rest.len(), accepted.len());
+                out.extend(accepted);
+            }
+        }
+        for item in &items[out.len()..] {
+            out.push(self.call_function(func, vec![item.clone()], location)?);
+        }
+        Ok(out)
+    }
+
+    /// The results for the longest run of leading `items` that workers
+    /// computed without refusing.
+    fn apply_in_parallel(
+        &mut self,
+        func: &Arc<MacroFunction>,
+        items: &[MacroValue],
+        threads: usize,
+        location: SourceLocation,
+    ) -> Vec<MacroValue> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let seed = self.seed();
+        let chunk = (items.len() / (threads * 8)).max(1);
+        let next = AtomicUsize::new(0);
+        let refused = AtomicUsize::new(items.len());
+        let finished = std::sync::Mutex::new(Vec::<(usize, Vec<MacroValue>)>::new());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let _ = std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, || {
+                        let mut worker = seed.interpreter();
+                        loop {
+                            let start = next.fetch_add(chunk, Ordering::Relaxed);
+                            if start >= items.len() || start >= refused.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let end = (start + chunk).min(items.len());
+                            let mut values = Vec::with_capacity(end - start);
+                            for item in &items[start..end] {
+                                let value = worker.speculate(|worker| {
+                                    worker.call_function(func, vec![item.clone()], location)
+                                });
+                                let Some(value) = value else {
+                                    refused.fetch_min(start + values.len(), Ordering::Relaxed);
+                                    worker = seed.interpreter();
+                                    break;
+                                };
+                                values.push(value);
+                            }
+                            finished
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((start, values));
+                        }
+                    });
+            }
+        });
+        let mut parts = finished
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        parts.sort_by_key(|(start, _)| *start);
+        let mut out = Vec::new();
+        for (start, values) in parts {
+            if start != out.len() {
+                break;
+            }
+            out.extend(values);
+        }
+        out
     }
 
     /// Take the current import map out, leaving an empty one.
@@ -5386,12 +5495,7 @@ impl MacroInterpreter {
             )),
             "map" => {
                 if let Some(MacroValue::Function(func)) = args.first() {
-                    let mut result = Vec::with_capacity(arr.len());
-                    for item in arr.iter() {
-                        let mapped = self.call_function(func, vec![item.clone()], location)?;
-                        result.push(mapped);
-                    }
-                    Ok(MacroValue::array(result))
+                    Ok(MacroValue::array(self.apply_each(func, &arr, location)?))
                 } else {
                     Err(MacroError::TypeError {
                         message: "Array.map() requires a function argument".to_string(),
@@ -5401,14 +5505,14 @@ impl MacroInterpreter {
             }
             "filter" => {
                 if let Some(MacroValue::Function(func)) = args.first() {
-                    let mut result = Vec::new();
-                    for item in arr.iter() {
-                        let keep = self.call_function(func, vec![item.clone()], location)?;
-                        if keep.is_truthy() {
-                            result.push(item.clone());
-                        }
-                    }
-                    Ok(MacroValue::array(result))
+                    let kept = self.apply_each(func, &arr, location)?;
+                    Ok(MacroValue::array(
+                        arr.iter()
+                            .zip(kept)
+                            .filter(|(_, keep)| keep.is_truthy())
+                            .map(|(item, _)| item.clone())
+                            .collect(),
+                    ))
                 } else {
                     Err(MacroError::TypeError {
                         message: "Array.filter() requires a function argument".to_string(),
@@ -10422,6 +10526,94 @@ class Probe {
         assert_eq!(
             call(&mut main, "pushes", vec![]).unwrap(),
             MacroValue::Int(4)
+        );
+    }
+
+    #[test]
+    fn maps_agree_across_thread_counts() {
+        let file = parser::rd::rd_parse(
+            r#"class Maps {
+                static function weigh(n:Int):Int {
+                    var total = 0;
+                    for (i in 0...(n % 7) + 3) total += i * n;
+                    return total;
+                }
+                public static macro function pure(n:Int) {
+                    var base = 5;
+                    return [for (i in 0...n) i].map(x -> weigh(x) + base).join(",");
+                }
+                public static macro function keeps(n:Int) {
+                    return [for (i in 0...n) i].filter(x -> weigh(x) % 3 == 0).join(",");
+                }
+                public static macro function logs(n:Int) {
+                    var log = [];
+                    var out = [for (i in 0...n) i].map(x -> {
+                        if (x % 40 == 39) log.push(x);
+                        return x + 1;
+                    });
+                    return out.join(",") + "|" + log.join(",");
+                }
+                public static macro function counts(n:Int) {
+                    var total = 0;
+                    var out = [for (i in 0...n) i].map(x -> {
+                        total += x;
+                        return total;
+                    });
+                    return out.join(",") + "|" + total;
+                }
+                public static macro function throws(n:Int) {
+                    return [for (i in 0...n) i].map(x -> {
+                        if (x == 77) throw "boom at " + x;
+                        return weigh(x);
+                    }).join(",");
+                }
+            }"#,
+            "Maps.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut classes = ClassRegistry::new();
+        classes.register_file(&file);
+        let classes = Arc::new(classes);
+        let mut registry = MacroRegistry::new();
+        registry.scan_and_register(&file, &file.filename).unwrap();
+        let run = |threads: usize, name: &str, n: i64| {
+            let def = registry.get_macro(&format!("Maps.{name}")).unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry.clone(),
+                Default::default(),
+                Arc::clone(&classes),
+            );
+            interp.parallel = crate::macro_system::parallel::Policy {
+                threads,
+                minimum: 1,
+                worth: std::time::Duration::ZERO,
+            };
+            interp
+                .call_macro_def(&def, vec![MacroValue::Int(n)], SourceLocation::unknown())
+                .map_err(|error| error.to_string())
+        };
+        let accepted = || crate::macro_system::parallel::counts().1;
+        for name in ["pure", "keeps", "logs", "counts", "throws"] {
+            for n in [3, 40, 200] {
+                let sequential = run(1, name, n);
+                for threads in [2, 4] {
+                    assert_eq!(run(threads, name, n), sequential, "{name} {n} on {threads}");
+                }
+            }
+        }
+        let before = accepted();
+        run(4, "pure", 200).unwrap();
+        assert!(accepted() > before, "a pure map runs on the workers");
+        assert!(run(1, "throws", 200).is_err());
+        let log = run(4, "logs", 200).unwrap().to_display_string();
+        assert!(log.ends_with("|39,79,119,159,199"), "{log}");
+        assert!(
+            run(4, "counts", 200)
+                .unwrap()
+                .to_display_string()
+                .ends_with("|19900")
         );
     }
 

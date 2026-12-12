@@ -82,6 +82,10 @@ impl Environment {
     pub fn set(&mut self, name: &str, value: MacroValue) -> bool {
         match self.binding(name) {
             Some(slot) => {
+                if super::parallel::is_foreign(Arc::as_ptr(slot) as usize) {
+                    super::parallel::abort();
+                    return true;
+                }
                 *slot.lock().expect("macro variable lock poisoned") = value;
                 true
             }
@@ -96,6 +100,13 @@ impl Environment {
         let Some(old) = self.get(var_name) else {
             return false;
         };
+        if self
+            .binding(var_name)
+            .is_some_and(|slot| super::parallel::is_foreign(Arc::as_ptr(slot) as usize))
+        {
+            super::parallel::abort();
+            return true;
+        }
         let mut new = old.clone();
         if !new.set_field(field, value) {
             return false;
@@ -142,6 +153,14 @@ impl Environment {
     /// already has an owned String (e.g., cloned param names in function calls).
     pub fn define_owned(&mut self, name: String, value: MacroValue) {
         self.insert(name, Arc::new(Mutex::new(value)));
+    }
+
+    /// Define a variable holding a copy of another thread's variable: reads
+    /// see its value and an assignment ends the running speculation.
+    pub fn define_foreign(&mut self, name: &str, value: MacroValue) {
+        let binding = Arc::new(Mutex::new(value));
+        super::parallel::mark_foreign(Arc::as_ptr(&binding) as usize);
+        self.insert(name.to_string(), binding);
     }
 
     /// Install the same lexical variable cell when entering a closure.

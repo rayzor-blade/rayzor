@@ -161,6 +161,73 @@ class Builder {
 class Main { static function main() return [Builder.tick(), Builder.tick(), Builder.tick()]; }
 "#,
     ),
+    (
+        "parallel-map",
+        r#"
+class Builder {
+    static function describe(i:Int, base:Int):String {
+        var m = new Map<String, Int>();
+        for (k in ["zeta", "alpha", "mid", "b", "a"]) m.set(k + i, i * base);
+        var o = {zeta: i, alpha: base, mid: 3};
+        return [for (k in m.keys()) k].join("+") + "|" + [for (v in m) v].join("+") + "|"
+            + Std.string(o) + "|" + Reflect.fields(o).join(",");
+    }
+    public static macro function make() {
+        var base = 5;
+        var rows = [for (i in 0...64) i].map(i -> describe(i, base));
+        var kept = rows.filter(row -> row.length % 2 == 0);
+        return macro $v{rows.join(";") + "~" + kept.length};
+    }
+}
+class Main { static function main() return Builder.make(); }
+"#,
+    ),
+    (
+        "parallel-effects",
+        r#"
+class Builder {
+    static var seen = 0;
+    public static macro function make() {
+        var log = [];
+        var rows = [for (i in 0...64) i].map(i -> {
+            if (i % 10 == 9) log.push(i);
+            if (i == 33) seen++;
+            if (i % 16 == 15) trace("item " + i);
+            return i * 2 + log.length;
+        });
+        return macro $v{rows.join(",") + "|" + log.join(",") + "|" + seen};
+    }
+}
+class Main { static function main() return Builder.make(); }
+"#,
+    ),
+    (
+        "parallel-fields",
+        r#"
+import haxe.macro.Context;
+import haxe.macro.Expr;
+class Builder {
+    static function word(i:Int):String {
+        var out = "";
+        for (j in 0...(i % 5) + 2) out += String.fromCharCode(97 + (i * 7 + j * 3) % 26);
+        return out;
+    }
+    macro public static function build():Array<Field> {
+        var fields = Context.getBuildFields();
+        var jobs = [for (i in 0...48) {name: "f" + i, text: word(i), at: Context.currentPos()}];
+        var values = jobs.map(job -> job.text + ":" + job.name);
+        for (i in 0...jobs.length) {
+            fields.push({name: jobs[i].name, access: [APublic, AStatic], kind: FVar(macro:String, macro $v{values[i]}), pos: jobs[i].at});
+        }
+        return fields;
+    }
+}
+@:build(Builder.build)
+class Target {
+    public function new() {}
+}
+"#,
+    ),
 ];
 
 /// What expanding `source` produced: its diagnostics, each expansion's text and the whole tree.
@@ -214,6 +281,8 @@ fn transcript(reverse: bool) -> String {
 struct Run<'a> {
     name: &'a str,
     vm: bool,
+    /// Whether every map runs on four worker threads.
+    threads: bool,
     reverse: bool,
     /// File names, in the order the fixture directory gets them.
     creation_order: &'a [&'a str],
@@ -275,33 +344,52 @@ fn macro_output_is_the_same_in_every_process() {
     let runs = [
         Run {
             name: "first",
+            threads: false,
             vm: false,
             reverse: false,
             creation_order: &FILES,
         },
         Run {
             name: "again",
+            threads: false,
             vm: false,
             reverse: false,
             creation_order: &FILES,
         },
         Run {
             name: "reversed cases",
+            threads: false,
             vm: false,
             reverse: true,
             creation_order: &reversed,
         },
         Run {
             name: "vm",
+            threads: false,
             vm: true,
             reverse: false,
             creation_order: &reversed,
         },
         Run {
             name: "vm, reversed cases",
+            threads: false,
             vm: true,
             reverse: true,
             creation_order: &FILES,
+        },
+        Run {
+            name: "threads",
+            threads: true,
+            vm: false,
+            reverse: false,
+            creation_order: &FILES,
+        },
+        Run {
+            name: "vm, threads, reversed cases",
+            threads: true,
+            vm: true,
+            reverse: true,
+            creation_order: &reversed,
         },
     ];
     let mut results = Vec::new();
@@ -314,6 +402,11 @@ fn macro_output_is_the_same_in_every_process() {
         let mut envs = vec![(FIXTURE, fixture.to_str().unwrap())];
         if run.reverse {
             envs.push((REVERSE, "1"));
+        }
+        if run.threads {
+            envs.push(("RAYZOR_MACRO_THREADS", "4"));
+            envs.push(("RAYZOR_MACRO_PARALLEL_MIN", "1"));
+            envs.push(("RAYZOR_MACRO_PARALLEL_WORTH_US", "0"));
         }
         if run.vm {
             envs.push(("RAYZOR_MACRO_VM", "1"));

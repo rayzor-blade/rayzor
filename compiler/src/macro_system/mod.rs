@@ -41,6 +41,11 @@
 //! This tiering is transparent — the same `call_macro_def()` entry point handles both
 //! paths. The VM is on by default; `RAYZOR_MACRO_VM=0` turns it off, and `RAYZOR_MACRO_VM_THRESHOLD` sets the calls before a macro compiles.
 //!
+//! `Array.map` and `filter` can run their items on worker threads: `RAYZOR_MACRO_THREADS` sets
+//! how many (default 1, none), `RAYZOR_MACRO_PARALLEL_MIN` the fewest items and
+//! `RAYZOR_MACRO_PARALLEL_WORTH_US` the least estimated time. The output is the sequential
+//! one for every setting; see `parallel.rs`.
+//!
 //! # Submodules
 //!
 //! - **`interpreter`**: Tree-walking evaluator (~2400 lines, 35+ ExprKind arms)
