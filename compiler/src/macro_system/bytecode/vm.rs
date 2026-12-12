@@ -336,7 +336,28 @@ impl MacroVm {
                     };
                     self.stack.push(result);
                 }
-                Insn::IncDec { slot, incr, pre } => {
+                Insn::LocalInt { op, slot, value } => {
+                    let right = i64::from(value);
+                    if let MacroValue::Int(left) = self.stack[slot as usize]
+                        && let Some(result) = int_binary(op, left, right)
+                    {
+                        self.stack.push(result);
+                        continue;
+                    }
+                    let left = copy_of(&self.stack[slot as usize]);
+                    let right = MacroValue::Int(right);
+                    let result = match fast_binary(op, &left, &right) {
+                        Some(result) => result,
+                        None => host.binary_values(&op, left, right, location!())?,
+                    };
+                    self.stack.push(result);
+                }
+                Insn::IncDec {
+                    slot,
+                    incr,
+                    pre,
+                    wanted,
+                } => {
                     let old = &self.stack[slot as usize];
                     let new = match old {
                         MacroValue::Int(number) => {
@@ -356,10 +377,12 @@ impl MacroVm {
                             });
                         }
                     };
-                    let result = if pre { copy_of(&new) } else { copy_of(old) };
+                    let result = wanted.then(|| if pre { copy_of(&new) } else { copy_of(old) });
                     let old = std::mem::replace(&mut self.stack[slot as usize], new);
                     discard(old);
-                    self.stack.push(result);
+                    if let Some(result) = result {
+                        self.stack.push(result);
+                    }
                 }
                 Insn::Jump(target) => {
                     if (target as usize) < ip {
@@ -430,6 +453,10 @@ impl MacroVm {
                         if let Some(value) = value {
                             self.stack.truncate(top - 2);
                             self.stack.push(value);
+                            if place == WRITE_BACK {
+                                // The receiver is unchanged, so the `WriteBack` has nothing to store.
+                                ip += 1;
+                            }
                             continue;
                         }
                     }
@@ -611,6 +638,7 @@ impl MacroVm {
                     expr,
                     incr,
                     pre,
+                    wanted,
                 } => {
                     let MacroValue::String(field) = &chunk.constants[name as usize] else {
                         unreachable!("a field name is a string constant")
@@ -626,8 +654,97 @@ impl MacroVm {
                         _ => None,
                     };
                     match done {
-                        Some(value) => self.stack.push(value),
-                        None => eval_host!(expr),
+                        Some(value) if wanted => self.stack.push(value),
+                        Some(value) => discard(value),
+                        None => {
+                            eval_host!(expr);
+                            if !wanted {
+                                let value = self.pop();
+                                discard(value);
+                            }
+                        }
+                    }
+                }
+                Insn::ThisLength {
+                    op,
+                    index,
+                    text,
+                    index_cache,
+                    text_cache,
+                    skip,
+                } => {
+                    let (MacroValue::String(index_name), MacroValue::String(text_name)) = (
+                        &chunk.constants[index as usize],
+                        &chunk.constants[text as usize],
+                    ) else {
+                        unreachable!("a field name is a string constant")
+                    };
+                    let decided = match &self.this {
+                        Some(MacroValue::Object(object)) => object.with(|fields| {
+                            match (
+                                fields.get_cached(
+                                    index_name,
+                                    &chunk.field_caches[index_cache as usize],
+                                ),
+                                fields.get_cached(
+                                    text_name,
+                                    &chunk.field_caches[text_cache as usize],
+                                ),
+                            ) {
+                                (Some(MacroValue::Int(at)), Some(MacroValue::String(text))) => {
+                                    int_binary(op, *at, host.vm_string_length(text))
+                                }
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    };
+                    if let Some(value) = decided {
+                        self.stack.push(value);
+                        ip = skip as usize;
+                    }
+                }
+                Insn::ThisChar {
+                    code,
+                    text,
+                    index,
+                    text_cache,
+                    index_cache,
+                    skip,
+                } => {
+                    let (MacroValue::String(text_name), MacroValue::String(index_name)) = (
+                        &chunk.constants[text as usize],
+                        &chunk.constants[index as usize],
+                    ) else {
+                        unreachable!("a field name is a string constant")
+                    };
+                    let found = match &self.this {
+                        Some(MacroValue::Object(object)) => object.with(|fields| {
+                            match (
+                                fields.get_cached(
+                                    text_name,
+                                    &chunk.field_caches[text_cache as usize],
+                                ),
+                                fields.get_cached(
+                                    index_name,
+                                    &chunk.field_caches[index_cache as usize],
+                                ),
+                            ) {
+                                (Some(MacroValue::String(text)), Some(at @ MacroValue::Int(_))) => {
+                                    Some(if code {
+                                        host.vm_char_code_at(text, at)
+                                    } else {
+                                        host.vm_char_at(text, at)
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    };
+                    if let Some(value) = found {
+                        self.stack.push(value);
+                        ip = skip as usize;
                     }
                 }
                 Insn::SetThisField { name, cache } => {

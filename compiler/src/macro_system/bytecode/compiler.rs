@@ -205,6 +205,8 @@ impl<'s> BytecodeCompiler<'s> {
             | Insn::OrShort(to)
             | Insn::Match { miss: to, .. }
             | Insn::HintName { skip: to, .. }
+            | Insn::ThisLength { skip: to, .. }
+            | Insn::ThisChar { skip: to, .. }
             | Insn::IterNext { exit: to, .. } => *to = target,
             other => unreachable!("patching {other:?}"),
         }
@@ -334,11 +336,7 @@ impl<'s> BytecodeCompiler<'s> {
                 op:
                     op @ (UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr),
                 expr: target,
-            } => {
-                self.inc_dec(expr, op, target)?;
-                self.emit(Insn::Pop);
-                Ok(())
-            }
+            } => self.inc_dec(expr, op, target, false),
             _ => {
                 self.expr(expr)?;
                 self.emit(Insn::Pop);
@@ -531,7 +529,7 @@ impl<'s> BytecodeCompiler<'s> {
             ExprKind::Binary { left, op, right } => self.binary(left, *op, right)?,
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::PreIncr | UnaryOp::PostIncr | UnaryOp::PreDecr | UnaryOp::PostDecr => {
-                    self.inc_dec(expr, op, inner)?
+                    self.inc_dec(expr, op, inner, true)?
                 }
                 _ => {
                     self.expr(inner)?;
@@ -911,8 +909,9 @@ impl<'s> BytecodeCompiler<'s> {
         Ok(())
     }
 
-    /// `whole` is the increment or decrement, `target` what it changes.
-    fn inc_dec(&mut self, whole: &Expr, op: &UnaryOp, target: &Expr) -> Compiled {
+    /// `whole` is the increment or decrement, `target` what it changes; the
+    /// value of the expression stays on the stack when `wanted`.
+    fn inc_dec(&mut self, whole: &Expr, op: &UnaryOp, target: &Expr, wanted: bool) -> Compiled {
         let ExprKind::Ident(name) = &target.kind else {
             return self.refuse("increment of something other than a local");
         };
@@ -928,6 +927,7 @@ impl<'s> BytecodeCompiler<'s> {
                     expr,
                     incr: matches!(op, UnaryOp::PreIncr | UnaryOp::PostIncr),
                     pre: matches!(op, UnaryOp::PreIncr | UnaryOp::PreDecr),
+                    wanted,
                 });
                 return Ok(());
             }
@@ -943,6 +943,7 @@ impl<'s> BytecodeCompiler<'s> {
             slot,
             incr: matches!(op, UnaryOp::PreIncr | UnaryOp::PostIncr),
             pre: matches!(op, UnaryOp::PreIncr | UnaryOp::PreDecr),
+            wanted,
         });
         Ok(())
     }
@@ -968,6 +969,63 @@ impl<'s> BytecodeCompiler<'s> {
             self.patch(hint);
             self.span = right.span;
             self.emit(Insn::Binary(op));
+            return Ok(());
+        }
+        if matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Mod
+                | BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+        ) && let ExprKind::Ident(name) = &left.kind
+            && let Some(slot) = self.resolve(name)
+            && !self.is_boxed(slot)
+            && let ExprKind::Int(value) = &right.kind
+            && let Ok(value) = i32::try_from(*value)
+        {
+            self.span = right.span;
+            self.emit(Insn::LocalInt { op, slot, value });
+            return Ok(());
+        }
+        if matches!(
+            op,
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        ) && let ExprKind::Ident(index) = &left.kind
+            && self.plain_this_field(index)
+            && let ExprKind::Field {
+                expr: base,
+                field,
+                is_optional: false,
+            } = &right.kind
+            && field == "length"
+            && let ExprKind::Ident(text) = &base.kind
+            && self.plain_this_field(text)
+        {
+            // The fused form decides the common case; the code after it is the general one.
+            self.span = right.span;
+            let index = self.chunk.string(index);
+            let text = self.chunk.string(text);
+            let index_cache = self.chunk.field_cache();
+            let text_cache = self.chunk.field_cache();
+            let fused = self.emit(Insn::ThisLength {
+                op,
+                index,
+                text,
+                index_cache,
+                text_cache,
+                skip: 0,
+            });
+            self.value(left)?;
+            self.value(right)?;
+            self.span = right.span;
+            self.emit(Insn::Binary(op));
+            self.patch(fused);
             return Ok(());
         }
         self.value(left)?;
@@ -1450,6 +1508,37 @@ impl<'s> BytecodeCompiler<'s> {
                     } else {
                         None
                     };
+                    // `text.charAt(index)` on two fields: the fused form decides the
+                    // common case, and the code after it is the general one.
+                    let fused = match (&base.kind, args) {
+                        (ExprKind::Ident(text), [arg])
+                            if matches!(field.as_str(), "charAt" | "charCodeAt")
+                                && self.plain_this_field(text) =>
+                        {
+                            match &arg.kind {
+                                ExprKind::Ident(index) if self.plain_this_field(index) => {
+                                    Some((text.clone(), index.clone()))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let fused = fused.map(|(text, index)| {
+                        self.span = call.span;
+                        let text = self.chunk.string(&text);
+                        let index = self.chunk.string(&index);
+                        let text_cache = self.chunk.field_cache();
+                        let index_cache = self.chunk.field_cache();
+                        self.emit(Insn::ThisChar {
+                            code: field == "charCodeAt",
+                            text,
+                            index,
+                            text_cache,
+                            index_cache,
+                            skip: 0,
+                        })
+                    });
                     self.expr(base)?;
                     for arg in args {
                         self.value(arg)?;
@@ -1470,6 +1559,9 @@ impl<'s> BytecodeCompiler<'s> {
                     });
                     if let Some((expr, scope)) = write_back {
                         self.emit(Insn::WriteBack { expr, scope });
+                    }
+                    if let Some(at) = fused {
+                        self.patch(at);
                     }
                 }
             }

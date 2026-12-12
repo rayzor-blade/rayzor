@@ -63,11 +63,19 @@ pub enum Insn {
     Compound(BinaryOp),
     /// Pop one value, push `op value`; never an increment or decrement.
     Unary(UnaryOp),
-    /// `++x`, `x--`, ... on a local; pushes the expression's value.
+    /// `local op value`, for an `op` the VM computes on two integers: when the
+    /// local holds an Int push the result, and otherwise apply `op` as `Binary` does.
+    LocalInt {
+        op: BinaryOp,
+        slot: u16,
+        value: i32,
+    },
+    /// `++x`, `x--`, ... on a local; pushes the expression's value when `wanted`.
     IncDec {
         slot: u16,
         incr: bool,
         pre: bool,
+        wanted: bool,
     },
     Jump(u32),
     /// Pop; jump when the value is falsy.
@@ -143,13 +151,38 @@ pub enum Insn {
     },
     /// `++x`, `x--`, ... on a bare name that is a field of the method's class;
     /// where `this` has no number in it, the value of the whole expression
-    /// `exprs[expr]`, which the interpreter evaluates.
+    /// `exprs[expr]`, which the interpreter evaluates. Pushes the value when `wanted`.
     IncDecThis {
         name: u16,
         cache: u16,
         expr: u16,
         incr: bool,
         pre: bool,
+        wanted: bool,
+    },
+    /// `index op text.length` for the bare names `index` and `text` of the
+    /// method's class and a comparison `op`: when `this` holds an Int in `index`
+    /// and a String in `text`, push the Bool and jump to `skip`; otherwise go on
+    /// to the code that evaluates the comparison.
+    ThisLength {
+        op: BinaryOp,
+        index: u16,
+        text: u16,
+        index_cache: u16,
+        text_cache: u16,
+        skip: u32,
+    },
+    /// `text.charAt(index)`, or `text.charCodeAt(index)` when `code`, for the
+    /// bare names `text` and `index` of the method's class: when `this` holds a
+    /// String in `text` and an Int in `index`, push the result and jump to
+    /// `skip`; otherwise go on to the code that evaluates the call.
+    ThisChar {
+        code: bool,
+        text: u16,
+        index: u16,
+        text_cache: u16,
+        index_cache: u16,
+        skip: u32,
     },
     /// Pop into the field `name` of `this`, which gains it when it has none.
     SetThisField {
@@ -219,10 +252,10 @@ impl Insn {
             | GetLocalField { .. }
             | This
             | ThisName { .. }
-            | IncDecThis { .. }
-            | IncDec { .. }
             | EvalHost(_)
             | EvalScoped { .. } => 1,
+            IncDecThis { wanted, .. } | IncDec { wanted, .. } => i32::from(wanted),
+            LocalInt { .. } => 1,
             Pop
             | Store(_)
             | StoreCell(_)
@@ -246,6 +279,8 @@ impl Insn {
             | WriteBack { .. }
             | Match { .. }
             | HintName { .. }
+            | ThisLength { .. }
+            | ThisChar { .. }
             | IterNext { .. }
             | IterEnd => 0,
             CallValue(nargs) => -(nargs as i32),

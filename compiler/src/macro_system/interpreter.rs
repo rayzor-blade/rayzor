@@ -9977,6 +9977,155 @@ class Probe {
     }
 
     #[test]
+    fn scanning_loops_agree_on_both_engines() {
+        let file = parser::rd::rd_parse(
+            r#"class Scanner {
+                final text:String;
+                final items:Array<Int>;
+                var at = 0;
+                var f = 0.5;
+                public function new(text:String, items:Array<Int>) {
+                    this.text = text;
+                    this.items = items;
+                }
+                public function count():Int {
+                    var n = 0;
+                    at = 0;
+                    while (at < text.length) {
+                        if (text.charCodeAt(at) == 97) n++;
+                        at++;
+                    }
+                    return n;
+                }
+                public function letters():String {
+                    var out = "";
+                    at = 0;
+                    while (at < text.length) {
+                        out += text.charAt(at) + "-";
+                        at++;
+                    }
+                    return out;
+                }
+                public function over():String {
+                    at = 99;
+                    return text.charAt(at) + "|" + text.charCodeAt(at) + "|" + (at >= text.length) + "|" + (at > text.length);
+                }
+                public function sum():Int {
+                    var n = 0;
+                    at = 0;
+                    while (at < items.length) {
+                        n += items[at];
+                        at++;
+                    }
+                    return n;
+                }
+                public function mixed():String {
+                    at = 1;
+                    f = 1.5;
+                    return (f < text.length) + "|" + (at <= text.length) + "|" + text.charAt(at) + "|" + text.charCodeAt(at);
+                }
+                public function steps():String {
+                    at = 5;
+                    var a = at++;
+                    var b = ++at;
+                    var c = at--;
+                    var d = --at;
+                    var k = 3;
+                    var e = k++;
+                    k--;
+                    --k;
+                    return [a, b, c, d, at, e, k].join(",");
+                }
+                public function locals(x:Int, y:Float):String {
+                    var out = [];
+                    out.push(x + 1);
+                    out.push(x - 5);
+                    out.push(x * 3);
+                    out.push(x % 4);
+                    out.push(x == 7);
+                    out.push(x != 7);
+                    out.push(x < 7);
+                    out.push(x >= 7);
+                    out.push(y + 1);
+                    out.push(y < 2);
+                    out.push(y == 2);
+                    return out.join(",");
+                }
+            }
+            class Probe {
+                public static macro function check() {
+                    var s = new Scanner("abcab", [1, 2, 3, 4]);
+                    var out = [];
+                    out.push(s.count());
+                    out.push(s.letters());
+                    out.push(s.over());
+                    out.push(s.sum());
+                    out.push(s.mixed());
+                    out.push(s.steps());
+                    out.push(s.locals(7, 1.5));
+                    out.push(new Scanner("", []).count());
+                    return out.join("/");
+                }
+            }"#,
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut results = Vec::new();
+        for threshold in [None, Some(0)] {
+            let mut classes = ClassRegistry::new();
+            classes.register_file(&file);
+            let mut registry = MacroRegistry::new();
+            registry.scan_and_register(&file, &file.filename).unwrap();
+            let def = registry.get_macro("Probe.check").unwrap().clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::new(classes),
+            );
+            interp.scheduler = threshold.map(|threshold| MorselScheduler { threshold });
+            for _ in 0..3 {
+                let value = interp
+                    .call_macro_def(&def, vec![], SourceLocation::unknown())
+                    .unwrap();
+                results.push((threshold, value));
+            }
+            if threshold.is_some() {
+                use crate::macro_system::bytecode::insn::Insn;
+                let chunk = interp.method_chunk("Scanner", "count").unwrap();
+                let has = |wanted: fn(&Insn) -> bool| chunk.code.iter().any(wanted);
+                assert!(has(|insn| matches!(insn, Insn::ThisLength { .. })));
+                assert!(has(|insn| matches!(insn, Insn::ThisChar { .. })));
+                assert!(has(|insn| matches!(
+                    insn,
+                    Insn::IncDecThis { wanted: false, .. } | Insn::IncDec { wanted: false, .. }
+                )));
+                let locals = interp.method_chunk("Scanner", "locals").unwrap();
+                assert!(
+                    locals
+                        .code
+                        .iter()
+                        .any(|insn| matches!(insn, Insn::LocalInt { .. }))
+                );
+            }
+        }
+        let first = &results[0].1;
+        for (threshold, value) in &results {
+            assert_eq!(value, first, "threshold {threshold:?}");
+        }
+        let MacroValue::String(text) = first else {
+            panic!("a string: {first:?}")
+        };
+        let fields: Vec<&str> = text.split('/').collect();
+        assert_eq!(fields[0], "2");
+        assert_eq!(fields[1], "a-b-c-a-b-");
+        assert_eq!(fields[3], "10");
+        assert_eq!(fields[5], "5,7,7,5,5,3,2");
+        assert_eq!(fields[7], "0");
+    }
+
+    #[test]
     fn inline_helpers_agree_on_both_engines() {
         let file = parser::rd::rd_parse(
             r#"class Reader {
