@@ -1818,6 +1818,99 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_class_of_a_module_lowered_later_keeps_its_declaration() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-forward-generic-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            std::fs::write(
+                root.join("p/Lx.hx"),
+                "package p; class Lx { public function new() {} static public function build<Token>(f:Lx->Token):Ruleset<Token> return null; }",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("p/Ruleset.hx"),
+                "package p; class Ruleset<Token> { public var fs:Array<Lx->Token>; public function new() {} }",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new_editor_preview(CompilationConfig {
+                import_declarations: true,
+                lazy_import_builds: true,
+                ..Default::default()
+            });
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            let main = main.to_str().unwrap();
+            unit.set_editor_entry(main);
+            unit.add_file(
+                "class Main { static function main() { var a:p.Ruleset<String> = p.Lx.build(function(l:p.Lx) return \"x\"); } }",
+                main,
+            )
+            .expect("source");
+            unit.lower_to_tast().expect("the program lowers");
+            let diagnostics = unit.check_typed_file(main);
+            assert!(
+                !diagnostics.has_errors(),
+                "{:?}",
+                diagnostics
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.message.clone())
+                    .collect::<Vec<_>>()
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_constructor_with_untyped_parameters_still_infers_the_class_arguments() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-untyped-ctor-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            std::fs::write(
+                root.join("p/Lx.hx"),
+                "package p; class Lx { public function new() {} static public function build<Token>(f:Lx->Token) { return new Ruleset([f]); } }",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("p/Ruleset.hx"),
+                "package p; class Ruleset<Token> { public var fs:Array<Lx->Token>; public function new(fs) { this.fs = fs; } }",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig {
+                typecheck_only: true,
+                import_declarations: true,
+                ..Default::default()
+            });
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            let main = main.to_str().unwrap();
+            unit.add_file(
+                "class Main { static function main() { var a:p.Ruleset<String> = p.Lx.build(function(l:p.Lx) return \"x\"); } }",
+                main,
+            )
+            .expect("source");
+            unit.lower_to_tast().expect("the program lowers");
+            let diagnostics = unit.check_typed_file(main);
+            assert!(
+                !diagnostics.has_errors(),
+                "{:?}",
+                diagnostics
+                    .diagnostics
+                    .iter()
+                    .map(|d| d.message.clone())
+                    .collect::<Vec<_>>()
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
     fn a_declaration_import_is_typed_again_when_it_becomes_the_entry() {
         // Lowering the library recurses further than a test thread's stack holds.
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {

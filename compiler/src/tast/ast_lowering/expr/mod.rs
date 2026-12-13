@@ -37,6 +37,16 @@ impl<'a> AstLowering<'a> {
     /// would mint, so `Type.method(..)` links by qualified name later instead
     /// of decaying to `this.Type`.
     pub(crate) fn same_package_type_placeholder(&mut self, name: &str) -> Option<SymbolId> {
+        self.same_package_placeholder_of(name, &[])
+    }
+
+    /// `same_package_type_placeholder` for a type declared with one of `kinds`
+    /// (any, when empty).
+    pub(crate) fn same_package_placeholder_of(
+        &mut self,
+        name: &str,
+        kinds: &[&str],
+    ) -> Option<SymbolId> {
         if !name.chars().next().is_some_and(char::is_uppercase) {
             return None;
         }
@@ -56,9 +66,23 @@ impl<'a> AstLowering<'a> {
         } else {
             format!("{package}.{name}")
         };
-        self.context.namespace_resolver.declared_kind(&qualified)?;
+        self.declared_type_placeholder(name, &qualified, kinds)
+    }
+
+    /// The placeholder an import would mint for the type `qualified`, declared
+    /// by a module not lowered yet with one of `kinds` (any, when empty).
+    pub(crate) fn declared_type_placeholder(
+        &mut self,
+        name: &str,
+        qualified: &str,
+        kinds: &[&str],
+    ) -> Option<SymbolId> {
+        let kind = self.context.namespace_resolver.declared_kind(qualified)?;
+        if !kinds.is_empty() && !kinds.contains(&kind) {
+            return None;
+        }
         let interned = self.context.intern_string(name);
-        let sym = self.create_import_placeholder(interned, &qualified);
+        let sym = self.create_import_placeholder(interned, qualified);
         self.context
             .scope_tree
             .get_scope_mut(ScopeId::first())?

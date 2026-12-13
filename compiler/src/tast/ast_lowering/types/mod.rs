@@ -100,6 +100,28 @@ impl<'a> AstLowering<'a> {
         }
     }
 
+    /// The placeholder symbol of the class or interface `path` names when its
+    /// module is not lowered yet.
+    fn forward_generic_symbol(
+        &mut self,
+        path: &parser::TypePath,
+        qualified: &str,
+    ) -> Option<crate::tast::SymbolId> {
+        const KINDS: &[&str] = &["class", "interface"];
+        if path.package.is_empty() {
+            return self.same_package_placeholder_of(&path.name, KINDS);
+        }
+        // `pack.Module.Type` is a sub-type, which registers under `pack` alone.
+        let package_only = path
+            .package
+            .last()
+            .is_some_and(|segment| !segment.starts_with(char::is_uppercase));
+        if !package_only || !path.name.starts_with(char::is_uppercase) {
+            return None;
+        }
+        self.declared_type_placeholder(&path.name, qualified, KINDS)
+    }
+
     /// Lower a type annotation
     pub(crate) fn lower_type(&mut self, type_annotation: &Type) -> LoweringResult<TypeId> {
         match type_annotation {
@@ -365,6 +387,18 @@ impl<'a> AstLowering<'a> {
                     {
                         package_symbol.or_else(|| {
                             let sym = self.same_package_type_placeholder(&name)?;
+                            let kind = self.context.symbol_table.get_symbol(sym)?.kind;
+                            Some((sym, kind))
+                        })
+                    }
+                    other => other,
+                };
+                // A generic type of a module not lowered yet cannot wait as a
+                // placeholder: its arguments would be lost. It takes the
+                // symbol an import would mint, which its declaration reuses.
+                let symbol_info = match symbol_info {
+                    None if !params.is_empty() => {
+                        self.forward_generic_symbol(path, &name).and_then(|sym| {
                             let kind = self.context.symbol_table.get_symbol(sym)?.kind;
                             Some((sym, kind))
                         })

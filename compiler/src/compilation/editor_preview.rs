@@ -142,14 +142,19 @@ fn prune_imports(file: &mut parser::HaxeFile) {
 }
 
 /// Reduces an import to what editor analysis reads of it. A method with a
-/// declared return type loses its body, as does a typed variable's
-/// non-trivial initializer; whatever only those bodies named then goes
-/// unloaded. A class a macro builds or defines keeps everything, because macros
-/// read bodies, and so does any member whose type is inferred from its body.
-/// Returns whether anything was dropped.
+/// declared return type and typed parameters loses its body, as does a typed
+/// variable's non-trivial initializer; whatever only those bodies named then
+/// goes unloaded. A class a macro builds or defines keeps everything, because
+/// macros read bodies, and so does any member whose type is inferred from its
+/// body. Returns whether anything was dropped.
 pub(super) fn declarations(file: &mut parser::HaxeFile) -> bool {
     fn function(function: &mut parser::Function, modifiers: &[parser::Modifier]) -> bool {
-        let declared = function.return_type.is_some() || function.name == "new";
+        // A parameter with neither a type nor a default is typed by the body.
+        let declared = (function.return_type.is_some() || function.name == "new")
+            && function
+                .params
+                .iter()
+                .all(|param| param.type_hint.is_some() || param.default_value.is_some());
         let inline = modifiers.contains(&parser::Modifier::Inline);
         if function.body.is_none() || !declared || inline {
             return false;
@@ -270,6 +275,19 @@ mod tests {
             file.imports.is_empty(),
             "imports named only by stripped bodies go"
         );
+    }
+
+    #[test]
+    fn a_function_with_an_untyped_parameter_keeps_its_body() {
+        let file = reduced(
+            "class A {\n public function new(items, name = \"\") { this.items = items; }\n\
+             public function typed(x:Int, y = 2):Int { return x + y; }\n\
+             public function open(x):Int { return x; }\n}",
+        );
+        let fields = class_fields(&file);
+        assert!(body_of(fields, "new").is_some());
+        assert!(body_of(fields, "typed").is_none());
+        assert!(body_of(fields, "open").is_some());
     }
 
     #[test]
