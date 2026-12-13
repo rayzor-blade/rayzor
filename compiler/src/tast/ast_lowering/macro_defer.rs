@@ -2089,7 +2089,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                     | crate::tast::TypeKind::Error
             ) | None
         ) {
-            return Err(format!("Type not found: {name}"));
+            return Err(format!("Type not found '{name}'"));
         }
         // A bare name is a type the module imports, one of its own package, or
         // a top-level type; not any packaged type that happens to be loaded
@@ -2167,7 +2167,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                     });
                 let own_module = self.lowering.current_module_types.contains(name);
                 if !imported && !own_package && !own_module {
-                    return Err(format!("Type not found: {name}"));
+                    return Err(format!("Type not found '{name}'"));
                 }
             }
         }
@@ -2191,7 +2191,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                     .concat()
                     .join(".");
             if qualified != name && !module_subtype {
-                return Err(format!("Type not found: {name}"));
+                return Err(format!("Type not found '{name}'"));
             }
         }
         // A class whose build was left unrun is built before a macro reads it.
