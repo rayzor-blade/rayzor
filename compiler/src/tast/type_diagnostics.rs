@@ -1149,6 +1149,18 @@ impl<'a> TypeDiagnosticEmitter<'a> {
         }
     }
 
+    /// `name` followed by its type arguments, when it has any.
+    fn with_type_arguments(&self, name: &str, type_args: &[TypeId]) -> String {
+        if type_args.is_empty() {
+            return name.to_string();
+        }
+        let arguments: Vec<String> = type_args
+            .iter()
+            .map(|&argument| self.format_type_name(argument))
+            .collect();
+        format!("{name}<{}>", arguments.join(", "))
+    }
+
     /// Helper: Format type name for display
     fn format_type_name(&self, type_id: TypeId) -> String {
         // Special case for invalid type ID
@@ -1212,35 +1224,41 @@ impl<'a> TypeDiagnosticEmitter<'a> {
                                 .join(", ")
                         )
                     }
-                    TypeKind::Class { symbol_id, .. } => {
+                    TypeKind::Class {
+                        symbol_id,
+                        type_args,
+                        ..
+                    } => {
                         // Look up the class name from symbol table
                         if let Some(symbol) = self.symbol_table.get_symbol(*symbol_id) {
-                            self.string_interner
-                                .get(symbol.name)
-                                .unwrap_or("<unknown>")
-                                .to_string()
+                            let name = self.string_interner.get(symbol.name).unwrap_or("<unknown>");
+                            self.with_type_arguments(name, type_args)
                         } else {
                             format!("Class#{}", symbol_id.as_raw())
                         }
                     }
-                    TypeKind::Interface { symbol_id, .. } => {
+                    TypeKind::Interface {
+                        symbol_id,
+                        type_args,
+                        ..
+                    } => {
                         // Look up the interface name from symbol table
                         if let Some(symbol) = self.symbol_table.get_symbol(*symbol_id) {
-                            self.string_interner
-                                .get(symbol.name)
-                                .unwrap_or("<unknown>")
-                                .to_string()
+                            let name = self.string_interner.get(symbol.name).unwrap_or("<unknown>");
+                            self.with_type_arguments(name, type_args)
                         } else {
                             format!("Interface#{}", symbol_id.as_raw())
                         }
                     }
-                    TypeKind::Enum { symbol_id, .. } => {
+                    TypeKind::Enum {
+                        symbol_id,
+                        type_args,
+                        ..
+                    } => {
                         // Look up the enum name from symbol table
                         if let Some(symbol) = self.symbol_table.get_symbol(*symbol_id) {
-                            self.string_interner
-                                .get(symbol.name)
-                                .unwrap_or("<unknown>")
-                                .to_string()
+                            let name = self.string_interner.get(symbol.name).unwrap_or("<unknown>");
+                            self.with_type_arguments(name, type_args)
                         } else {
                             format!("Enum#{}", symbol_id.as_raw())
                         }
