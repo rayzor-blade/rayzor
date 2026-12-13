@@ -435,11 +435,14 @@ impl CompilationUnit {
                     .filter(|file| declares_macro_functions(file))
                     .filter_map(module_path_of),
             );
+            let scope = crate::macro_system::profile::enter("driver: macro module graph");
             for root in &build_roots {
                 if let Err(error) = self.load_initialization_macro_modules(root) {
                     debug!("Cannot load macro dependencies for {root}: {error}");
                 }
             }
+            drop(scope);
+            let scope = crate::macro_system::profile::enter("driver: macro views");
             let current_view = self.macro_context_view(ast_file, None);
             // A module named only in `@:build(pkg.Mod.f())` is never imported,
             // so its macros would be unknown when the build runs.
@@ -468,6 +471,8 @@ impl CompilationUnit {
             let user_views = views(&self.user_files);
             let import_hx_views = views(&self.import_hx_files);
             let loaded_views = views(&self.loaded_import_haxe_files);
+            drop(scope);
+            let scope = crate::macro_system::profile::enter("driver: register macro classes");
             class_registry.register_files(&self.user_files);
             class_registry.register_files(&self.loaded_import_haxe_files);
             class_registry.register_files(&generic_build_modules);
@@ -500,6 +505,7 @@ impl CompilationUnit {
             {
                 let _ = macro_registry.scan_and_register(file, &file.filename);
             }
+            drop(scope);
             // One file reached by two spellings (entry and import) is one key.
             let file_key = std::fs::canonicalize(filename)
                 .map(|p| p.to_string_lossy().into_owned())
@@ -522,11 +528,13 @@ impl CompilationUnit {
                     };
                 }
             }
+            let scope = crate::macro_system::profile::enter("driver: expand_macros_keep");
             let (mut expansion, kept_expander) = crate::macro_system::expander::expand_macros_keep(
                 ast_file.clone(),
                 class_registry,
                 macro_registry,
             );
+            drop(scope);
             match replay {
                 Some((_, redo)) => {
                     if let Ok(mut statics) = self.macro_statics.lock() {
@@ -766,7 +774,10 @@ impl CompilationUnit {
                 if !introduced.is_empty() {
                     // The nested compiles overwrite this file's cache record.
                     let type_info = self.last_compiled_type_info.take();
+                    let scope =
+                        crate::macro_system::profile::enter("driver: load introduced modules");
                     let _ = self.load_imports_efficiently(&introduced);
+                    drop(scope);
                     self.last_compiled_type_info = type_info;
                 }
             }

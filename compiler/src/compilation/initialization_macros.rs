@@ -190,9 +190,17 @@ impl CompilationUnit {
             let source = self.read_source(&path).map_err(|e| e.to_string())?;
             let mut config = self.preprocessor_config_for(&filename);
             config.defines.insert("macro".into());
+            let scope = crate::macro_system::profile::enter(&format!(
+                "macro modules: parse {}",
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("")
+            ));
             let parsed = parser::haxe_parser::parse_haxe_file_with_config(
                 &filename, &source, true, true, &config,
             )?;
+            drop(scope);
+            let scope = crate::macro_system::profile::enter("macro modules: dependencies");
             let dependencies = Self::extract_all_dependencies(&parsed);
             pending.extend(Self::enclosing_package_candidates(&parsed, &dependencies));
             for import in &parsed.imports {
@@ -214,6 +222,7 @@ impl CompilationUnit {
             }
 
             pending.extend(dependencies);
+            drop(scope);
             self.initialization_macro_files.push(parsed);
         }
         self.macro_modules.roots.insert(root.to_string());
