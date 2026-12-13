@@ -1873,7 +1873,27 @@ impl CompilationUnit {
             self.demand_builds(&named, true);
         }
         let mut named_by_macros = BTreeSet::new();
+        // Each round loads what the last one found missing; a file that still
+        // asks after this many has no end to it.
+        const MAX_ROUNDS: usize = 64;
+        let mut rounds = 0usize;
+        let mut last_named: Vec<String> = Vec::new();
         loop {
+            rounds += 1;
+            if rounds > MAX_ROUNDS {
+                all_errors.push(CompilationError {
+                    message: format!(
+                        "loading the types of {} did not settle after {MAX_ROUNDS} rounds; still asking for: {}",
+                        ast_file.filename,
+                        last_named.join(", ")
+                    ),
+                    location: SourceLocation::unknown(),
+                    category: ErrorCategory::TypeError,
+                    suggestion: None,
+                    related_errors: Vec::new(),
+                });
+                return;
+            }
             self.load_named_by_macros(&mut named_by_macros);
             let errors = match self.compile_pre_parsed_file(ast_file) {
                 Ok(file) => {
@@ -1922,6 +1942,7 @@ impl CompilationUnit {
                 modules.push(name);
             }
             // A class loaded since, with its build left unrun, is asked for again.
+            last_named.clone_from(&named);
             let demanded = self.demand_builds(&named, false);
             if modules.is_empty() {
                 if demanded {
