@@ -748,6 +748,25 @@ impl MacroInterpreter {
                         );
                         return Ok(true);
                     }
+                    // `$v{(s:String)}` binds `s` to a constant of that type.
+                    let checked = match &pattern.kind {
+                        ExprKind::Paren(inner) => inner,
+                        _ => pattern,
+                    };
+                    if let ExprKind::TypeCheck { expr, type_hint } = &checked.kind
+                        && let ExprKind::Ident(binding) = &expr.kind
+                    {
+                        let bound = if name == "v" {
+                            ast_bridge::unwrap_expr_value(value)
+                        } else {
+                            value.clone()
+                        };
+                        if !fits_declared_type(&bound, type_hint) {
+                            return Ok(false);
+                        }
+                        self.env.define(binding, bound);
+                        return Ok(true);
+                    }
                     return self.match_pattern(value, &pattern_of_expr(pattern));
                 }
                 _ => {}
@@ -874,6 +893,17 @@ impl MacroInterpreter {
             }
         }
         result
+    }
+}
+
+/// Whether a constant has the scalar type a pattern declares; any other type matches.
+fn fits_declared_type(value: &MacroValue, ty: &parser::Type) -> bool {
+    match path_name(ty) {
+        "String" => matches!(value, MacroValue::String(_)),
+        "Int" => matches!(value, MacroValue::Int(_)),
+        "Float" => matches!(value, MacroValue::Float(_)),
+        "Bool" => matches!(value, MacroValue::Bool(_)),
+        _ => true,
     }
 }
 

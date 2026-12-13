@@ -76,6 +76,8 @@ struct TypeDefinition {
     is_interface: bool,
     super_class: Option<String>,
     interfaces: Vec<String>,
+    /// Declared type parameter names, for `ClassType.params`.
+    type_params: Vec<String>,
     module: String,
     metadata: Vec<Metadata>,
     fields: Vec<FieldDefinition>,
@@ -630,10 +632,22 @@ impl ClassRegistry {
                 }
                 _ => (None, Vec::new()),
             };
+            let parameter_names = |params: &[parser::TypeParam]| -> Vec<String> {
+                params.iter().map(|param| param.name.clone()).collect()
+            };
+            let type_params = match decl {
+                TypeDeclaration::Class(c) => parameter_names(&c.type_params),
+                TypeDeclaration::Interface(c) => parameter_names(&c.type_params),
+                TypeDeclaration::Enum(c) => parameter_names(&c.type_params),
+                TypeDeclaration::Abstract(c) => parameter_names(&c.type_params),
+                TypeDeclaration::Typedef(c) => parameter_names(&c.type_params),
+                _ => Vec::new(),
+            };
             let definition = Arc::new(TypeDefinition {
                 is_interface: matches!(decl, TypeDeclaration::Interface(_)),
                 super_class,
                 interfaces,
+                type_params,
                 source_file: file.filename.clone(),
                 qualified_name: format!("{package_prefix}{name}"),
                 runtime_class: matches!(
@@ -1259,6 +1273,15 @@ impl ClassRegistry {
         if matches!(view.get("isInterface"), None | Some(V::Null)) {
             view.insert("isInterface".to_string(), V::Bool(definition.is_interface));
         }
+        // Each declared parameter is a type of its own kind.
+        if matches!(view.get("params"), None | Some(V::Null)) {
+            let params = definition
+                .type_params
+                .iter()
+                .map(|name| type_parameter(name))
+                .collect();
+            view.insert("params".to_string(), V::array(params));
+        }
         // Each parent is its own class type, reached through `t.get()`.
         let parent = |qualified: &str| {
             let (pack, name) = qualified.rsplit_once('.').unwrap_or(("", qualified));
@@ -1838,6 +1861,33 @@ impl ClassRegistry {
 
 fn reference(value: super::value::MacroValue) -> super::value::MacroValue {
     super::value::MacroValue::object(ObjectFields::from([("__ref__".to_string(), value)]))
+}
+
+/// A `TypeParameter`: its name and the `TInst` of a class of kind `KTypeParameter`.
+fn type_parameter(name: &str) -> super::value::MacroValue {
+    use super::value::MacroValue as V;
+    let kind = V::Enum(
+        Arc::from("ClassKind"),
+        Arc::from("KTypeParameter"),
+        Arc::new(vec![V::array(Vec::new())]),
+    );
+    let class = V::object(ObjectFields::from([
+        ("name".to_string(), V::from_str(name)),
+        ("pack".to_string(), V::array(Vec::new())),
+        ("params".to_string(), V::array(Vec::new())),
+        ("kind".to_string(), kind),
+        ("isInterface".to_string(), V::Bool(false)),
+    ]));
+    let t = V::Enum(
+        Arc::from("Type"),
+        Arc::from("TInst"),
+        Arc::new(vec![reference(class), V::array(Vec::new())]),
+    );
+    V::object(ObjectFields::from([
+        ("name".to_string(), V::from_str(name)),
+        ("t".to_string(), t),
+        ("defaultType".to_string(), V::Null),
+    ]))
 }
 
 fn metadata_entry(name: &str) -> super::value::MacroValue {

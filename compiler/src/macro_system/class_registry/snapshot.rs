@@ -182,6 +182,7 @@ impl ClassRegistry {
                 let mut parents: Vec<_> = class.extends.iter().cloned().collect();
                 parents.extend(class.implements.iter().cloned());
                 self.insert_snapshot_definition(TypeDefinition {
+                    type_params: class.type_params.clone(),
                     is_interface: false,
                     super_class: class.extends.iter().next().cloned(),
                     interfaces: class.implements.to_vec(),
@@ -237,6 +238,7 @@ impl ClassRegistry {
             for decl in &module.types.abstracts {
                 let name = qualified(&decl.package, &decl.name);
                 self.insert_snapshot_definition(TypeDefinition {
+                    type_params: decl.type_params.clone(),
                     qualified_name: name.clone(),
                     source_file: source_file.clone(),
                     runtime_class: false,
@@ -309,6 +311,7 @@ impl ClassRegistry {
                     })
                     .collect();
                 self.insert_snapshot_definition(TypeDefinition {
+                    type_params: decl.type_params.clone(),
                     qualified_name: name,
                     source_file: source_file.clone(),
                     runtime_class: false,
@@ -337,6 +340,7 @@ impl ClassRegistry {
                     (source_type(&alias.target_type), Arc::new(BTreeMap::new())),
                 );
                 self.insert_snapshot_definition(TypeDefinition {
+                    type_params: alias.type_params.clone(),
                     qualified_name: name,
                     source_file: source_file.clone(),
                     runtime_class: false,

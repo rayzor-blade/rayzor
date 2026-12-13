@@ -1565,6 +1565,81 @@ class Main { static function main() return Builder.make(<div/>); }
 }
 
 #[test]
+fn quoted_value_patterns_bind_constants_of_the_declared_type() {
+    let source = r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function describe(e:Expr):Expr {
+        return switch e {
+            case macro $v{(s:String)}: macro $v{"string " + s};
+            case macro $v{(i:Int)}: macro $v{"int " + (i * 2)};
+            case _: macro $v{"other"};
+        }
+    }
+}
+class Main {
+    static function main() {
+        var x = 1;
+        Builder.describe("abc");
+        Builder.describe(21);
+        Builder.describe(x);
+    }
+}
+"#;
+    let file = parse(source);
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let mut expander = MacroExpander::with_class_registry(classes);
+    let result = expander.expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let texts: Vec<_> = result
+        .expansion_origins
+        .iter()
+        .filter_map(|origin| origin.expanded_text.as_deref())
+        .collect();
+    assert_eq!(
+        texts,
+        ["\"string abc\"", "\"int 42\"", "\"other\""],
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn quoted_catch_keeps_a_qualified_exception_type() {
+    let source = r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function guarded(e:Expr):Expr {
+        var fallback = macro 0;
+        return macro {
+            try {
+                $e;
+            } catch (_:hxparse.NoMatch<Dynamic>) {
+                $fallback;
+            }
+        };
+    }
+}
+class Main {
+    static function main() { Builder.guarded(1); }
+}
+"#;
+    let file = parse(source);
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let mut expander = MacroExpander::with_class_registry(classes);
+    let result = expander.expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let texts: Vec<_> = result
+        .expansion_origins
+        .iter()
+        .filter_map(|origin| origin.expanded_text.as_deref())
+        .collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("hxparse.NoMatch<Dynamic>"), "{texts:?}");
+}
+
+#[test]
 fn quoted_loop_bindings_splice_their_identifier() {
     let source = r#"
 class Builder {

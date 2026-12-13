@@ -1597,6 +1597,34 @@ class Builder {
     }
 
     #[test]
+    fn build_macros_read_the_declared_type_parameters_of_their_class() {
+        let file = parse(
+            r#"
+class Builder {
+ public static macro function build() {
+  var params = haxe.macro.Context.getLocalClass().get().params;
+  if (params == null) throw "params is null";
+  var expected = Std.parseInt(haxe.macro.Context.getLocalClass().get().meta.extract(":expect")[0].params[0].toString());
+  if (params.length != expected) throw "found " + params.length + " parameters, expected " + expected;
+  for (p in params) if (p.name == null || p.t == null) throw "a parameter lost its name or type";
+  return haxe.macro.Context.getBuildFields();
+ }
+}
+@:expect(0) @:build(Builder.build()) class Plain {}
+@:expect(2) @:build(Builder.build()) class Pair<A, B> {}
+"#,
+        );
+        let mut registry = MacroRegistry::new();
+        registry.scan_and_register(&file, "test.hx").unwrap();
+        let mut classes = super::super::class_registry::ClassRegistry::new();
+        classes.register_file(&file);
+        let result =
+            process_build_macros_with_class_registry(file, &registry, Some(Arc::new(classes)));
+        assert_eq!(result.applied_count, 2, "{:?}", result.diagnostics);
+        assert!(result.diagnostics.iter().all(|diagnostic| diagnostic.severity != super::super::errors::MacroSeverity::Error), "{:?}", result.diagnostics);
+    }
+
+    #[test]
     fn ordinary_build_macro_preserves_body_error_location() {
         let source = "class Builder { public static function build() { return missingHelper(); } }\n@:build(Builder.build()) class Target {}";
         let file = parse(source);
