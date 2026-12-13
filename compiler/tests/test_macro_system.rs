@@ -1640,6 +1640,122 @@ class Main {
 }
 
 #[test]
+fn quoted_type_splices_take_null_and_path_splices_take_arrays() {
+    let source = r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function make():Expr {
+        var none:ComplexType = null;
+        var path = ["haxe", "Json"];
+        return macro {
+            var f = function(a:Int):$none return a;
+            $p{path}.stringify(f(1));
+        };
+    }
+}
+class Main { static function main() { Builder.make(); } }
+"#;
+    let file = parse(source);
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let mut expander = MacroExpander::with_class_registry(classes);
+    let result = expander.expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let texts: Vec<_> = result
+        .expansion_origins
+        .iter()
+        .filter_map(|origin| origin.expanded_text.as_deref())
+        .collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("haxe.Json.stringify(f(1))"), "{texts:?}");
+    assert!(!texts[0].contains("$none"), "{texts:?}");
+}
+
+#[test]
+fn quoted_switch_try_and_do_while_splice_into_their_bodies() {
+    let source = r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function make(e:Expr):Expr {
+        var fallback = macro 0;
+        var pattern = macro Some(v);
+        return macro {
+            var a = switch (peek()) { case $pattern: $e; case _: $fallback; };
+            try { $e; } catch (_:hxparse.NoMatch<Dynamic>) { $fallback; }
+            do { $e; } while (peek());
+            var m = ["k" => $e];
+        };
+    }
+}
+class Main { static function main() { Builder.make(work()); } }
+"#;
+    let file = parse(source);
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let mut expander = MacroExpander::with_class_registry(classes);
+    let result = expander.expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let texts: Vec<_> = result
+        .expansion_origins
+        .iter()
+        .filter_map(|origin| origin.expanded_text.as_deref())
+        .collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let text = texts[0];
+    assert!(!text.contains('$'), "a splice was left in place: {text}");
+    assert_eq!(
+        text.matches("work()").count(),
+        4,
+        "switch, try, do and map bodies: {text}"
+    );
+    assert!(text.contains("Some(v)"), "{text}");
+    assert!(text.contains("hxparse.NoMatch<Dynamic>"), "{text}");
+}
+
+#[test]
+fn closures_capture_the_variables_a_quote_splices_into_types_and_names() {
+    let source = r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function make():Expr {
+        var none:ComplexType = null;
+        var typed:ComplexType = TPath({pack: [], name: "Int", params: []});
+        var name = "counter";
+        var build = function(body:Expr) {
+            function inner(x:Expr) {
+                return macro {
+                    var f = function(a:Dynamic):$none return $x;
+                    var g = function(a:Dynamic):$typed return $x;
+                    var $name = 1;
+                    f(g(0));
+                };
+            }
+            return inner(body);
+        };
+        return build(macro 7);
+    }
+}
+class Main { static function main() { Builder.make(); } }
+"#;
+    let file = parse(source);
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let mut expander = MacroExpander::with_class_registry(classes);
+    let result = expander.expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let texts: Vec<_> = result
+        .expansion_origins
+        .iter()
+        .filter_map(|origin| origin.expanded_text.as_deref())
+        .collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let text = texts[0];
+    assert!(!text.contains('$'), "a splice was left in place: {text}");
+    assert!(text.contains("var counter"), "{text}");
+    assert!(text.contains("):Int"), "{text}");
+}
+
+#[test]
 fn quoted_loop_bindings_splice_their_identifier() {
     let source = r#"
 class Builder {

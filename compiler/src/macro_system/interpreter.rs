@@ -7194,6 +7194,74 @@ impl MacroInterpreter {
                         })
                         .collect::<Result<Vec<_>, MacroError>>()?,
                 ),
+                ExprKind::Switch {
+                    expr: scrutinee,
+                    cases,
+                    default,
+                } => ExprKind::Switch {
+                    expr: Box::new(walk(interp, *scrutinee, counter)?),
+                    cases: cases
+                        .into_iter()
+                        .map(|mut case| {
+                            case.guard = case
+                                .guard
+                                .take()
+                                .map(|guard| walk(interp, guard, counter))
+                                .transpose()?;
+                            case.body = walk(interp, case.body, counter)?;
+                            Ok(case)
+                        })
+                        .collect::<Result<Vec<_>, MacroError>>()?,
+                    default: default
+                        .map(|default| walk(interp, *default, counter).map(Box::new))
+                        .transpose()?,
+                },
+                ExprKind::Try {
+                    expr: body,
+                    catches,
+                    finally_block,
+                } => ExprKind::Try {
+                    expr: Box::new(walk(interp, *body, counter)?),
+                    catches: catches
+                        .into_iter()
+                        .map(|mut catch| {
+                            catch.body = walk(interp, catch.body, counter)?;
+                            Ok(catch)
+                        })
+                        .collect::<Result<Vec<_>, MacroError>>()?,
+                    finally_block: finally_block
+                        .map(|block| walk(interp, *block, counter).map(Box::new))
+                        .transpose()?,
+                },
+                ExprKind::DoWhile { body, cond } => ExprKind::DoWhile {
+                    body: Box::new(walk(interp, *body, counter)?),
+                    cond: Box::new(walk(interp, *cond, counter)?),
+                },
+                ExprKind::Map(entries) => ExprKind::Map(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| {
+                            Ok((walk(interp, key, counter)?, walk(interp, value, counter)?))
+                        })
+                        .collect::<Result<Vec<_>, MacroError>>()?,
+                ),
+                ExprKind::Spread(inner) => {
+                    ExprKind::Spread(Box::new(walk(interp, *inner, counter)?))
+                }
+                ExprKind::Inline(inner) => {
+                    ExprKind::Inline(Box::new(walk(interp, *inner, counter)?))
+                }
+                ExprKind::StringInterpolation(parts) => ExprKind::StringInterpolation(
+                    parts
+                        .into_iter()
+                        .map(|part| match part {
+                            parser::StringPart::Interpolation(inner) => {
+                                walk(interp, inner, counter).map(parser::StringPart::Interpolation)
+                            }
+                            literal => Ok(literal),
+                        })
+                        .collect::<Result<Vec<_>, MacroError>>()?,
+                ),
                 other => other,
             };
             Ok(e)
@@ -7877,13 +7945,23 @@ fn collect_free_vars(
             }
         }
         ExprKind::Var {
-            name, expr: init, ..
+            name,
+            type_hint,
+            expr: init,
+            ..
         }
         | ExprKind::Final {
-            name, expr: init, ..
+            name,
+            type_hint,
+            expr: init,
+            ..
         } => {
             if let Some(init) = init {
                 collect_free_vars(init, bound, free);
+            }
+            collect_name_splice(name, bound, free);
+            if let Some(ty) = type_hint {
+                collect_type_splices(ty, bound, free);
             }
             bound.insert(name.clone());
         }
@@ -7891,6 +7969,19 @@ fn collect_free_vars(
             let mut inner_bound = bound.clone();
             for p in &func.params {
                 inner_bound.insert(p.name.clone());
+            }
+            for p in &func.params {
+                collect_name_splice(&p.name, bound, free);
+                if let Some(ty) = &p.type_hint {
+                    collect_type_splices(ty, bound, free);
+                }
+                if let Some(default) = &p.default_value {
+                    collect_free_vars(default, &mut inner_bound, free);
+                }
+            }
+            collect_name_splice(&func.name, bound, free);
+            if let Some(ty) = &func.return_type {
+                collect_type_splices(ty, bound, free);
             }
             if let Some(body) = &func.body {
                 collect_free_vars(body, &mut inner_bound, free);
@@ -7900,6 +7991,12 @@ fn collect_free_vars(
             let mut inner_bound = bound.clone();
             for p in params {
                 inner_bound.insert(p.name.clone());
+            }
+            for p in params {
+                collect_name_splice(&p.name, bound, free);
+                if let Some(ty) = &p.type_hint {
+                    collect_type_splices(ty, bound, free);
+                }
             }
             collect_free_vars(body, &mut inner_bound, free);
         }
@@ -7912,9 +8009,17 @@ fn collect_free_vars(
             }
         }
         ExprKind::For {
-            var, iter, body, ..
+            var,
+            key_var,
+            iter,
+            body,
+            ..
         } => {
             collect_free_vars(iter, bound, free);
+            collect_name_splice(var, bound, free);
+            if let Some(key) = key_var {
+                collect_name_splice(key, bound, free);
+            }
             let mut for_bound = bound.clone();
             for_bound.insert(var.clone());
             collect_free_vars(body, &mut for_bound, free);
@@ -8024,6 +8129,12 @@ fn collect_free_vars(
         } => {
             collect_free_vars(scrutinee, bound, free);
             for case in cases {
+                for pattern in &case.patterns {
+                    collect_pattern_free_vars(pattern, bound, free);
+                }
+                if let Some(guard) = &case.guard {
+                    collect_free_vars(guard, bound, free);
+                }
                 collect_free_vars(&case.body, bound, free);
             }
             if let Some(d) = default {
@@ -8039,6 +8150,10 @@ fn collect_free_vars(
             for c in catches {
                 let mut catch_bound = bound.clone();
                 catch_bound.insert(c.var.clone());
+                collect_name_splice(&c.var, bound, free);
+                if let Some(ty) = &c.type_hint {
+                    collect_type_splices(ty, bound, free);
+                }
                 collect_free_vars(&c.body, &mut catch_bound, free);
             }
         }
@@ -8049,12 +8164,26 @@ fn collect_free_vars(
                 }
             }
         }
-        ExprKind::Cast { expr: inner, .. }
-        | ExprKind::Macro(inner)
+        ExprKind::Cast {
+            expr: inner,
+            type_hint,
+        } => {
+            if let Some(ty) = type_hint {
+                collect_type_splices(ty, bound, free);
+            }
+            collect_free_vars(inner, bound, free);
+        }
+        ExprKind::TypeCheck {
+            expr: inner,
+            type_hint,
+        } => {
+            collect_type_splices(type_hint, bound, free);
+            collect_free_vars(inner, bound, free);
+        }
+        ExprKind::Macro(inner)
         | ExprKind::Reify(inner)
         | ExprKind::Untyped(inner)
-        | ExprKind::Inline(inner)
-        | ExprKind::TypeCheck { expr: inner, .. } => {
+        | ExprKind::Inline(inner) => {
             collect_free_vars(inner, bound, free);
         }
         ExprKind::Meta { meta, expr } => {
@@ -8063,12 +8192,109 @@ fn collect_free_vars(
             }
             collect_free_vars(expr, bound, free);
         }
-        ExprKind::New { args, .. } => {
+        ExprKind::New { params, args, .. } => {
+            for ty in params {
+                collect_type_splices(ty, bound, free);
+            }
             for a in args {
                 collect_free_vars(a, bound, free);
             }
         }
         _ => {}
+    }
+}
+
+/// A name written `$name` or `$i{name}` in a quote uses the variable `name`.
+fn collect_name_splice(
+    written: &str,
+    bound: &std::collections::BTreeSet<String>,
+    free: &mut std::collections::BTreeSet<String>,
+) {
+    let Some(var) = written.strip_prefix('$') else {
+        return;
+    };
+    let var = var
+        .strip_prefix("i{")
+        .and_then(|var| var.strip_suffix('}'))
+        .unwrap_or(var);
+    if !bound.contains(var) {
+        free.insert(var.to_string());
+    }
+}
+
+/// A type written `$name` in a quote uses the variable `name`.
+fn collect_type_splices(
+    ty: &parser::Type,
+    bound: &std::collections::BTreeSet<String>,
+    free: &mut std::collections::BTreeSet<String>,
+) {
+    use parser::Type;
+    match ty {
+        Type::Path { path, params, .. } => {
+            if path.package.is_empty() && path.sub.is_none() && params.is_empty() {
+                collect_name_splice(&path.name, bound, free);
+            }
+            for param in params {
+                collect_type_splices(param, bound, free);
+            }
+        }
+        Type::Function { params, ret, .. } => {
+            for param in params {
+                collect_type_splices(param, bound, free);
+            }
+            collect_type_splices(ret, bound, free);
+        }
+        Type::Anonymous { fields, .. } => {
+            for field in fields {
+                collect_type_splices(&field.type_hint, bound, free);
+            }
+        }
+        Type::Optional { inner, .. }
+        | Type::Parenthesis { inner, .. }
+        | Type::Named { inner, .. } => collect_type_splices(inner, bound, free),
+        Type::Intersection { left, right, .. } => {
+            collect_type_splices(left, bound, free);
+            collect_type_splices(right, bound, free);
+        }
+        Type::Const { .. } | Type::Wildcard { .. } => {}
+    }
+}
+
+/// The variables a case pattern uses: `case $pattern:` and an extractor's expression.
+fn collect_pattern_free_vars(
+    pattern: &parser::Pattern,
+    bound: &mut std::collections::BTreeSet<String>,
+    free: &mut std::collections::BTreeSet<String>,
+) {
+    use parser::Pattern as P;
+    match pattern {
+        P::Const(expr) => collect_free_vars(expr, bound, free),
+        P::Constructor { params, .. } => {
+            for param in params {
+                collect_pattern_free_vars(param, bound, free);
+            }
+        }
+        P::Array(items) | P::Or(items) => {
+            for item in items {
+                collect_pattern_free_vars(item, bound, free);
+            }
+        }
+        P::ArrayRest { elements, .. } => {
+            for item in elements {
+                collect_pattern_free_vars(item, bound, free);
+            }
+        }
+        P::Object { fields } => {
+            for (_, field) in fields {
+                collect_pattern_free_vars(field, bound, free);
+            }
+        }
+        P::Extractor { expr, value } => {
+            collect_free_vars(expr, bound, free);
+            collect_pattern_free_vars(value, bound, free);
+        }
+        P::Bind { pattern, .. } => collect_pattern_free_vars(pattern, bound, free),
+        P::Var(_) | P::Type { .. } | P::Null | P::Underscore => {}
     }
 }
 

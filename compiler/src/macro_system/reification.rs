@@ -33,6 +33,23 @@ impl ReificationEngine {
         )?))
     }
 
+    /// A type position that may be empty: a `$t` holding null leaves it so.
+    fn process_optional_type(
+        ty: &parser::Type,
+        env: &Environment,
+    ) -> Result<Option<parser::Type>, MacroError> {
+        if let parser::Type::Path { path, params, .. } = ty
+            && path.package.is_empty()
+            && path.sub.is_none()
+            && params.is_empty()
+            && let Some(name) = path.name.strip_prefix('$')
+            && matches!(env.get(name), Some(MacroValue::Null))
+        {
+            return Ok(None);
+        }
+        Self::process_type(ty, env).map(Some)
+    }
+
     fn process_type(ty: &parser::Type, env: &Environment) -> Result<parser::Type, MacroError> {
         use parser::Type;
         let mut ty = ty.clone();
@@ -312,8 +329,9 @@ impl ReificationEngine {
                         name: Self::process_name(name, env, expr.span)?,
                         type_hint: type_hint
                             .as_ref()
-                            .map(|ty| Self::process_type(ty, env))
-                            .transpose()?,
+                            .map(|ty| Self::process_optional_type(ty, env))
+                            .transpose()?
+                            .flatten(),
                         expr: new_init.map(Box::new),
                         attrs: attrs.clone(),
                     },
@@ -332,8 +350,9 @@ impl ReificationEngine {
                 func.return_type = func
                     .return_type
                     .as_ref()
-                    .map(|ty| Self::process_type(ty, env))
-                    .transpose()?;
+                    .map(|ty| Self::process_optional_type(ty, env))
+                    .transpose()?
+                    .flatten();
                 func.body = func
                     .body
                     .as_ref()
@@ -344,8 +363,9 @@ impl ReificationEngine {
                     param.type_hint = param
                         .type_hint
                         .as_ref()
-                        .map(|ty| Self::process_type(ty, env))
-                        .transpose()?;
+                        .map(|ty| Self::process_optional_type(ty, env))
+                        .transpose()?
+                        .flatten();
                     param.default_value = param
                         .default_value
                         .as_ref()
@@ -365,8 +385,9 @@ impl ReificationEngine {
                     param.type_hint = param
                         .type_hint
                         .as_ref()
-                        .map(|ty| Self::process_type(ty, env))
-                        .transpose()?;
+                        .map(|ty| Self::process_optional_type(ty, env))
+                        .transpose()?
+                        .flatten();
                 }
                 Ok(Expr {
                     kind: ExprKind::Arrow {
@@ -387,8 +408,9 @@ impl ReificationEngine {
                     name: Self::process_name(name, env, expr.span)?,
                     type_hint: type_hint
                         .as_ref()
-                        .map(|ty| Self::process_type(ty, env))
-                        .transpose()?,
+                        .map(|ty| Self::process_optional_type(ty, env))
+                        .transpose()?
+                        .flatten(),
                     expr: init
                         .as_ref()
                         .map(|e| Self::process_expr(e, env).map(Box::new))
@@ -525,8 +547,9 @@ impl ReificationEngine {
                     expr: Box::new(Self::process_expr(inner, env)?),
                     type_hint: type_hint
                         .as_ref()
-                        .map(|ty| Self::process_type(ty, env))
-                        .transpose()?,
+                        .map(|ty| Self::process_optional_type(ty, env))
+                        .transpose()?
+                        .flatten(),
                 },
                 span: expr.span,
             }),
@@ -578,9 +601,171 @@ impl ReificationEngine {
                 span: expr.span,
             }),
 
+            ExprKind::Switch {
+                expr: scrutinee,
+                cases,
+                default,
+            } => {
+                let cases = cases
+                    .iter()
+                    .map(|case| {
+                        Ok(parser::Case {
+                            patterns: case
+                                .patterns
+                                .iter()
+                                .map(|pattern| Self::process_pattern(pattern, env))
+                                .collect::<Result<_, _>>()?,
+                            guard: case
+                                .guard
+                                .as_ref()
+                                .map(|guard| Self::process_expr(guard, env))
+                                .transpose()?,
+                            body: Self::process_expr(&case.body, env)?,
+                            span: case.span,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, MacroError>>()?;
+                Ok(Expr {
+                    kind: ExprKind::Switch {
+                        expr: Box::new(Self::process_expr(scrutinee, env)?),
+                        cases,
+                        default: default
+                            .as_ref()
+                            .map(|default| Self::process_expr(default, env).map(Box::new))
+                            .transpose()?,
+                    },
+                    span: expr.span,
+                })
+            }
+
+            ExprKind::Try {
+                expr: body,
+                catches,
+                finally_block,
+            } => {
+                let catches = catches
+                    .iter()
+                    .map(|catch| {
+                        Ok(parser::Catch {
+                            var: Self::process_name(&catch.var, env, catch.span)?,
+                            type_hint: catch
+                                .type_hint
+                                .as_ref()
+                                .map(|ty| Self::process_type(ty, env))
+                                .transpose()?,
+                            filter: None,
+                            body: Self::process_expr(&catch.body, env)?,
+                            span: catch.span,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, MacroError>>()?;
+                Ok(Expr {
+                    kind: ExprKind::Try {
+                        expr: Box::new(Self::process_expr(body, env)?),
+                        catches,
+                        finally_block: finally_block
+                            .as_ref()
+                            .map(|block| Self::process_expr(block, env).map(Box::new))
+                            .transpose()?,
+                    },
+                    span: expr.span,
+                })
+            }
+
+            ExprKind::DoWhile { body, cond } => Ok(Expr {
+                kind: ExprKind::DoWhile {
+                    body: Box::new(Self::process_expr(body, env)?),
+                    cond: Box::new(Self::process_expr(cond, env)?),
+                },
+                span: expr.span,
+            }),
+
+            ExprKind::Map(entries) => Ok(Expr {
+                kind: ExprKind::Map(
+                    entries
+                        .iter()
+                        .map(|(key, value)| {
+                            Ok((
+                                Self::process_expr(key, env)?,
+                                Self::process_expr(value, env)?,
+                            ))
+                        })
+                        .collect::<Result<_, MacroError>>()?,
+                ),
+                span: expr.span,
+            }),
+
+            ExprKind::Spread(inner) => Ok(Expr {
+                kind: ExprKind::Spread(Box::new(Self::process_expr(inner, env)?)),
+                span: expr.span,
+            }),
+
+            ExprKind::Inline(inner) => Ok(Expr {
+                kind: ExprKind::Inline(Box::new(Self::process_expr(inner, env)?)),
+                span: expr.span,
+            }),
+
+            ExprKind::StringInterpolation(parts) => Ok(Expr {
+                kind: ExprKind::StringInterpolation(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            parser::StringPart::Interpolation(inner) => {
+                                Self::process_expr(inner, env)
+                                    .map(parser::StringPart::Interpolation)
+                            }
+                            literal => Ok(literal.clone()),
+                        })
+                        .collect::<Result<_, MacroError>>()?,
+                ),
+                span: expr.span,
+            }),
+
             // Leaf nodes — return as-is
             _ => Ok(expr.clone()),
         }
+    }
+
+    /// A case pattern with its splices filled in: `case $pat:` takes the
+    /// pattern an expression spells, and nested patterns are processed in turn.
+    fn process_pattern(
+        pattern: &parser::Pattern,
+        env: &Environment,
+    ) -> Result<parser::Pattern, MacroError> {
+        use parser::Pattern as P;
+        let each = |patterns: &[P]| -> Result<Vec<P>, MacroError> {
+            patterns
+                .iter()
+                .map(|pattern| Self::process_pattern(pattern, env))
+                .collect()
+        };
+        Ok(match pattern {
+            P::Const(expr) if matches!(expr.kind, ExprKind::DollarIdent { .. }) => {
+                super::interpreter::pattern_of_expr(&Self::process_expr(expr, env)?)
+            }
+            P::Const(expr) => P::Const(Self::process_expr(expr, env)?),
+            P::Constructor { path, params } => P::Constructor {
+                path: path.clone(),
+                params: each(params)?,
+            },
+            P::Array(items) => P::Array(each(items)?),
+            P::Or(items) => P::Or(each(items)?),
+            P::Object { fields } => P::Object {
+                fields: fields
+                    .iter()
+                    .map(|(name, pattern)| Ok((name.clone(), Self::process_pattern(pattern, env)?)))
+                    .collect::<Result<_, MacroError>>()?,
+            },
+            P::Extractor { expr, value } => P::Extractor {
+                expr: Box::new(Self::process_expr(expr, env)?),
+                value: Box::new(Self::process_pattern(value, env)?),
+            },
+            P::Bind { name, pattern } => P::Bind {
+                name: name.clone(),
+                pattern: Box::new(Self::process_pattern(pattern, env)?),
+            },
+            other => other.clone(),
+        })
     }
 
     /// Process a dollar identifier, resolving it against the environment.
@@ -788,38 +973,61 @@ impl ReificationEngine {
                 }),
             },
 
-            // $p{value} — value must be a string, parse as dotted type path
-            "p" => match value {
-                MacroValue::String(path_str) => {
-                    let parts: Vec<&str> = path_str.split('.').collect();
-                    if parts.is_empty() {
+            // $p{value} — the names of a path, as an array or as one dotted string
+            "p" => {
+                let parts: Vec<String> = match &value {
+                    MacroValue::String(path_str) => {
+                        path_str.split('.').map(str::to_string).collect()
+                    }
+                    MacroValue::Array(names) => names
+                        .read()
+                        .iter()
+                        .map(|name| match name {
+                            MacroValue::String(name) => Ok(name.to_string()),
+                            other => Err(MacroError::ReificationError {
+                                message: format!(
+                                    "$p{{}} expects an Array<String> path, found {} in it",
+                                    other.type_name()
+                                ),
+                                location,
+                            }),
+                        })
+                        .collect::<Result<_, _>>()?,
+                    _ => {
                         return Err(MacroError::ReificationError {
-                            message: "$p{} path string is empty".to_string(),
+                            message: format!(
+                                "$p{{}} expects an Array<String> path, got {}",
+                                value.type_name()
+                            ),
                             location,
                         });
                     }
-                    // Build a chain of Field expressions for the path
-                    let mut result = Expr {
-                        kind: ExprKind::Ident(parts[0].to_string()),
+                };
+                let Some((first, rest)) =
+                    parts.split_first().filter(|(first, _)| !first.is_empty())
+                else {
+                    return Err(MacroError::ReificationError {
+                        message: "$p{} path is empty".to_string(),
+                        location,
+                    });
+                };
+                // Build a chain of Field expressions for the path
+                let mut result = Expr {
+                    kind: ExprKind::Ident(first.clone()),
+                    span,
+                };
+                for part in rest {
+                    result = Expr {
+                        kind: ExprKind::Field {
+                            expr: Box::new(result),
+                            field: part.clone(),
+                            is_optional: false,
+                        },
                         span,
                     };
-                    for part in &parts[1..] {
-                        result = Expr {
-                            kind: ExprKind::Field {
-                                expr: Box::new(result),
-                                field: part.to_string(),
-                                is_optional: false,
-                            },
-                            span,
-                        };
-                    }
-                    Ok(result)
                 }
-                _ => Err(MacroError::ReificationError {
-                    message: format!("$p{{}} expects a String path, got {}", value.type_name()),
-                    location,
-                }),
-            },
+                Ok(result)
+            }
 
             // $b{value} — value must be Array<Expr>, splice as block
             "b" => match value {
