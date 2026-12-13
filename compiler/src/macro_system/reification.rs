@@ -501,7 +501,7 @@ impl ReificationEngine {
                     .iter()
                     .map(|f| {
                         Ok(parser::ObjectField {
-                            name: f.name.clone(),
+                            name: Self::process_name(&f.name, env, f.span)?,
                             expr: Self::process_expr(&f.expr, env)?,
                             span: f.span,
                             quoted: f.quoted,

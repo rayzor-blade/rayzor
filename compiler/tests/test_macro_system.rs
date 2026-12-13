@@ -1756,6 +1756,35 @@ class Main { static function main() { Builder.make(); } }
 }
 
 #[test]
+fn quoted_object_literals_splice_their_keys() {
+    let source = r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function make():Expr {
+        var key = "answer";
+        var build = function(v:Expr) return macro { $key : $v, fixed: 1 };
+        return build(macro 42);
+    }
+}
+class Main { static function main() { Builder.make(); } }
+"#;
+    let file = parse(source);
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let mut expander = MacroExpander::with_class_registry(classes);
+    let result = expander.expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let texts: Vec<_> = result
+        .expansion_origins
+        .iter()
+        .filter_map(|origin| origin.expanded_text.as_deref())
+        .collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("answer"), "{texts:?}");
+    assert!(!texts[0].contains('$'), "{texts:?}");
+}
+
+#[test]
 fn quoted_loop_bindings_splice_their_identifier() {
     let source = r#"
 class Builder {

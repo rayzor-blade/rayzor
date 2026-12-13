@@ -8103,6 +8103,7 @@ fn collect_free_vars(
         }
         ExprKind::Object(fields) => {
             for f in fields {
+                collect_name_splice(&f.name, bound, free);
                 collect_free_vars(&f.expr, bound, free);
             }
         }
