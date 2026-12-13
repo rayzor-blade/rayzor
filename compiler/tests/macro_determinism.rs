@@ -228,6 +228,85 @@ class Target {
 }
 "#,
     ),
+    (
+        "parallel-loop",
+        r#"
+class Builder {
+    static function word(i:Int):String {
+        var out = "";
+        for (j in 0...(i % 5) + 2) out += String.fromCharCode(97 + (i * 7 + j * 3) % 26);
+        return out;
+    }
+    public static macro function make() {
+        var out = [];
+        var seen = new Map<String, Int>();
+        for (i in [for (k in 0...64) k]) {
+            var key = word(i % 23);
+            if (seen.exists(key)) {
+                out.push("dup:" + key + ":" + seen.get(key));
+            } else {
+                seen.set(key, i);
+                out.push(key);
+            }
+        }
+        return macro $v{out.join(",") + "|" + [for (k in seen.keys()) k].join(",")};
+    }
+}
+class Main { static function main() return Builder.make(); }
+"#,
+    ),
+    (
+        "parallel-loop-effects",
+        r#"
+class Builder {
+    static var seen = 0;
+    public static macro function make() {
+        var out = [];
+        var total = 0;
+        for (i in [for (k in 0...64) k]) {
+            if (i % 9 == 8) total += i;
+            if (i == 33) seen++;
+            if (i == 50) continue;
+            if (i == 61) break;
+            out.push(i * 2 + total);
+        }
+        return macro $v{out.join(",") + "|" + total + "|" + seen};
+    }
+}
+class Main { static function main() return Builder.make(); }
+"#,
+    ),
+    (
+        "parallel-loop-fields",
+        r#"
+import haxe.macro.Context;
+import haxe.macro.Expr;
+class Builder {
+    static function word(i:Int):String {
+        var out = "";
+        for (j in 0...(i % 5) + 2) out += String.fromCharCode(97 + (i * 7 + j * 3) % 26);
+        return out;
+    }
+    macro public static function build():Array<Field> {
+        var fields = Context.getBuildFields();
+        var names = new Map<String, Bool>();
+        for (i in [for (k in 0...48) k]) {
+            var name = "f" + (i % 40);
+            if (names.exists(name)) continue;
+            names.set(name, true);
+            var at = Context.makePosition({file: "gen" + (i % 5) + ".txt", min: 0, max: 0});
+            Context.registerModuleDependency("Target", "gen" + (i % 5) + ".txt");
+            fields.push({name: name, access: [APublic, AStatic], kind: FVar(macro:String, macro $v{word(i)}), pos: at});
+        }
+        return fields;
+    }
+}
+@:build(Builder.build)
+class Target {
+    public function new() {}
+}
+"#,
+    ),
 ];
 
 /// What expanding `source` produced: its diagnostics, each expansion's text and the whole tree.

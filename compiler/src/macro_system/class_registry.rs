@@ -444,7 +444,11 @@ impl ClassRegistry {
     }
 
     pub fn static_value(&self, key: &str) -> Option<super::value::MacroValue> {
-        self.statics.lock().ok()?.get(key).cloned()
+        let value = self.statics.lock().ok()?.get(key).cloned();
+        if super::transaction::running() && super::parallel::in_speculation() {
+            super::transaction::note_static(key, &value);
+        }
+        value
     }
 
     pub fn set_static(&self, key: String, value: super::value::MacroValue) {

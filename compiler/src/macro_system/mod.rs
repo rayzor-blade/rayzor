@@ -41,10 +41,12 @@
 //! This tiering is transparent — the same `call_macro_def()` entry point handles both
 //! paths. The VM is on by default; `RAYZOR_MACRO_VM=0` turns it off, and `RAYZOR_MACRO_VM_THRESHOLD` sets the calls before a macro compiles.
 //!
-//! `Array.map` and `filter` can run their items on worker threads: `RAYZOR_MACRO_THREADS` sets
-//! how many (default 1, none), `RAYZOR_MACRO_PARALLEL_MIN` the fewest items and
-//! `RAYZOR_MACRO_PARALLEL_WORTH_US` the least estimated time. The output is the sequential
-//! one for every setting; see `parallel.rs`.
+//! `Array.map`, `filter` and `for` loops over arrays can run their items on worker threads:
+//! `RAYZOR_MACRO_THREADS` sets how many (default 1, none), `RAYZOR_MACRO_PARALLEL_MIN` the
+//! fewest items and `RAYZOR_MACRO_PARALLEL_WORTH_US` the least estimated time. The output is
+//! the sequential one for every setting; see `parallel.rs` and `transaction.rs`. With
+//! `RAYZOR_MACRO_VM_PROFILE`, `RAYZOR_MACRO_PARALLEL_TRACE` reports why iterations were not
+//! taken from workers.
 //!
 //! # Submodules
 //!
@@ -86,6 +88,7 @@ pub mod profile;
 pub mod registry;
 pub mod reification;
 mod strings;
+pub(crate) mod transaction;
 pub mod value;
 mod xml_parse;
 

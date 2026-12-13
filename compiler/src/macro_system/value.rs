@@ -133,7 +133,7 @@ struct Slot<T> {
     contents: Mutex<Arc<T>>,
 }
 
-impl<T> Shared<T> {
+impl<T: Send + Sync + 'static> Shared<T> {
     /// Whether nothing else refers to this container.
     pub(crate) fn is_unique(&self) -> bool {
         Arc::strong_count(&self.0) == 1
@@ -153,21 +153,39 @@ impl<T> Shared<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The speculation that created this container, or 0.
+    pub(crate) fn created_by(&self) -> u32 {
+        self.0.owner
+    }
+
     /// Whether a speculation is running that did not create this container.
-    fn foreign(&self) -> bool {
+    pub(crate) fn foreign(&self) -> bool {
         let running = super::parallel::owner();
         running != 0 && running != self.0.owner
     }
 
-    /// The contents at this moment.
+    /// The contents at this moment, which a recording speculation notes it read.
     pub fn read(&self) -> Arc<T> {
+        let contents = self.cell().clone();
+        if super::transaction::running() && self.foreign() {
+            super::transaction::note_contents(self, &contents);
+        }
+        contents
+    }
+
+    /// The contents at this moment, unrecorded.
+    pub(crate) fn peek(&self) -> Arc<T> {
         self.cell().clone()
     }
 
     /// Run `read` on the contents without taking a snapshot. `read` holds the
     /// lock, so it must not run user code or touch this container.
     pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
-        read(&self.cell())
+        let contents = self.cell();
+        if super::transaction::running() && self.foreign() {
+            super::transaction::note_contents(self, &contents);
+        }
+        read(&contents)
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -179,7 +197,7 @@ impl<T> Shared<T> {
     }
 }
 
-impl<T: Clone> Shared<T> {
+impl<T: Clone + Send + Sync + 'static> Shared<T> {
     /// Change the contents in place. `change` must not read this container.
     pub fn write<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
         if self.foreign() {
@@ -214,13 +232,13 @@ impl<T> Clone for Shared<T> {
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for Shared<T> {
+impl<T: fmt::Debug + Send + Sync + 'static> fmt::Debug for Shared<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.read().fmt(f)
     }
 }
 
-impl<T: PartialEq> PartialEq for Shared<T> {
+impl<T: PartialEq + Send + Sync + 'static> PartialEq for Shared<T> {
     fn eq(&self, other: &Self) -> bool {
         self.ptr_eq(other) || *self.read() == *other.read()
     }
@@ -371,6 +389,22 @@ impl MacroValue {
         value
     }
 
+    /// Whether reading a cell again gives the answer `self` was: an equal
+    /// value for a plain value, the same container for a container.
+    pub(crate) fn same_observation(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Class(a), Self::Class(b)) => a == b,
+            (Self::Position(a), Self::Position(b)) => a == b,
+            (Self::Type(a), Self::Type(b)) => a == b,
+            _ => self.same_reference(other),
+        }
+    }
+
     pub(crate) fn same_reference(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Object(a), Self::Object(b)) => a.ptr_eq(b),
@@ -416,6 +450,29 @@ impl MacroValue {
         let Self::Map(map) = self else {
             return None;
         };
+        // A map an iteration did not create is asked one key at a time, so a
+        // map the loop adds to does not conflict with the iterations after.
+        match method {
+            "get" => {
+                if let Some(answer) = super::transaction::map_probe(
+                    map,
+                    super::transaction::Probe::Get,
+                    args.first()?,
+                ) {
+                    return Some(answer);
+                }
+            }
+            "exists" => {
+                if let Some(answer) = super::transaction::map_probe(
+                    map,
+                    super::transaction::Probe::Exists,
+                    args.first().unwrap_or(&Self::Null),
+                ) {
+                    return Some(answer);
+                }
+            }
+            _ => {}
+        }
         let entries = map.read();
         Some(match method {
             "get" => Self::map_get(&entries, args.first()?),
@@ -564,6 +621,9 @@ impl MacroValue {
         Some(match method {
             "set" => {
                 let (key, value) = (args.first()?.clone(), args.get(1)?.clone());
+                if super::transaction::defer_map_set(entries, &key, &value) {
+                    return Some(Self::Null);
+                }
                 entries.write(|entries| Self::insert_map_entry(entries, key, value));
                 Self::Null
             }
@@ -690,6 +750,18 @@ impl MacroValue {
     pub(crate) fn set_field(&mut self, field: &str, value: Self) -> bool {
         match self {
             Self::Object(fields) => {
+                if super::transaction::defer_field_set(fields, field, &value) {
+                    return true;
+                }
+                if super::parallel::tracing() && fields.foreign() {
+                    let kind = fields
+                        .peek()
+                        .get("__type__")
+                        .and_then(Self::as_string)
+                        .unwrap_or("object")
+                        .to_string();
+                    super::parallel::note_reason(format!("write of {kind}.{field}, made outside"));
+                }
                 fields.write(|fields| fields.set(field, value));
                 true
             }

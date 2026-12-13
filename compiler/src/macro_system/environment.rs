@@ -163,6 +163,19 @@ impl Environment {
         self.insert(name.to_string(), binding);
     }
 
+    /// The variable each visible name stands for, innermost first.
+    pub(crate) fn visible_bindings(&self) -> Vec<(String, VariableBinding)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut visible = Vec::new();
+        for (name, binding) in self.vars.iter().rev() {
+            if seen.insert(name.as_str()) {
+                visible.push((name.clone(), Arc::clone(binding)));
+            }
+        }
+        visible.reverse();
+        visible
+    }
+
     /// Install the same lexical variable cell when entering a closure.
     pub fn define_binding(&mut self, name: &str, binding: VariableBinding) {
         self.insert(name.to_string(), binding);

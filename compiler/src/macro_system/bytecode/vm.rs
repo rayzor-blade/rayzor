@@ -137,6 +137,12 @@ impl MacroVm {
         if maps > 0 {
             eprintln!("macro-vm parallel maps={maps} taken={taken} declined={declined}");
         }
+        for (reason, count) in crate::macro_system::parallel::reasons()
+            .into_iter()
+            .take(20)
+        {
+            eprintln!("macro-vm parallel reason {count:>7} {reason}");
+        }
     }
 
     #[inline]

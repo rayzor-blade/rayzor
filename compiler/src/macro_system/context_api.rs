@@ -2016,11 +2016,14 @@ thread_local! {
     static NAMED_FILES: RefCell<NamedFiles> = RefCell::new(NamedFiles::default());
 }
 
-/// The `file_id` of a position in the file `name`, adding it when new.
+/// The `file_id` of a position in the file `name`, adding it when new. A
+/// speculation never adds one: the ids are handed out in the order the
+/// sequential run meets the names.
 pub(crate) fn named_file_id(name: &str) -> u32 {
     NAMED_FILES.with_borrow_mut(|files| {
         let index = match files.indices.get(name).copied() {
             Some(index) => index,
+            None if super::parallel::refuse() => 0,
             None => {
                 let index = files.entries.len();
                 files.entries.push((name.to_string(), None));
@@ -2093,7 +2096,67 @@ pub(crate) fn display_pos_value() -> MacroValue {
 /// The name and registered contents of a named-file position's file.
 pub(crate) fn named_file(file_id: u32) -> Option<(String, Option<Arc<str>>)> {
     let index = file_id.checked_sub(super::errors::NAMED_FILE_ID)? as usize;
-    NAMED_FILES.with_borrow(|files| files.entries.get(index).cloned())
+    NAMED_FILES
+        .with_borrow(|files| files.entries.get(index).cloned())
+        .or_else(|| super::transaction::tentative_file(file_id))
+}
+
+/// How many files have a position id.
+pub(crate) fn named_files_len() -> usize {
+    NAMED_FILES.with_borrow(|files| files.entries.len())
+}
+
+/// The position id of `name` if it has one, without giving it one.
+pub(crate) fn known_file_id(name: &str) -> Option<u32> {
+    NAMED_FILES.with_borrow(|files| {
+        files
+            .indices
+            .get(name)
+            .map(|index| super::errors::NAMED_FILE_ID + *index as u32)
+    })
+}
+
+/// Every file that has a position id, in id order.
+pub(crate) fn named_files_snapshot() -> Vec<(String, Option<Arc<str>>)> {
+    NAMED_FILES.with_borrow(|files| files.entries.clone())
+}
+
+/// Gives this thread exactly the files `entries` have ids for, in order, unless
+/// it already has them from that very list.
+pub(crate) fn install_named_files(entries: &Arc<Vec<(String, Option<Arc<str>>)>>) {
+    thread_local! {
+        static INSTALLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let list = Arc::as_ptr(entries) as usize;
+    if INSTALLED.get() == list {
+        return;
+    }
+    INSTALLED.set(list);
+    NAMED_FILES.with_borrow_mut(|files| {
+        files.entries.clear();
+        files.indices.clear();
+        for (name, contents) in entries.iter() {
+            let index = files.entries.len();
+            files.entries.push((name.clone(), contents.clone()));
+            files.indices.insert(name.clone(), index);
+        }
+    });
+}
+
+/// Gives `name` its position id and its contents, as a macro that made a
+/// position in it would have.
+pub(crate) fn register_named_file(name: &str, contents: Option<Arc<str>>) {
+    let index = (named_file_id(name) - super::errors::NAMED_FILE_ID) as usize;
+    NAMED_FILES.with_borrow_mut(|files| {
+        if files.entries[index].1.is_none() {
+            files.entries[index].1 = contents;
+        }
+    });
+}
+
+/// The offset in bytes of the character `character` of `text`.
+pub(crate) fn text_byte_offset(text: &str, character: u32) -> u32 {
+    byte_offset(text, character)
 }
 
 fn named_file_source(file_id: u32) -> Option<Arc<str>> {

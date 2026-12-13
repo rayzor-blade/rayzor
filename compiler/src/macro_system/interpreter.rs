@@ -22,6 +22,7 @@ use crate::tast::SourceLocation;
 mod abstract_runtime;
 mod host_path;
 pub(crate) mod host_std;
+mod morsel;
 mod regular_expressions;
 mod system;
 mod vm_host;
@@ -194,6 +195,8 @@ pub(crate) struct ForkSeed {
     macro_class_stack: Vec<Arc<str>>,
     threshold: Option<u32>,
     deadline: Option<std::time::Instant>,
+    /// The files that have position ids, which positions the worker makes name.
+    named_files: Arc<Vec<(String, Option<Arc<str>>)>>,
 }
 
 impl ForkSeed {
@@ -217,6 +220,7 @@ impl ForkSeed {
             Vec::new()
         };
         super::budget::adopt(self.deadline);
+        super::context_api::install_named_files(&self.named_files);
         interpreter
     }
 }
@@ -310,6 +314,11 @@ pub struct MacroInterpreter {
     characters: super::strings::Characters,
     /// How much of a macro's work may run on worker threads.
     parallel: super::parallel::Policy,
+    /// Whether this interpreter runs the iterations of a loop for a committer.
+    speculating_loop: bool,
+    /// The callee of the call statement being evaluated, where its value is
+    /// discarded; 0 elsewhere.
+    statement_callee: usize,
 }
 
 impl MacroInterpreter {
@@ -403,6 +412,8 @@ impl MacroInterpreter {
             updated_this: None,
             characters: Default::default(),
             parallel: Default::default(),
+            speculating_loop: false,
+            statement_callee: 0,
         }
     }
 
@@ -450,6 +461,8 @@ impl MacroInterpreter {
             updated_this: None,
             characters: Default::default(),
             parallel: Default::default(),
+            speculating_loop: false,
+            statement_callee: 0,
         }
     }
 
@@ -503,6 +516,8 @@ impl MacroInterpreter {
             updated_this: None,
             characters: Default::default(),
             parallel: Default::default(),
+            speculating_loop: false,
+            statement_callee: 0,
         }
     }
 
@@ -1044,13 +1059,42 @@ impl MacroInterpreter {
                 let iter_val = self.eval_expr(iter)?;
                 if key_var.is_none() {
                     self.env.push_scope();
-                    let result = self.visit_iterable(iter_val, location, &mut |this, item| {
-                        this.env.define(var, item);
-                        match this.eval_expr(body) {
-                            Ok(_) | Err(MacroError::Continue) => Ok(()),
-                            Err(error) => Err(error),
-                        }
-                    });
+                    // The iterations of a loop over an array may run on worker
+                    // threads; a loop that stops being worth it, or whose
+                    // array changes, is left to the loop below.
+                    let mut shared = false;
+                    let mut resumed = None;
+                    if self.parallel.threads > 1
+                        && !self.speculating_loop
+                        && !super::parallel::in_speculation()
+                        && !(self.has_method(&iter_val, "hasNext")
+                            && self.has_method(&iter_val, "next"))
+                        && !self.has_method(&iter_val, "iterator")
+                        && let MacroValue::Array(array) = iter_val.underlying()
+                    {
+                        shared = true;
+                        resumed = match self.parallel_array_loop(array, var, body, location) {
+                            Ok(at) => at.map(|at| (array.clone(), at)),
+                            Err(error) => {
+                                self.env.pop_scope();
+                                return match error {
+                                    MacroError::Break => Ok(MacroValue::Null),
+                                    error => Err(error),
+                                };
+                            }
+                        };
+                    }
+                    let result = match resumed {
+                        Some((array, at)) => self.run_array_loop(&array, at, var, body, location),
+                        None if shared => Ok(()),
+                        None => self.visit_iterable(iter_val, location, &mut |this, item| {
+                            this.env.define(var, item);
+                            match this.eval_stmt(body) {
+                                Ok(_) | Err(MacroError::Continue) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }),
+                    };
                     self.env.pop_scope();
                     return match result {
                         Ok(()) | Err(MacroError::Break) => Ok(MacroValue::Null),
@@ -1579,11 +1623,26 @@ impl MacroInterpreter {
     }
 
     fn eval_block(&mut self, elements: &[parser::BlockElement]) -> Result<MacroValue, MacroError> {
+        self.eval_block_with(elements, false)
+    }
+
+    /// A block; `discard` says that its value is not used, so its last
+    /// statement is a statement like the rest.
+    pub(super) fn eval_block_with(
+        &mut self,
+        elements: &[parser::BlockElement],
+        discard: bool,
+    ) -> Result<MacroValue, MacroError> {
         self.env.push_scope();
         let mut result: Result<MacroValue, MacroError> = Ok(MacroValue::Null);
-        for elem in elements {
+        let last = elements.len().saturating_sub(1);
+        for (position, elem) in elements.iter().enumerate() {
             match elem {
-                parser::BlockElement::Expr(expr) => match self.eval_expr(expr) {
+                parser::BlockElement::Expr(expr) => match if discard || position < last {
+                    self.eval_stmt(expr)
+                } else {
+                    self.eval_expr(expr)
+                } {
                     Ok(val) => result = Ok(val),
                     Err(e) => {
                         result = Err(e);
@@ -1649,6 +1708,25 @@ impl MacroInterpreter {
 
     /// Stores `new_val` in the place `left` names.
     fn assign_place(
+        &mut self,
+        left: &Expr,
+        new_val: MacroValue,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        let watching = super::parallel::tracing() && !super::parallel::aborted();
+        let result = self.assign_place_to(left, new_val, location);
+        if watching && super::parallel::aborted() {
+            let file = super::context_api::named_file(location.file_id)
+                .map_or_else(|| format!("file {}", location.file_id), |(name, _)| name);
+            super::parallel::note_reason(format!(
+                "that abort was the assignment at {file} offset {}",
+                location.byte_offset
+            ));
+        }
+        result
+    }
+
+    fn assign_place_to(
         &mut self,
         left: &Expr,
         new_val: MacroValue,
@@ -1848,9 +1926,28 @@ impl MacroInterpreter {
             }
         }
         // Evaluate arguments
+        let statement = self.statement_callee == callee as *const Expr as usize;
         let mut arg_vals = Vec::with_capacity(args.len());
         for arg in args {
             arg_vals.push(self.eval_value(arg)?);
+        }
+        // A push whose new length nobody reads can be left to the committer
+        // when the array is not the iteration's own.
+        if statement
+            && self.speculating_loop
+            && let ExprKind::Field {
+                expr: base, field, ..
+            } = &callee.kind
+            && field == "push"
+            && matches!(
+                base.kind,
+                ExprKind::Ident(_) | ExprKind::This | ExprKind::Field { .. }
+            )
+            && let Ok(receiver) = self.eval_expr(base)
+            && let MacroValue::Array(array) = receiver.underlying()
+            && super::transaction::defer_push(array, arg_vals.clone())
+        {
+            return Ok(MacroValue::Null);
         }
         self.call_resolved(callee, Some(args), arg_vals, location)
     }
@@ -2504,6 +2601,7 @@ impl MacroInterpreter {
         for (name, value) in captures {
             if foreign {
                 let held = value.lock().expect("macro variable lock poisoned").clone();
+                super::transaction::note_variable(value, &held);
                 self.env.define_foreign(name, held);
             } else {
                 self.env.define_binding(name, value.clone());
@@ -3104,6 +3202,7 @@ impl MacroInterpreter {
             macro_class_stack: self.macro_class_stack.clone(),
             threshold: self.scheduler.as_ref().map(|scheduler| scheduler.threshold),
             deadline: super::budget::deadline(),
+            named_files: Arc::new(super::context_api::named_files_snapshot()),
         }
     }
 
@@ -4042,9 +4141,27 @@ impl MacroInterpreter {
         let args = unwrapped.as_slice();
         // Resolve bare class names through imports
         let resolved = self.resolve_class_name(class_name);
-        if super::parallel::in_speculation() && super::parallel::forbids(&resolved, method) {
-            super::parallel::abort();
-            return Err(MacroError::TimeBudgetExceeded { location });
+        if super::parallel::in_speculation() {
+            if resolved == "haxe.macro.Context"
+                && method == "makePosition"
+                && let Some(info) = args.first()
+                && let Some(position) = super::transaction::make_position(info)
+            {
+                return Ok(Some(position));
+            }
+            if super::transaction::defer_host(&resolved, method, args) {
+                return Ok(Some(MacroValue::Null));
+            }
+            if super::transaction::reads_files(&resolved, method) {
+                super::transaction::note_file_read();
+            } else if super::parallel::forbids(&resolved, method) {
+                super::parallel::abort();
+                return Err(MacroError::TimeBudgetExceeded { location });
+            }
+        } else if super::transaction::running()
+            && super::transaction::writes_files(&resolved, method)
+        {
+            super::transaction::note_file_write();
         }
         if method == "parse"
             && matches!(resolved.as_str(), "Xml" | "haxe.xml.Parser")
@@ -10614,6 +10731,340 @@ class Probe {
                 .unwrap()
                 .to_display_string()
                 .ends_with("|19900")
+        );
+    }
+
+    /// Whether the environment compiles a macro body to bytecode on its first
+    /// call. Its loops then run in the VM, which does not take them to workers.
+    fn compiled_on_first_call() -> bool {
+        MacroInterpreter::make_vm_and_scheduler()
+            .1
+            .is_some_and(|scheduler| scheduler.threshold == 0)
+    }
+
+    #[test]
+    fn loops_agree_across_thread_counts() {
+        let file = parser::rd::rd_parse(
+            r#"class Loops {
+                static var table = [3, 1, 4, 1, 5, 9, 2, 6];
+                static function weigh(n:Int):Int {
+                    var total = 0;
+                    for (i in 0...(n % 7) + 3) total += i * n;
+                    return total;
+                }
+                public static macro function pushes(n:Int) {
+                    var out = [];
+                    for (i in [for (k in 0...n) k]) {
+                        out.push(weigh(i) + table[i % 8]);
+                    }
+                    return out.join(",");
+                }
+                public static macro function dedupe(n:Int) {
+                    var seen = new Map<String, Int>();
+                    var out = [];
+                    for (i in [for (k in 0...n) k]) {
+                        var key = "k" + (weigh(i) % 11);
+                        if (seen.exists(key)) {
+                            out.push("dup" + i + ":" + seen.get(key));
+                        } else {
+                            seen.set(key, i);
+                            out.push(key);
+                        }
+                    }
+                    return out.join(",") + "|" + [for (k in seen.keys()) k].join(",");
+                }
+                public static macro function counts(n:Int) {
+                    var total = 0;
+                    var out = [];
+                    for (i in [for (k in 0...n) k]) {
+                        total += weigh(i);
+                        out.push(total);
+                    }
+                    return out.join(",") + "|" + total;
+                }
+                public static macro function breaks(n:Int) {
+                    var out = [];
+                    for (i in [for (k in 0...n) k]) {
+                        if (i == 77) break;
+                        if (i % 3 == 0) continue;
+                        out.push(weigh(i));
+                    }
+                    return out.join(",");
+                }
+                public static macro function throws(n:Int) {
+                    var out = [];
+                    for (i in [for (k in 0...n) k]) {
+                        if (i == 77) throw "boom at " + i;
+                        out.push(weigh(i));
+                    }
+                    return out.join(",");
+                }
+                public static macro function reads(n:Int) {
+                    var out = [];
+                    for (i in [for (k in 0...n) k]) {
+                        out.push(i);
+                        if (out.length % 25 == 0) out.push(-1);
+                        var length = out.push(weigh(i));
+                        if (i % 40 == 39) out.push(length);
+                    }
+                    return out.join(",");
+                }
+                public static macro function nested(n:Int) {
+                    var out = [];
+                    for (i in [for (k in 0...n) k]) {
+                        var row = [];
+                        for (j in 0...3) row.push(weigh(i + j));
+                        out.push(row.join("+"));
+                    }
+                    return out.join(",");
+                }
+                public static macro function styles(n:Int) {
+                    var out = [];
+                    var base = new Style();
+                    for (i in [for (k in 0...n) k]) {
+                        var made = base.copy();
+                        made.width = weigh(i);
+                        out.push(made.fill + made.width);
+                    }
+                    return out.join(",");
+                }
+                public static macro function updates(n:Int) {
+                    var items = [for (k in 0...n) {name: "n" + k, size: k}];
+                    for (item in items) {
+                        item.size = weigh(item.size) + item.size;
+                    }
+                    return [for (item in items) item.name + ":" + item.size].join(",");
+                }
+                public static macro function grows(n:Int) {
+                    var queue = [for (k in 0...n) k];
+                    var out = [];
+                    for (i in queue) {
+                        out.push(weigh(i));
+                        if (i < 20) queue.push(i + 1000);
+                    }
+                    return out.join(",");
+                }
+            }
+            class Style {
+                public var fill = "none";
+                public var width = 1;
+                public function new() {}
+                public function copy():Style {
+                    var s = new Style();
+                    s.fill = fill;
+                    s.width = width;
+                    return s;
+                }
+            }"#,
+            "Loops.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut classes = ClassRegistry::new();
+        classes.register_file(&file);
+        let classes = Arc::new(classes);
+        let mut registry = MacroRegistry::new();
+        registry.scan_and_register(&file, &file.filename).unwrap();
+        let run = |threads: usize, name: &str, n: i64| {
+            let def = registry
+                .get_macro(&format!("Loops.{name}"))
+                .unwrap()
+                .clone();
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry.clone(),
+                Default::default(),
+                Arc::clone(&classes),
+            );
+            interp.parallel = crate::macro_system::parallel::Policy {
+                threads,
+                minimum: 1,
+                worth: std::time::Duration::ZERO,
+            };
+            interp
+                .call_macro_def(&def, vec![MacroValue::Int(n)], SourceLocation::unknown())
+                .map(|value| value.to_display_string())
+                .map_err(|error| error.to_string())
+        };
+        let taken = || crate::macro_system::parallel::counts().1;
+        let walked = !compiled_on_first_call();
+        for name in [
+            "pushes", "dedupe", "counts", "breaks", "throws", "reads", "nested", "styles",
+            "updates", "grows",
+        ] {
+            for n in [3, 40, 200] {
+                let sequential = run(1, name, n);
+                for threads in [2, 4] {
+                    assert_eq!(run(threads, name, n), sequential, "{name} {n} on {threads}");
+                }
+            }
+        }
+        let before = taken();
+        run(4, "pushes", 200).unwrap();
+        assert!(
+            !walked || taken() > before,
+            "a loop that only pushes runs on the workers"
+        );
+        let before = taken();
+        run(4, "dedupe", 200).unwrap();
+        assert!(
+            !walked || taken() > before,
+            "a loop that asks a map about each key runs on the workers"
+        );
+        let before = taken();
+        run(4, "styles", 200).unwrap();
+        assert!(
+            !walked || taken() > before + 100,
+            "a loop that copies an object and sets fields runs on the workers: {:?}",
+            crate::macro_system::parallel::reasons()
+        );
+        let before = taken();
+        run(4, "updates", 200).unwrap();
+        assert!(
+            !walked || taken() > before + 100,
+            "a loop that updates each item in place runs on the workers: {:?}",
+            crate::macro_system::parallel::reasons()
+        );
+        assert!(run(1, "throws", 200).is_err());
+    }
+
+    /// Loop bodies put together at random from statements that read and write
+    /// the outer arrays, maps and variables, push, throw, break, continue and
+    /// trace, run at one thread and at several. The results, the traces and the
+    /// statics have to be the same for every program.
+    #[test]
+    fn random_loop_bodies_agree_across_thread_counts() {
+        struct Random(u64);
+        impl Random {
+            fn next(&mut self, below: u64) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % below
+            }
+        }
+        let statement = |random: &mut Random, unique: usize| -> String {
+            let p = 2 + random.next(11);
+            let r = random.next(p);
+            let k = random.next(50);
+            let q = 1 + random.next(3);
+            let u = unique;
+            match random.next(24) {
+                0 => format!("out.push(weigh(i) + {k});"),
+                1 => format!("other.push(\"o\" + i);"),
+                2 => format!("if (i % {p} == {r}) out.push(i);"),
+                3 => format!("if (i % {} == {r}) continue;", p + 20),
+                4 => format!("if (i % {} == {r}) break;", p + 40),
+                5 => format!("if (i % {} == {r}) throw \"e\" + i;", p + 60),
+                6 => format!("total += i % {p};"),
+                7 => format!("total = total + weigh(i) % 5;"),
+                8 => "tick++;".to_string(),
+                9 => "counter++;".to_string(),
+                10 => format!("var l{u} = out.length; out.push(l{u});"),
+                11 => format!("var m{u} = seen.exists(\"k\" + (i % {p})); out.push(m{u});"),
+                12 => {
+                    format!("if (!seen.exists(\"k\" + (i % {p}))) seen.set(\"k\" + (i % {p}), i);")
+                }
+                13 => format!("var g{u} = seen.get(\"k\" + (i % {p})); out.push(g{u});"),
+                14 => format!("for (j in 0...{q}) out.push(i * 10 + j);"),
+                15 => format!(
+                    "var o{u} = {{a: i, b: [i]}}; o{u}.b.push(weigh(i)); out.push(o{u}.b.length);"
+                ),
+                16 => "out.push(table[(i * 3) % 8]);".to_string(),
+                17 => "trace(\"t\" + i);".to_string(),
+                18 => {
+                    format!("{{ var s{u} = 0; for (j in 0...(i % 4)) s{u} += j; out.push(s{u}); }}")
+                }
+                19 => format!("var n{u} = out.push(i);"),
+                20 => "out.push(out.length);".to_string(),
+                21 => format!("seen.set(\"s\" + (i % {p}), weigh(i));"),
+                22 => format!(
+                    "if (i % {p} == {r}) {{ out.push(i); other.push(i); }} else other.push(-i);"
+                ),
+                _ => format!(
+                    "if (seen.exists(\"s\" + (i % {p}))) out.push(seen.get(\"s\" + (i % {p})));"
+                ),
+            }
+        };
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        let mut programs = 0;
+        let mut taken_any = 0;
+        for program in 0..300 {
+            let statements = 2 + random.next(5) as usize;
+            let body: String = (0..statements)
+                .map(|index| statement(&mut random, program * 10 + index))
+                .collect::<Vec<_>>()
+                .join("\n                        ");
+            let source = format!(
+                r#"class Fuzz {{
+                static var table = [3, 1, 4, 1, 5, 9, 2, 6];
+                static var counter = 0;
+                static function weigh(n:Int):Int {{
+                    var total = 0;
+                    for (i in 0...(n % 7) + 3) total += i * n;
+                    return total;
+                }}
+                public static macro function run(n:Int) {{
+                    var out = [];
+                    var other = [];
+                    var total = 0;
+                    var tick = 0;
+                    var seen = new Map<String, Int>();
+                    for (i in [for (k in 0...n) k]) {{
+                        {body}
+                    }}
+                    return out.join(",") + "|" + other.join(",") + "|" + total + "|" + tick + "|" + counter
+                        + "|" + [for (key in seen.keys()) key + "=" + seen.get(key)].join(",");
+                }}
+            }}"#
+            );
+            let file = parser::rd::rd_parse(&source, "Fuzz.hx", false, false).unwrap();
+            let run = |threads: usize, n: i64| {
+                let mut classes = ClassRegistry::new();
+                classes.register_file(&file);
+                let mut registry = MacroRegistry::new();
+                registry.scan_and_register(&file, &file.filename).unwrap();
+                let def = registry.get_macro("Fuzz.run").unwrap().clone();
+                let classes = Arc::new(classes);
+                let mut interp = MacroInterpreter::with_class_registry(
+                    registry,
+                    Default::default(),
+                    Arc::clone(&classes),
+                );
+                interp.parallel = crate::macro_system::parallel::Policy {
+                    threads,
+                    minimum: 1,
+                    worth: std::time::Duration::ZERO,
+                };
+                let value = interp
+                    .call_macro_def(&def, vec![MacroValue::Int(n)], SourceLocation::unknown())
+                    .map(|value| value.to_display_string())
+                    .map_err(|error| error.to_string());
+                (value, interp.trace_output.clone())
+            };
+            let before = crate::macro_system::parallel::counts().1;
+            for n in [6, 90] {
+                let sequential = run(1, n);
+                for threads in [2, 4] {
+                    assert_eq!(
+                        run(threads, n),
+                        sequential,
+                        "program {program} with n={n} on {threads} threads:\n{source}"
+                    );
+                }
+            }
+            programs += 1;
+            if crate::macro_system::parallel::counts().1 > before {
+                taken_any += 1;
+            }
+        }
+        eprintln!(
+            "loop fuzz: {taken_any} of {programs} programs took iterations from workers; {:?}",
+            crate::macro_system::parallel::counts()
+        );
+        assert!(
+            compiled_on_first_call() || taken_any > programs / 10,
+            "only {taken_any} of {programs} programs ran an iteration on a worker"
         );
     }
 

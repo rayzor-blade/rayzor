@@ -23,6 +23,51 @@ pub(crate) fn record(items: usize, taken: usize) {
     DECLINED.fetch_add(items - taken, Ordering::Relaxed);
 }
 
+static REASONS: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether `RAYZOR_MACRO_PARALLEL_TRACE` asks for the reasons iterations were declined.
+pub(crate) fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAYZOR_MACRO_PARALLEL_TRACE").is_some())
+}
+
+/// Counts a reason an iteration was declined.
+pub(crate) fn note_reason(reason: String) {
+    if let Ok(mut reasons) = REASONS.lock() {
+        *reasons.entry(reason).or_default() += 1;
+    }
+}
+
+/// The reasons noted, most frequent first.
+pub(crate) fn reasons() -> Vec<(String, usize)> {
+    let mut all: Vec<_> = REASONS
+        .lock()
+        .map(|reasons| reasons.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .unwrap_or_default();
+    all.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    all
+}
+
+/// The macro-system frames the calling code is in, innermost first.
+fn site() -> String {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    trace
+        .lines()
+        .filter_map(|line| {
+            let name = line.trim().split_once(": ")?.1;
+            (name.contains("macro_system") && !name.contains("parallel::")).then(|| {
+                name.rsplit("::")
+                    .find(|part| !part.starts_with('h') || part.len() != 17)
+                    .unwrap_or(name)
+                    .to_string()
+            })
+        })
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" < ")
+}
+
 /// Maps given to workers, and the items of them that were used and declined.
 pub(crate) fn counts() -> (usize, usize, usize) {
     (
@@ -53,7 +98,7 @@ pub(crate) struct Policy {
 
 impl Default for Policy {
     /// `RAYZOR_MACRO_THREADS` (default 1), `RAYZOR_MACRO_PARALLEL_MIN` (32) and
-    /// `RAYZOR_MACRO_PARALLEL_WORTH_US` (2000). The output does not depend on
+    /// `RAYZOR_MACRO_PARALLEL_WORTH_US` (5000). The output does not depend on
     /// any of them.
     fn default() -> Self {
         let read = |name: &str, default: usize| {
@@ -65,7 +110,7 @@ impl Default for Policy {
         Self {
             threads: read("RAYZOR_MACRO_THREADS", 1).max(1),
             minimum: read("RAYZOR_MACRO_PARALLEL_MIN", 32),
-            worth: Duration::from_micros(read("RAYZOR_MACRO_PARALLEL_WORTH_US", 2000) as u64),
+            worth: Duration::from_micros(read("RAYZOR_MACRO_PARALLEL_WORTH_US", 5000) as u64),
         }
     }
 }
@@ -101,6 +146,9 @@ pub(crate) fn aborted() -> bool {
 /// running macros directly.
 pub(crate) fn abort() {
     if in_speculation() {
+        if tracing() && !ABORTED.get() {
+            note_reason(format!("abort in {}", site()));
+        }
         ABORTED.set(true);
     }
 }
@@ -151,6 +199,17 @@ pub(crate) fn begin() -> Speculation {
     }
 }
 
+/// Starts a speculation that records what it reads and the writes it leaves
+/// to its committer.
+pub(crate) fn begin_recording(
+    registry: Option<std::sync::Arc<super::class_registry::ClassRegistry>>,
+    files_before: usize,
+) -> Speculation {
+    let speculation = begin();
+    super::transaction::install(registry, files_before);
+    speculation
+}
+
 impl Speculation {
     /// Whether the speculation may still be taken as the sequential result.
     pub(crate) fn aborted(&self) -> bool {
@@ -163,5 +222,6 @@ impl Drop for Speculation {
         OWNER.set(self.previous);
         ABORTED.set(false);
         FOREIGN.with_borrow_mut(FxHashSet::clear);
+        super::transaction::clear();
     }
 }
