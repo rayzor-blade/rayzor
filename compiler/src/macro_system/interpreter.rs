@@ -5364,13 +5364,19 @@ impl MacroInterpreter {
                         self.coerce_value(argument.clone(), Some(&string_type), location)?;
                 }
             }
-            // Not a String method: a `using StringTools` extension.
+            // Not a String method: a `using StringTools` extension, then any
+            // other `using` extension in scope.
             return match self.string_method(s, method, args.clone(), location) {
                 Err(unsupported @ MacroError::UnsupportedOperation { .. }) => {
                     let mut all = vec![base.clone()];
-                    all.extend(args);
+                    all.extend(args.iter().cloned());
+                    if let Some(value) =
+                        self.try_static_call("std.StringTools", method, &all, location)?
+                    {
+                        return Ok(value);
+                    }
                     Ok(self
-                        .try_static_call("std.StringTools", method, &all, location)?
+                        .try_extension(base, method, &args, location)?
                         .ok_or(unsupported)?)
                 }
                 other => other,

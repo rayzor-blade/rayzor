@@ -1785,6 +1785,35 @@ class Main { static function main() { Builder.make(); } }
 }
 
 #[test]
+fn using_extensions_apply_to_strings_in_macro_code() {
+    let source = r#"
+import haxe.macro.Expr;
+using Helpers;
+class Helpers {
+    static public function twice(s:String):String return s + s;
+}
+class Builder {
+    public static macro function make():Expr {
+        return macro $v{"ab".twice() + "c".twice()};
+    }
+}
+class Main { static function main() { Builder.make(); } }
+"#;
+    let file = parse(source);
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let mut expander = MacroExpander::with_class_registry(classes);
+    let result = expander.expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let texts: Vec<_> = result
+        .expansion_origins
+        .iter()
+        .filter_map(|origin| origin.expanded_text.as_deref())
+        .collect();
+    assert_eq!(texts, ["\"ababcc\""], "{texts:?}");
+}
+
+#[test]
 fn quoted_loop_bindings_splice_their_identifier() {
     let source = r#"
 class Builder {
