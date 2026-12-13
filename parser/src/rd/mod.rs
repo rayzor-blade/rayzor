@@ -569,6 +569,63 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_subject_may_continue_after_its_parentheses() {
+        for source in [
+            "class A { function f(s:String) { switch (s:String).substring(0, 6) { case 'a': 1; default: 2; } } }",
+            "class A { function f(a:Array<Int>) { switch (untyped a.x)[0] { case 1: 1; default: 2; } } }",
+            "class A { function f(a:Int) { switch (a) { case 1: 1; default: 2; } } }",
+            "class A { function f(a:Int) { switch a { case 1: 1; default: 2; } } }",
+        ] {
+            let file = rd_parse(source, "test.hx", false, false)
+                .unwrap_or_else(|e| panic!("{source}: {e:?}"));
+            assert_eq!(file.declarations.len(), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_default_may_come_before_a_case() {
+        let source = "class A { function f(s:Int) { switch s { default: case 1: trace(1); case 2: trace(2); } } }";
+        let file = rd_parse(source, "test.hx", false, false).unwrap();
+        let TypeDeclaration::Class(class) = &file.declarations[0] else {
+            panic!("class")
+        };
+        let ClassFieldKind::Function(function) = &class.fields[0].kind else {
+            panic!("method")
+        };
+        let text = format!("{:?}", function.body);
+        assert!(text.contains("Switch"), "{text}");
+        assert_eq!(text.matches("patterns").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_class_takes_implements_before_extends() {
+        let file = rd_parse(
+            "class A implements I, J extends B {}",
+            "test.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let TypeDeclaration::Class(class) = &file.declarations[0] else {
+            panic!("class")
+        };
+        assert!(class.extends.is_some());
+        assert_eq!(class.implements.len(), 2);
+    }
+
+    #[test]
+    fn an_object_literal_may_key_on_a_splice() {
+        let file = rd_parse(
+            "class A { function f() { return macro { $key : 1, other: 2 }; } }",
+            "test.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(file.declarations.len(), 1);
+    }
+
+    #[test]
     fn test_parse_import() {
         let result = rd_parse("import haxe.ds.StringMap;", "test.hx", false, false);
         assert!(result.is_ok());

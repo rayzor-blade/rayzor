@@ -1058,31 +1058,50 @@ impl<'a, 'b> RdParser<'a, 'b> {
         })
     }
 
+    /// The expression a `switch` looks at, with an inline type check:
+    /// `switch (cast this : Int) { ... }`.
+    fn parse_switch_subject(&mut self) -> Result<Expr, ParseError> {
+        let subject = self.parse_expression()?;
+        if self.stream.eat(TokenKind::Colon).is_none() {
+            return Ok(subject);
+        }
+        let ty = self.parse_type()?;
+        let span = subject.span.merge(ty.span());
+        Ok(Expr {
+            kind: ExprKind::TypeCheck {
+                expr: Box::new(subject),
+                type_hint: ty,
+            },
+            span,
+        })
+    }
+
+    /// The subject and the `)` that closes it, after the `(` of `switch (`.
+    fn parse_parenthesised_subject(&mut self) -> Result<Expr, ParseError> {
+        let subject = self.parse_switch_subject()?;
+        self.stream.expect(TokenKind::RParen)?;
+        Ok(subject)
+    }
+
     fn parse_switch_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.stream.current_offset();
         self.stream.expect(TokenKind::KwSwitch)?;
         // The parentheses are optional in Haxe -- `switch x { ... }` is as
-        // ordinary as `switch (x) { ... }`, and requiring them rejected the
-        // unparenthesised form outright.
-        let parenthesised = self.stream.eat(TokenKind::LParen).is_some();
-        let scrutinee = self.parse_expression()?;
-        // Handle inline type check: `switch (cast this : Int) { ... }`
-        let scrutinee = if self.stream.eat(TokenKind::Colon).is_some() {
-            let ty = self.parse_type()?;
-            let span = scrutinee.span.merge(ty.span());
-            Expr {
-                kind: ExprKind::TypeCheck {
-                    expr: Box::new(scrutinee),
-                    type_hint: ty,
-                },
-                span,
+        // ordinary as `switch (x) { ... }`. They belong to the switch only
+        // when a `{` follows them: in `switch (a).b() { ... }` the subject is
+        // the whole expression.
+        let saved = self.stream.save();
+        let scrutinee = if self.stream.eat(TokenKind::LParen).is_some() {
+            match self.parse_parenthesised_subject() {
+                Ok(subject) if self.stream.at(TokenKind::LBrace) => subject,
+                _ => {
+                    self.stream.restore(saved);
+                    self.parse_switch_subject()?
+                }
             }
         } else {
-            scrutinee
+            self.parse_switch_subject()?
         };
-        if parenthesised {
-            self.stream.expect(TokenKind::RParen)?;
-        }
         self.stream.expect(TokenKind::LBrace)?;
 
         let mut cases = Vec::new();
@@ -1147,7 +1166,11 @@ impl<'a, 'b> RdParser<'a, 'b> {
             } else if self.stream.eat(TokenKind::KwDefault).is_some() {
                 self.stream.expect(TokenKind::Colon)?;
                 let mut body_exprs = Vec::new();
-                while !self.stream.at(TokenKind::RBrace) && !self.stream.is_eof() {
+                while !self.stream.at(TokenKind::KwCase)
+                    && !self.stream.at(TokenKind::KwDefault)
+                    && !self.stream.at(TokenKind::RBrace)
+                    && !self.stream.is_eof()
+                {
                     self.parse_statement_into(&mut body_exprs)?;
                     self.stream.eat(TokenKind::Semicolon);
                 }
@@ -2080,7 +2103,8 @@ impl<'a, 'b> RdParser<'a, 'b> {
         // Check if it's an object literal: { ident: ... } or { "string": ... }
         let is_object = self.stream.peek_at(0).kind == TokenKind::LBrace
             && (self.stream.peek_at(1).kind == TokenKind::Ident
-                || self.stream.peek_at(1).kind == TokenKind::StringLit)
+                || self.stream.peek_at(1).kind == TokenKind::StringLit
+                || self.stream.peek_at(1).kind == TokenKind::DollarIdent)
             && self.stream.peek_at(2).kind == TokenKind::Colon;
 
         if is_object {

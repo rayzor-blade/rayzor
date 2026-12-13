@@ -126,6 +126,16 @@ fn condition_text(rest: &str) -> &str {
 }
 
 pub fn preprocess(source: &str, config: &PreprocessorConfig) -> String {
+    // A tab after `#if` or `#elseif` separates the condition like a space.
+    let tabs_replaced;
+    let source = if source.contains("#if\t") || source.contains("#elseif\t") {
+        tabs_replaced = source
+            .replace("#if\t", "#if ")
+            .replace("#elseif\t", "#elseif ");
+        tabs_replaced.as_str()
+    } else {
+        source
+    };
     let mut result = String::with_capacity(source.len());
     let lines: Vec<&str> = source.lines().collect();
     let mut i = 0;
@@ -139,7 +149,12 @@ pub fn preprocess(source: &str, config: &PreprocessorConfig) -> String {
         // the lines up to the balancing `#end` are one inline conditional.
         let depth_of =
             |l: &str| l.matches("#if ").count() as i32 - l.matches("#end").count() as i32;
-        if !trimmed.starts_with("#if ") && line.contains("#if ") && depth_of(line) > 0 {
+        // The same holds for a line that opens with `#if` and carries its own
+        // `#else`: `#if !x; #else {` ... `} #end`.
+        if (!trimmed.starts_with("#if ") || trimmed.contains("#else"))
+            && line.contains("#if ")
+            && depth_of(line) > 0
+        {
             let mut depth = depth_of(line);
             let mut j = i;
             let mut joined = line.to_string();
@@ -265,6 +280,11 @@ fn process_inline_conditionals(line: &str, config: &PreprocessorConfig) -> Strin
                 match ch {
                     '(' => depth += 1,
                     ')' => depth -= 1,
+                    // A `;` is the body's, as in `#if !x; #else {`.
+                    ';' if depth <= 0 => {
+                        cond_end = cond_start + i;
+                        break;
+                    }
                     c if c.is_whitespace() && depth <= 0 => {
                         let before = line[cond_start..cond_start + i].trim_end();
                         let after = line[cond_start + i..].trim_start();
@@ -735,6 +755,32 @@ fn parse_primary(tokens: &[CondToken], pos: &mut usize, config: &PreprocessorCon
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tab_after_if_separates_the_condition() {
+        let config = PreprocessorConfig::default();
+        let out = preprocess("a\n#if\tnosuch x #else y #end\nb", &config);
+        assert!(out.contains('y') && !out.contains('#'), "{out}");
+        let out = preprocess("#if\tnosuch\nx\n#else\ny\n#end", &config);
+        assert!(
+            out.contains('y') && !out.contains('x') && !out.contains('#'),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn an_if_line_with_its_own_else_spans_lines() {
+        let config = PreprocessorConfig::default();
+        let source = "f()\n\t#if !nosuch; #else {\n\t\treturn 1;\n\t} #end\ng()";
+        let out = preprocess(source, &config);
+        assert!(out.contains("f()") && out.contains("g()"), "{out}");
+        assert!(!out.contains('#') && !out.contains("return"), "{out}");
+        assert_eq!(out.lines().count(), source.lines().count(), "{out}");
+        let mut config = PreprocessorConfig::default();
+        config.defines.insert("nosuch".into());
+        let out = preprocess(source, &config);
+        assert!(out.contains("return 1;") && !out.contains('#'), "{out}");
+    }
+
     use super::*;
 
     fn cfg(defines: &[&str]) -> PreprocessorConfig {

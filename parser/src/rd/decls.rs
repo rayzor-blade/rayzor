@@ -184,18 +184,20 @@ impl<'a, 'b> RdParser<'a, 'b> {
 
         let type_params = self.parse_type_params()?;
 
-        let extends = if self.stream.eat(TokenKind::KwExtends).is_some() {
-            Some(self.parse_type()?)
-        } else {
-            None
-        };
-
+        // `extends` and `implements` come in either order.
+        let mut extends = None;
         let mut implements = Vec::new();
-        while self.stream.eat(TokenKind::KwImplements).is_some() {
-            implements.push(self.parse_type()?);
-            // Allow comma-separated: implements A, B
-            while self.stream.eat(TokenKind::Comma).is_some() {
+        loop {
+            if self.stream.eat(TokenKind::KwExtends).is_some() {
+                extends = Some(self.parse_type()?);
+            } else if self.stream.eat(TokenKind::KwImplements).is_some() {
                 implements.push(self.parse_type()?);
+                // Allow comma-separated: implements A, B
+                while self.stream.eat(TokenKind::Comma).is_some() {
+                    implements.push(self.parse_type()?);
+                }
+            } else {
+                break;
             }
         }
 
