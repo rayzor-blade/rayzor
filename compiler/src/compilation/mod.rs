@@ -1769,6 +1769,55 @@ mod tests {
     }
 
     #[test]
+    fn a_build_macro_class_in_a_macro_variant_file_is_loaded() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-macro-variant-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("q")).unwrap();
+            std::fs::write(
+                root.join("q/Marker.hx"),
+                "package q; @:autoBuild(q.Impl.build()) interface Marker {}",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("q/Impl.macro.hx"),
+                r#"package q;
+                import haxe.macro.Context;
+                import haxe.macro.Expr;
+                class Impl {
+                    public static function build():Array<Field> {
+                        var fields = Context.getBuildFields();
+                        fields.push({
+                            name: "added",
+                            access: [APublic, AStatic],
+                            kind: FVar(macro:Int, macro 5),
+                            pos: Context.currentPos()
+                        });
+                        return fields;
+                    }
+                }"#,
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig {
+                typecheck_only: true,
+                ..Default::default()
+            });
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "class Main implements q.Marker { static function main() { var x:Int = Main.added; } }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            unit.lower_to_tast()
+                .expect("the field the macro class adds exists");
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
     fn a_declaration_import_is_typed_again_when_it_becomes_the_entry() {
         // Lowering the library recurses further than a test thread's stack holds.
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {

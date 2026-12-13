@@ -447,9 +447,7 @@ impl CompilationUnit {
                 .chain(generic_build_modules.iter())
                 .flat_map(build_macro_module_paths)
                 .filter_map(|path| {
-                    let file = self
-                        .namespace_resolver
-                        .resolve_qualified_path_to_file_force(&path)?;
+                    let file = self.namespace_resolver.resolve_macro_module_file(&path)?;
                     let name = file.to_string_lossy().to_string();
                     let source = self.read_source(&file).ok()?;
                     let parsed = self.parse_file(&name, &source).ok()?;

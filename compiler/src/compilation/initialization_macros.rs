@@ -165,17 +165,13 @@ impl CompilationUnit {
             if !visited.insert(name.clone()) {
                 continue;
             }
-            let mut file = self
-                .namespace_resolver
-                .resolve_qualified_path_to_file_force(&name);
+            let mut file = self.namespace_resolver.resolve_macro_module_file(&name);
             while file.is_none() {
                 let Some((parent, _)) = name.rsplit_once('.') else {
                     break;
                 };
                 name = parent.to_string();
-                file = self
-                    .namespace_resolver
-                    .resolve_qualified_path_to_file_force(&name);
+                file = self.namespace_resolver.resolve_macro_module_file(&name);
             }
             let Some(path) = file else {
                 if requested == root {

@@ -397,6 +397,18 @@ impl NamespaceResolver {
         Some(found)
     }
 
+    /// The file of a module as the macro context sees it: `Mod.macro.hx` where
+    /// there is one, else the file `qualified_path` names.
+    pub fn resolve_macro_module_file(&self, qualified_path: &str) -> Option<PathBuf> {
+        let variant = qualified_path.replace('.', "/") + ".macro.hx";
+        self.source_paths
+            .iter()
+            .chain(self.stdlib_paths.iter())
+            .find(|base| self.module_exists(base, &variant))
+            .map(|base| base.join(&variant))
+            .or_else(|| self.resolve_qualified_path_to_file_force(qualified_path))
+    }
+
     /// The file `qualified_path` names.
     fn find_module_file(&self, qualified_path: &str) -> Option<PathBuf> {
         self.search(qualified_path).first()
