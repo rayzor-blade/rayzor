@@ -593,7 +593,8 @@ pub fn array_expr<'a>(full: &'a str, input: &'a str) -> PResult<'a, Expr> {
                 }
                 depth -= 1;
             }
-            check_input = &check_input[1..];
+            let width = check_input.chars().next().map_or(1, char::len_utf8);
+            check_input = &check_input[width..];
         }
 
         found_arrow
@@ -1428,3 +1429,17 @@ pub fn do_while_expr<'a>(full: &'a str, input: &'a str) -> PResult<'a, Expr> {
 }
 
 // Continue in next part...
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_literal_detection_steps_over_multibyte_characters() {
+        for source in ["['â' => 1, 'ê' => 2]", "[\"あ𠀀\" => 1]", "['€', '𩸽']"] {
+            let (_, expr) = array_expr(source, source).unwrap();
+            let is_map = matches!(expr.kind, ExprKind::Map(_));
+            assert_eq!(is_map, source.contains("=>"), "{source}");
+        }
+    }
+}

@@ -6,11 +6,15 @@ use crate::haxe_ast::*;
 use crate::token::TokenKind;
 
 impl<'a, 'b> RdParser<'a, 'b> {
-    /// Parse `package com.example;`
+    /// Parse `package com.example;`; `package;` names the root package and has an empty path.
     pub fn parse_package(&mut self) -> Result<Package, ParseError> {
         let start = self.stream.current_offset();
         self.stream.expect(TokenKind::KwPackage)?;
-        let path = self.parse_dotted_path()?;
+        let path = if self.stream.at(TokenKind::Semicolon) {
+            Vec::new()
+        } else {
+            self.parse_dotted_path()?
+        };
         self.stream.eat(TokenKind::Semicolon);
         Ok(Package {
             path,

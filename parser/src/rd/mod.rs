@@ -87,7 +87,8 @@ impl<'a, 'b> RdParser<'a, 'b> {
                     Span::new(start, start + 7),
                 )]);
             }
-            Some(self.parse_package()?)
+            // The root package is the same as no declaration.
+            Some(self.parse_package()?).filter(|package| !package.path.is_empty())
         } else {
             None
         };
@@ -556,6 +557,15 @@ mod tests {
         let file = result.unwrap();
         assert!(file.package.is_some());
         assert_eq!(file.package.unwrap().path, vec!["com", "example"]);
+    }
+
+    #[test]
+    fn test_parse_root_package() {
+        for source in ["package;\nclass A {}", "package ;\nclass A {}"] {
+            let file = rd_parse(source, "test.hx", false, false).unwrap();
+            assert!(file.package.is_none(), "{source}");
+            assert_eq!(file.declarations.len(), 1, "{source}");
+        }
     }
 
     #[test]

@@ -647,10 +647,10 @@ class TryCatchTest {
             trace("Generic error");
         }
 
-        // Test catch with filter (invalid - filter must be boolean)
+        // Haxe has no catch guard: the `if` is the catch body, and an Int condition is an error
         try {
             doSomething();
-        } catch (e: String) if (e.length) {  // Error: filter must be boolean
+        } catch (e: String) if (e.length) {
             trace("Filtered error");
         }
     }
@@ -665,19 +665,17 @@ class TryCatchTest {
 
         let result = crate::pipeline::compile_haxe_source(haxe_code);
 
-        // Should have error about non-boolean filter
         assert!(
             !result.errors.is_empty(),
-            "Expected error for non-boolean catch filter"
+            "Expected error for the non-boolean `if` condition in the catch body"
         );
-
-        let has_filter_error = result
-            .errors
-            .iter()
-            .any(|e| e.message.contains("filter") && e.message.contains("boolean"));
         assert!(
-            has_filter_error,
-            "Should have error about catch filter needing to be boolean"
+            result
+                .errors
+                .iter()
+                .all(|e| !e.message.to_lowercase().contains("filter")),
+            "a catch has no filter: {:?}",
+            result.errors
         );
     }
 

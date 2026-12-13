@@ -74,14 +74,7 @@ fn catch_clause<'a>(full: &'a str, input: &'a str) -> PResult<'a, Catch> {
         symbol(")"),
     )
     .parse(input)?;
-    let (input, filter) = opt(preceded(
-        context(
-            "[E0068] expected 'if' keyword for catch filter",
-            keyword("if"),
-        ),
-        |i| expression(full, i),
-    ))
-    .parse(input)?;
+    // Haxe has no catch guard: an `if` after the parentheses is the body.
     let (input, body) = context("[E0069] expected catch body expression | help: provide an expression or block to handle the caught exception", |i| expression(full, i)).parse(input)?;
     let end = position(full, input);
 
@@ -90,7 +83,7 @@ fn catch_clause<'a>(full: &'a str, input: &'a str) -> PResult<'a, Catch> {
         Catch {
             var,
             type_hint,
-            filter,
+            filter: None,
             body,
             span: Span::new(start, end),
         },
@@ -486,5 +479,24 @@ pub fn handle_assignment<'a>(
             },
             span: Span::new(start, end),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_catch_takes_an_if_as_its_body() {
+        let source = "catch (e:Dynamic) if (c) a(); else b();";
+        let (_, catch) = catch_clause(source, source).unwrap();
+        assert!(catch.filter.is_none());
+        assert!(matches!(
+            catch.body.kind,
+            ExprKind::If {
+                else_branch: Some(_),
+                ..
+            }
+        ));
     }
 }
