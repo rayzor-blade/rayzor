@@ -59,6 +59,9 @@ pub struct RdParser<'a, 'b> {
     pub(crate) source: &'b str,
     pub(crate) file_name: String,
     pub(crate) errors: Vec<ParseError>,
+    /// How many `macro` quotes enclose what is being parsed; code in a quote is
+    /// the program's own, so `__name__(..)` there is a call, not a target's code block.
+    pub(crate) quote_depth: usize,
 }
 
 impl<'a, 'b> RdParser<'a, 'b> {
@@ -68,6 +71,7 @@ impl<'a, 'b> RdParser<'a, 'b> {
             source,
             file_name: file_name.to_string(),
             errors: Vec::new(),
+            quote_depth: 0,
         }
     }
 

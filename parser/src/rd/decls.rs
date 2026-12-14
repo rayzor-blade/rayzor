@@ -179,8 +179,14 @@ impl<'a, 'b> RdParser<'a, 'b> {
         let start = self.stream.current_offset();
         self.stream.expect(TokenKind::KwClass)?;
 
-        let name = self.stream.current_text().to_string();
-        self.stream.advance();
+        // `macro class { ... }` names nothing.
+        let name = if self.stream.at(TokenKind::LBrace) {
+            String::new()
+        } else {
+            let name = self.stream.current_text().to_string();
+            self.stream.advance();
+            name
+        };
 
         let type_params = self.parse_type_params()?;
 

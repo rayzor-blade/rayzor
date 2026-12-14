@@ -663,7 +663,8 @@ impl<'a, 'b> RdParser<'a, 'b> {
                 // empty arg list would error at `)`. Treat zero-arg as a
                 // plain Ident + postfix-call so the caller's call handler
                 // picks it up uniformly.
-                if name.starts_with("__")
+                if self.quote_depth == 0
+                    && name.starts_with("__")
                     && name.ends_with("__")
                     && name.len() > 4
                     && self.stream.peek_at(1).kind == TokenKind::LParen
@@ -782,95 +783,10 @@ impl<'a, 'b> RdParser<'a, 'b> {
                 })
             }
             TokenKind::KwMacro => {
-                // Reification: `macro expr` produces an AST Expr at compile time.
-                // Examples: `macro null`, `macro $v{x}`, `macro return $v{x}`,
-                //           `macro [$a{arr}]`, `macro :Int` (type reification).
-                self.stream.advance();
-                // Type quotes retain their syntax for macro-time splicing.
-                if self.stream.at(TokenKind::Colon) {
-                    self.stream.advance();
-                    let ty = self.parse_type()?;
-                    let end = self.stream.current_offset();
-                    return Ok(Expr {
-                        kind: ExprKind::MacroType(ty),
-                        span: Span::new(start, end),
-                    });
-                }
-                // Class reification: `macro class Name<T> { members }` builds a
-                // TypeDefinition from ordinary declaration syntax.
-                if self.stream.at_any(&[
-                    TokenKind::KwClass,
-                    TokenKind::KwInterface,
-                    TokenKind::KwTypedef,
-                ]) {
-                    let saved = self.stream.save();
-                    if let Ok(decl) = self.parse_type_declaration() {
-                        let end = self.stream.current_offset();
-                        return Ok(Expr {
-                            kind: ExprKind::Macro(Box::new(Expr {
-                                kind: ExprKind::TypeDecl(Box::new(decl)),
-                                span: Span::new(start, end),
-                            })),
-                            span: Span::new(start, end),
-                        });
-                    }
-                    self.stream.restore(saved);
-                }
-                // A body the declaration parser cannot read keeps its span for
-                // the reification engine.
-                if self.stream.at(TokenKind::KwClass) {
-                    self.stream.advance();
-                    if self.stream.at(TokenKind::Ident) {
-                        self.stream.advance();
-                    }
-                    if self.stream.at(TokenKind::Lt) {
-                        let mut depth = 0usize;
-                        loop {
-                            let kind = self.stream.peek().kind;
-                            if self.stream.is_eof() {
-                                break;
-                            }
-                            if kind == TokenKind::Lt {
-                                depth += 1;
-                            } else if kind == TokenKind::Gt {
-                                depth -= 1;
-                                self.stream.advance();
-                                if depth == 0 {
-                                    break;
-                                }
-                                continue;
-                            }
-                            self.stream.advance();
-                        }
-                    }
-                    let mut depth = 0usize;
-                    while !self.stream.is_eof() {
-                        let kind = self.stream.peek().kind;
-                        self.stream.advance();
-                        if kind == TokenKind::LBrace {
-                            depth += 1;
-                        } else if kind == TokenKind::RBrace {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    let end = self.stream.current_offset();
-                    return Ok(Expr {
-                        kind: ExprKind::Macro(Box::new(Expr {
-                            kind: ExprKind::Ident("__macro_class__".to_string()),
-                            span: Span::new(start, end),
-                        })),
-                        span: Span::new(start, end),
-                    });
-                }
-                let inner = self.parse_expression()?;
-                let end = inner.span.end;
-                Ok(Expr {
-                    kind: ExprKind::Macro(Box::new(inner)),
-                    span: Span::new(start, end),
-                })
+                self.quote_depth += 1;
+                let quoted = self.parse_macro_quote(start);
+                self.quote_depth -= 1;
+                quoted
             }
             TokenKind::KwFunction => self.parse_function_literal(),
             // `inline` marks a local function or a call site for inlining. It
@@ -922,6 +838,99 @@ impl<'a, 'b> RdParser<'a, 'b> {
                 token.span,
             )),
         }
+    }
+
+    /// `macro ...` once its keyword is read, `start` being the keyword's offset.
+    fn parse_macro_quote(&mut self, start: usize) -> Result<Expr, ParseError> {
+        // Reification: `macro expr` produces an AST Expr at compile time.
+        // Examples: `macro null`, `macro $v{x}`, `macro return $v{x}`,
+        //           `macro [$a{arr}]`, `macro :Int` (type reification).
+        self.stream.advance();
+        // Type quotes retain their syntax for macro-time splicing.
+        if self.stream.at(TokenKind::Colon) {
+            self.stream.advance();
+            let ty = self.parse_type()?;
+            let end = self.stream.current_offset();
+            return Ok(Expr {
+                kind: ExprKind::MacroType(ty),
+                span: Span::new(start, end),
+            });
+        }
+        // Class reification: `macro class Name<T> { members }` builds a
+        // TypeDefinition from ordinary declaration syntax.
+        if self.stream.at_any(&[
+            TokenKind::KwClass,
+            TokenKind::KwInterface,
+            TokenKind::KwTypedef,
+        ]) {
+            let saved = self.stream.save();
+            if let Ok(decl) = self.parse_type_declaration() {
+                let end = self.stream.current_offset();
+                return Ok(Expr {
+                    kind: ExprKind::Macro(Box::new(Expr {
+                        kind: ExprKind::TypeDecl(Box::new(decl)),
+                        span: Span::new(start, end),
+                    })),
+                    span: Span::new(start, end),
+                });
+            }
+            self.stream.restore(saved);
+        }
+        // A body the declaration parser cannot read keeps its span for
+        // the reification engine.
+        if self.stream.at(TokenKind::KwClass) {
+            self.stream.advance();
+            if self.stream.at(TokenKind::Ident) {
+                self.stream.advance();
+            }
+            if self.stream.at(TokenKind::Lt) {
+                let mut depth = 0usize;
+                loop {
+                    let kind = self.stream.peek().kind;
+                    if self.stream.is_eof() {
+                        break;
+                    }
+                    if kind == TokenKind::Lt {
+                        depth += 1;
+                    } else if kind == TokenKind::Gt {
+                        depth -= 1;
+                        self.stream.advance();
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    self.stream.advance();
+                }
+            }
+            let mut depth = 0usize;
+            while !self.stream.is_eof() {
+                let kind = self.stream.peek().kind;
+                self.stream.advance();
+                if kind == TokenKind::LBrace {
+                    depth += 1;
+                } else if kind == TokenKind::RBrace {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            let end = self.stream.current_offset();
+            return Ok(Expr {
+                kind: ExprKind::Macro(Box::new(Expr {
+                    kind: ExprKind::Ident("__macro_class__".to_string()),
+                    span: Span::new(start, end),
+                })),
+                span: Span::new(start, end),
+            });
+        }
+        let inner = self.parse_expression()?;
+        let end = inner.span.end;
+        Ok(Expr {
+            kind: ExprKind::Macro(Box::new(inner)),
+            span: Span::new(start, end),
+        })
     }
 
     fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
