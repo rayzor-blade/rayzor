@@ -96,10 +96,18 @@ pub(crate) struct Policy {
     pub(crate) worth: Duration,
 }
 
+/// The most worker threads used when `RAYZOR_MACRO_THREADS` is not set.
+const MOST_DEFAULT_THREADS: usize = 4;
+
+/// The threads to use by default on a machine the process may use `cores` of.
+fn default_threads(cores: usize) -> usize {
+    cores.clamp(1, MOST_DEFAULT_THREADS)
+}
+
 impl Default for Policy {
-    /// `RAYZOR_MACRO_THREADS` (default 1), `RAYZOR_MACRO_PARALLEL_MIN` (32) and
-    /// `RAYZOR_MACRO_PARALLEL_WORTH_US` (5000). The output does not depend on
-    /// any of them.
+    /// `RAYZOR_MACRO_THREADS` (default: the cores the process may use, at most 4),
+    /// `RAYZOR_MACRO_PARALLEL_MIN` (32) and `RAYZOR_MACRO_PARALLEL_WORTH_US` (5000).
+    /// The output does not depend on any of them.
     fn default() -> Self {
         let read = |name: &str, default: usize| {
             std::env::var(name)
@@ -108,7 +116,13 @@ impl Default for Policy {
                 .unwrap_or(default)
         };
         Self {
-            threads: read("RAYZOR_MACRO_THREADS", 1).max(1),
+            threads: read(
+                "RAYZOR_MACRO_THREADS",
+                default_threads(
+                    std::thread::available_parallelism().map_or(1, |cores| cores.get()),
+                ),
+            )
+            .max(1),
             minimum: read("RAYZOR_MACRO_PARALLEL_MIN", 32),
             worth: Duration::from_micros(read("RAYZOR_MACRO_PARALLEL_WORTH_US", 5000) as u64),
         }
@@ -223,5 +237,15 @@ impl Drop for Speculation {
         ABORTED.set(false);
         FOREIGN.with_borrow_mut(FxHashSet::clear);
         super::transaction::clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_threads;
+
+    #[test]
+    fn the_default_threads_follow_the_cores_up_to_four() {
+        assert_eq!([0, 1, 2, 3, 4, 12].map(default_threads), [1, 1, 2, 3, 4, 4]);
     }
 }
