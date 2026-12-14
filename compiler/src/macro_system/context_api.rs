@@ -596,7 +596,11 @@ impl MacroContext {
                                 _ => None,
                             })
                             .collect();
-                        if let Some(args) = args {
+                        // A class, enum or abstract handle without arguments is the type
+                        // itself, instantiated or not; a typedef is rebuilt as given.
+                        if let Some(args) =
+                            args.filter(|args| &**variant == "TType" || !args.is_empty())
+                        {
                             let t = self.typer.as_mut()?;
                             // A handle that is no declaration (`Array`, `Null`, a
                             // basic type) stands for the type itself.
