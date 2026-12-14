@@ -2686,6 +2686,12 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             .unwrap_or(builtin.unwrap_or(""));
         let mut parts: Vec<&str> = qualified.split('.').collect();
         let name = parts.pop().unwrap_or("");
+        // A type private to its module lives in `pack._Module`.
+        let private = parts.last().is_some_and(|segment| {
+            segment
+                .strip_prefix('_')
+                .is_some_and(|module| module.starts_with(|c: char| c.is_ascii_uppercase()))
+        });
         let mut view = ObjectFields::from([
             ("name".to_string(), string(name)),
             (
@@ -2697,6 +2703,7 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                 "isInterface".to_string(),
                 V::Bool(matches!(kind, TypeKind::Interface { .. })),
             ),
+            ("isPrivate".to_string(), V::Bool(private)),
         ]);
         if let Some((pack, module)) = self.lowering.static_sig_index.as_ref().and_then(|index| {
             index.borrow_mut().declaration_module(qualified, &|name| {
