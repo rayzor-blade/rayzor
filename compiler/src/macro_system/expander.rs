@@ -739,7 +739,13 @@ impl MacroExpander {
                         || macro_name.clone(),
                         |path| tail.map_or_else(|| path.clone(), |tail| format!("{path}.{tail}")),
                     );
-                    if self.registry.is_macro(&macro_name) {
+                    // An instance macro is expanded where its receiver is typed.
+                    if self.registry.is_macro(&macro_name)
+                        && !self
+                            .registry
+                            .find_macro_by_name(&macro_name)
+                            .is_some_and(|definition| definition.takes_receiver())
+                    {
                         let class = self
                             .registry
                             .find_macro_by_name(&macro_name)
@@ -1424,7 +1430,7 @@ impl MacroExpander {
         let required_params = macro_def
             .params
             .iter()
-            .filter(|p| !p.optional && !p.rest)
+            .filter(|p| !p.optional && !p.rest && p.default_value.is_none())
             .count();
         if arg_values.len() < required_params {
             self.registry.exit_expansion(name);
@@ -1472,8 +1478,8 @@ impl MacroExpander {
                 MacroValue::array(arg_values.get(i..).unwrap_or_default().to_vec())
             } else if let Some(val) = arg_values.get(i) {
                 macro_def.bind_argument(i, val.clone())
-            } else if param.optional {
-                MacroValue::Null
+            } else if let Some(default) = &param.default_value {
+                interp.eval_expr(default).unwrap_or(MacroValue::Null)
             } else {
                 MacroValue::Null
             };

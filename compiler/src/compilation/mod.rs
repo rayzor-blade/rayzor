@@ -1744,6 +1744,65 @@ class M {
         test.expect("test thread").join().expect("test body");
     }
 
+    #[test]
+    fn a_bodiless_instance_macro_expands_in_the_editor_too() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir().join(format!("rayzor-bodiless-editor-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("q")).unwrap();
+            std::fs::write(
+                root.join("q/P.hx"),
+                "package q;
+class P {
+  public var pos:Int = 0;
+  public function new() {}
+  public macro function bump(ethis, n:Int, twice:Bool = false);
+  public function run():Int {
+    bump(2);
+    this.bump(3, true);
+    return pos;
+  }
+}",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("q/P.macro.hx"),
+                "package q;
+import haxe.macro.Expr;
+class P {
+  static function bump(ethis:Expr, n:Int, twice:Bool = false):Expr {
+    return macro $ethis.pos += $v{twice ? n * 2 : n};
+  }
+}",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new_editor_preview(CompilationConfig {
+                import_declarations: true,
+                lazy_import_builds: true,
+                ..Default::default()
+            });
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            let main = main.to_str().unwrap();
+            unit.set_editor_entry(main);
+            unit.add_file(
+                "class Main { static function main() { var p = new q.P(); var a:Int = p.run(); p.bump(10); var b:Int = p.pos; } }",
+                main,
+            )
+            .expect("source");
+            unit.lower_to_tast().expect("the program lowers");
+            let diagnostics = unit.check_typed_file(main);
+            let messages = diagnostics
+                .diagnostics
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>();
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(!diagnostics.has_errors(), "{messages:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
     /// Compiles `Main` against a build macro whose output alone names
     /// `lib.Made`, with the given source for it. Returns the macro's run count.
     fn build_macro_naming_a_module(made: &'static str, tag: &str) -> usize {

@@ -102,6 +102,15 @@ pub struct MacroDefinition {
 }
 
 impl MacroDefinition {
+    /// An instance macro: its first parameter, `ethis`, takes the receiver.
+    pub fn takes_receiver(&self) -> bool {
+        !self.is_static
+            && self
+                .params
+                .first()
+                .is_some_and(|param| param.name == "ethis")
+    }
+
     /// Argument `i` as its parameter receives it: the expression itself, or
     /// its constant value when the parameter is declared with a non-`Expr`
     /// type.
@@ -405,6 +414,67 @@ impl MacroRegistry {
             self.macros.insert(qualified_name, definition);
         }
 
+        Ok(())
+    }
+
+    /// The `macro function`s of the classes of `file` that declare no body.
+    /// The body is the static function of that name in the macro-context view
+    /// of the class, which `classes` holds.
+    pub(crate) fn register_bodiless_macros(
+        &mut self,
+        file: &HaxeFile,
+        classes: &super::class_registry::ClassRegistry,
+    ) -> Result<(), MacroError> {
+        let package_prefix = file
+            .package
+            .as_ref()
+            .map(|package| package.path.join("."))
+            .unwrap_or_default();
+        for declaration in &file.declarations {
+            let TypeDeclaration::Class(class) = declaration else {
+                continue;
+            };
+            let class_qualified = if package_prefix.is_empty() {
+                class.name.clone()
+            } else {
+                format!("{package_prefix}.{}", class.name)
+            };
+            for field in &class.fields {
+                let ClassFieldKind::Function(declared) = &field.kind else {
+                    continue;
+                };
+                if !field.modifiers.contains(&Modifier::Macro)
+                    || declared.body.is_some()
+                    || self
+                        .macros
+                        .contains_key(&format!("{class_qualified}.{}", declared.name))
+                {
+                    continue;
+                }
+                let (Some(implementation), Some(view)) = (
+                    classes.find_static_method(&class_qualified, &declared.name),
+                    classes.find_executable_class(&class_qualified),
+                ) else {
+                    continue;
+                };
+                let mut function = declared.clone();
+                function.params = implementation.params.clone();
+                function.body = Some(Arc::clone(&implementation.body));
+                let defined = ClassField {
+                    meta: field.meta.clone(),
+                    access: field.access.clone(),
+                    modifiers: field.modifiers.clone(),
+                    kind: ClassFieldKind::Function(function),
+                    span: field.span,
+                };
+                self.register_macro_field(
+                    &defined,
+                    &class_qualified,
+                    &view.source_file,
+                    &view.imports,
+                )?;
+            }
+        }
         Ok(())
     }
 

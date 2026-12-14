@@ -833,6 +833,40 @@ impl AstLowering<'_> {
         use crate::tast::{SymbolKind, TypedExpressionKind};
         use parser::ExprKind;
 
+        // A bare call of an instance macro of the class is `this.name(..)`.
+        if let ExprKind::Ident(name) = &callee.kind {
+            let interned = self.context.intern_string(name);
+            if !self.context.class_context_stack.is_empty()
+                && self
+                    .deferred_macro_registry
+                    .as_ref()
+                    .is_some_and(|registry| {
+                        registry.all_macros().any(|definition| {
+                            definition.name == *name && definition.takes_receiver()
+                        })
+                    })
+                // Only a local or a parameter shadows the macro.
+                && self
+                    .resolve_symbol_in_scope_hierarchy(interned)
+                    .and_then(|symbol| self.context.symbol_table.get_symbol(symbol))
+                    .is_none_or(|symbol| {
+                        !matches!(symbol.kind, SymbolKind::Variable | SymbolKind::Parameter)
+                    })
+            {
+                let member = parser::Expr {
+                    kind: ExprKind::Field {
+                        expr: Box::new(parser::Expr {
+                            kind: ExprKind::This,
+                            span: callee.span,
+                        }),
+                        field: name.clone(),
+                        is_optional: false,
+                    },
+                    span: callee.span,
+                };
+                return self.lower_receiver_macro_call(call, &member, args);
+            }
+        }
         let ExprKind::Field {
             expr: receiver_ast,
             field,

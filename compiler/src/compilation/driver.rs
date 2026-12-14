@@ -436,6 +436,17 @@ impl CompilationUnit {
                     .filter(|file| declares_macro_functions(file))
                     .filter_map(module_path_of),
             );
+            // A `macro function` without a body is implemented in the macro-context
+            // file of its module.
+            let bodiless_modules: Vec<String> = self
+                .user_files
+                .iter()
+                .chain(self.loaded_import_haxe_files.iter())
+                .chain(std::iter::once(ast_file))
+                .filter(|file| declares_bodiless_macros(file))
+                .filter_map(module_path_of)
+                .collect();
+            build_roots.extend(bodiless_modules.iter().cloned());
             let scope = crate::macro_system::profile::enter("driver: macro module graph");
             for root in &build_roots {
                 if let Err(error) = self.load_initialization_macro_modules(root) {
@@ -452,6 +463,20 @@ impl CompilationUnit {
                 .flat_map(build_macro_module_paths)
                 .filter_map(|path| {
                     let file = self.namespace_resolver.resolve_macro_module_file(&path)?;
+                    let name = file.to_string_lossy().to_string();
+                    let source = self.read_source(&file).ok()?;
+                    let parsed = self.parse_file(&name, &source).ok()?;
+                    Some(match self.macro_context_view(&parsed, None) {
+                        Some(view) => view,
+                        None => Arc::new(parsed),
+                    })
+                })
+                .collect();
+            // What macro code sees of a module that has a variant file is that file.
+            let variant_modules: Vec<Arc<HaxeFile>> = bodiless_modules
+                .iter()
+                .filter_map(|path| {
+                    let file = self.namespace_resolver.resolve_macro_module_file(path)?;
                     let name = file.to_string_lossy().to_string();
                     let source = self.read_source(&file).ok()?;
                     let parsed = self.parse_file(&name, &source).ok()?;
@@ -489,6 +514,7 @@ impl CompilationUnit {
             ));
             class_registry.register_file(ast_file);
             class_registry.register_macro_views(current_view.as_deref());
+            class_registry.register_files(variant_modules.iter().map(|file| &**file));
             // Macros of user files, macro modules and imports are callable
             // too (`import tink.Json` + `tink.Json.parse(...)`). The last
             // declaration of a name wins, and a macro module's wins over a
@@ -505,6 +531,14 @@ impl CompilationUnit {
                 .chain(current_view.as_deref())
             {
                 let _ = macro_registry.scan_and_register(file, &file.filename);
+            }
+            for file in self
+                .user_files
+                .iter()
+                .chain(self.loaded_import_haxe_files.iter())
+                .chain(std::iter::once(ast_file))
+            {
+                let _ = macro_registry.register_bodiless_macros(file, &class_registry);
             }
             drop(scope);
             // One file reached by two spellings (entry and import) is one key.
@@ -2433,6 +2467,18 @@ fn declares_macro_functions(file: &HaxeFile) -> bool {
                 .iter()
                 .any(|field| field.modifiers.contains(&parser::Modifier::Macro))
         })
+}
+
+/// Whether a class of `file` declares a `macro function` with no body.
+fn declares_bodiless_macros(file: &HaxeFile) -> bool {
+    file.declarations.iter().any(|decl| {
+        matches!(decl, parser::TypeDeclaration::Class(class)
+        if class.fields.iter().any(|field| {
+            field.modifiers.contains(&parser::Modifier::Macro)
+                && matches!(&field.kind, parser::ClassFieldKind::Function(function)
+                    if function.body.is_none())
+        }))
+    })
 }
 
 /// Each file as macro code sees it: its view where it has one.
