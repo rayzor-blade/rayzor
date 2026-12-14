@@ -1507,6 +1507,243 @@ mod tests {
         test.expect("test thread").join().expect("test body");
     }
 
+    #[test]
+    fn a_macro_failing_during_typing_names_the_line_it_failed_on() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir().join(format!("rayzor-macro-line-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("M.hx"),
+                "import haxe.macro.Context;\nimport haxe.macro.Expr;\nclass M {\n  public static macro function f(e:Expr):Expr {\n    var t = Context.typeof(e);\n    var a:Array<Int> = null;\n    return macro $v{a.length};\n  }\n}\n",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "class Main { static function main() { var x = 1; M.f(x); } }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            let result = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            let errors = result.expect_err("the macro error stops the build");
+            assert!(
+                errors.iter().any(|error| error.message.contains("failed during typing")
+                    && error.message.contains("M.hx:7")),
+                "{errors:?}"
+            );
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_macro_sees_the_members_of_an_anonymous_structure_field() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir().join(format!("rayzor-anon-field-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("M.hx"),
+                "import haxe.macro.Context;
+import haxe.macro.Expr;
+import haxe.macro.Type;
+using haxe.macro.TypeTools;
+using haxe.EnumTools;
+class M {
+  public static macro function f():Expr {
+    var out = [];
+    var shape = Context.follow(Context.getType(\"Shape\"));
+    out.push(shape.getName() + shape.getIndex());
+    switch (Context.follow(Context.getType(\"Shape\")).map(function(t) return t)) {
+      case TAnonymous(a): out.push(\"mapped\" + a.get().fields.length);
+      default: out.push(\"other\");
+    }
+    switch (Context.follow(Context.getType(\"Shape\"))) {
+      case TAnonymous(a):
+        for (f in a.get().fields) {
+          var kind = switch (f.kind) { case FVar(_, _): \"var\"; case FMethod(_): \"method\"; };
+          out.push(f.name + \":\" + f.isPublic + \":\" + kind + \":\" + f.params.length + \":\" + f.meta.has(\":optional\"));
+        }
+      default:
+    }
+    Context.error(out.join(\",\"), Context.currentPos());
+    return macro 0;
+  }
+}
+",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "typedef Shape = { id:Int, ?label:String }\nclass Main { static function main() { M.f(); } }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            let result = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            let errors = result.expect_err("the macro reports what it saw");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("TAnonymous5,mapped2,id:true:var:0:false,label:true:var:0:true")),
+                "{errors:?}"
+            );
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_macro_sees_the_casts_of_an_abstract() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir().join(format!("rayzor-abstract-casts-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("M.hx"),
+                "import haxe.macro.Context;
+import haxe.macro.Expr;
+import haxe.macro.Type;
+class M {
+  public static macro function f():Expr {
+    var out = \"\";
+    switch (Context.follow(Context.getType(\"Meters\"))) {
+      case TAbstract(a, _):
+        var abs = a.get();
+        out = abs.from.length + \":\" + abs.to.length + \":\" + (abs.from[0].field == null);
+      default:
+    }
+    switch (Context.follow(Context.getType(\"Int\"))) {
+      case TAbstract(a, _): out += \":\" + a.get().from.length;
+      default:
+    }
+    Context.error(out, Context.currentPos());
+    return macro 0;
+  }
+}
+",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "abstract Meters(Int) from Int to Int {}\nclass Main { static function main() { M.f(); } }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            let result = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            let errors = result.expect_err("the macro reports what it saw");
+            assert!(
+                errors.iter().any(|error| error.message.contains("1:1:true:0")),
+                "{errors:?}"
+            );
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_class_reference_names_the_declaration_and_keeps_its_arguments() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root =
+                std::env::temp_dir().join(format!("rayzor-class-ref-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("pack")).unwrap();
+            std::fs::write(
+                root.join("pack/Box.hx"),
+                "package pack; class Box<T> { public function new() {} }",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("M.hx"),
+                "import haxe.macro.Context;
+import haxe.macro.Expr;
+import haxe.macro.Type;
+using haxe.macro.TypeTools;
+class M {
+  public static macro function f():Expr {
+    var out = \"\";
+    switch (Context.typeof(macro (null : pack.Box<Int>))) {
+      case TInst(c, params):
+        out = c.toString() + \":\" + params.length + \":\" + TypeTools.toString(TInst(c, params));
+      default:
+    }
+    Context.error(out, Context.currentPos());
+    return macro 0;
+  }
+}
+",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "class Main { static function main() { M.f(); } }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            let result = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            let errors = result.expect_err("the macro reports what it saw");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("pack.Box:1:pack.Box<Int>")),
+                "{errors:?}"
+            );
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_defined_class_inherits_the_members_of_the_class_it_extends() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir().join(format!("rayzor-defined-extends-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("gen")).unwrap();
+            std::fs::write(
+                root.join("gen/Base.hx"),
+                "package gen; class Base { public function new() {} public function base():Int return 1; }",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("M.hx"),
+                "import haxe.macro.Context;
+import haxe.macro.Expr;
+class M {
+  public static macro function f():Expr {
+    Context.defineModule(\"gen.W\", [macro class W extends gen.Base {
+      public function new() super();
+      public function get():Int return base() + 1;
+    }]);
+    return macro new gen.W().get();
+  }
+}
+",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "class Main { static function main() { var x:Int = M.f(); } }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            let result = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            if let Err(errors) = result {
+                panic!("{errors:?}");
+            }
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
     /// Compiles `Main` against a build macro whose output alone names
     /// `lib.Made`, with the given source for it. Returns the macro's run count.
     fn build_macro_naming_a_module(made: &'static str, tag: &str) -> usize {

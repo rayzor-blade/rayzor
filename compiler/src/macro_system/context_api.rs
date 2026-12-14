@@ -357,6 +357,10 @@ pub struct DefinedType {
     /// module.
     pub field_values: Vec<MacroValue>,
     pub type_params: Vec<parser::TypeParam>,
+    /// The class a `TDClass` extends.
+    pub superclass: Option<parser::Type>,
+    /// The interfaces a `TDClass` implements.
+    pub interfaces: Vec<parser::Type>,
     /// Position where defineType was called
     pub pos: SourceLocation,
 }
@@ -582,7 +586,7 @@ impl MacroContext {
                     Some(MacroValue::Type(id)) => *id,
                     _ => return None,
                 };
-                if &**variant == "TType" {
+                if matches!(&**variant, "TType" | "TInst" | "TEnum" | "TAbstract") {
                     if let Some(MacroValue::Array(items)) = payload.get(1) {
                         let args: Option<Vec<TypeId>> = items
                             .read()
@@ -594,7 +598,9 @@ impl MacroContext {
                             .collect();
                         if let Some(args) = args {
                             let t = self.typer.as_mut()?;
-                            return t.get().instantiate_alias(def, args);
+                            // A handle that is no declaration (`Array`, `Null`, a
+                            // basic type) stands for the type itself.
+                            return t.get().instantiate_alias(def, args).or(Some(def));
                         }
                     }
                 }
@@ -1698,6 +1704,8 @@ impl MacroContext {
                         fields: statics.iter().filter_map(value_to_build_field).collect(),
                         field_values: statics,
                         type_params: Vec::new(),
+                        superclass: None,
+                        interfaces: Vec::new(),
                         pos: location,
                     };
                     self.define_type(module, location)?;
@@ -2350,6 +2358,30 @@ fn value_to_defined_type(
             .collect(),
         _ => Vec::new(),
     };
+    // `TDClass(superClass, interfaces, ..)`.
+    let (superclass, interfaces) = match obj.get("kind") {
+        Some(MacroValue::Enum(_, variant, payload)) if &**variant == "TDClass" => {
+            let as_type = |value: &MacroValue| {
+                super::expr_adt::type_path_of(value, parser::Span::default()).map(
+                    |(path, params)| parser::Type::Path {
+                        path,
+                        params,
+                        span: parser::Span::default(),
+                    },
+                )
+            };
+            (
+                payload.first().and_then(as_type),
+                match payload.get(1) {
+                    Some(MacroValue::Array(types)) => {
+                        types.read().iter().filter_map(as_type).collect()
+                    }
+                    _ => Vec::new(),
+                },
+            )
+        }
+        _ => (None, Vec::new()),
+    };
     Ok(DefinedType {
         pack,
         name,
@@ -2357,6 +2389,8 @@ fn value_to_defined_type(
         fields,
         field_values,
         type_params,
+        superclass,
+        interfaces,
         pos: location,
     })
 }
@@ -2537,6 +2571,8 @@ mod tests {
             fields: Vec::new(),
             field_values: Vec::new(),
             type_params: Vec::new(),
+            superclass: None,
+            interfaces: Vec::new(),
             pos: SourceLocation::unknown(),
         };
         let result = ctx.define_type(td, SourceLocation::unknown());
@@ -2554,6 +2590,8 @@ mod tests {
             fields: Vec::new(),
             field_values: Vec::new(),
             type_params: Vec::new(),
+            superclass: None,
+            interfaces: Vec::new(),
             pos: SourceLocation::unknown(),
         };
         ctx.define_type(td.clone(), SourceLocation::unknown())

@@ -54,11 +54,22 @@ pub struct Chunk {
     pub has_cells: bool,
     /// The syntax the compiler left to the interpreter, and why.
     pub delegated: Vec<(String, String)>,
+    /// For a `CallMethod` at an instruction, the `exprs` index of its receiver's
+    /// syntax, when that is a name or a field path.
+    pub receivers: Vec<(u32, u16)>,
     /// Where each instruction is, for the file the chunk first ran in.
     pub(crate) locations: OnceLock<(Option<String>, Vec<SourceLocation>)>,
 }
 
 impl Chunk {
+    /// The syntax of the receiver of the `CallMethod` at `ip`, if recorded.
+    pub fn receiver_at(&self, ip: u32) -> Option<&Arc<Expr>> {
+        self.receivers
+            .iter()
+            .find(|(at, _)| *at == ip)
+            .map(|(_, expr)| &self.exprs[*expr as usize])
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -76,6 +87,7 @@ impl Chunk {
             local_count: 0,
             has_cells: false,
             delegated: Vec::new(),
+            receivers: Vec::new(),
             locations: OnceLock::new(),
         }
     }

@@ -113,12 +113,33 @@ impl GenericBuildEngine {
         } else {
             interp.eval_expr(call)
         };
-        interp.macro_context.as_mut().unwrap().clear_typer();
         let value = match result {
-            Ok(v) => v,
-            Err(MacroError::Return { value: Some(v) }) => *v,
-            Err(e) => return Err(e),
+            Ok(v) => Ok(v),
+            Err(MacroError::Return { value: Some(v) }) => Ok(*v),
+            Err(e) => Err(e),
         };
+        // A build may return the `Type` it found or defined; the typer that
+        // spells it as a `ComplexType` goes with the evaluation.
+        let value =
+            value.and_then(|value| match &value {
+                super::value::MacroValue::Type(_) => interp
+                    .macro_context
+                    .as_mut()
+                    .unwrap()
+                    .dispatch("toComplexType", &[value], location),
+                super::value::MacroValue::Enum(_, _, payload)
+                    if matches!(payload.first(), Some(super::value::MacroValue::Type(_))) =>
+                {
+                    interp.macro_context.as_mut().unwrap().dispatch(
+                        "toComplexType",
+                        &[value],
+                        location,
+                    )
+                }
+                _ => Ok(value),
+            });
+        interp.macro_context.as_mut().unwrap().clear_typer();
+        let value = value?;
         let type_hint = if matches!(value, super::value::MacroValue::Null) {
             None
         } else {

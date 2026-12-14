@@ -518,8 +518,16 @@ impl MacroVm {
                     };
                     let started = self.started();
                     let site = (std::ptr::from_ref(chunk) as usize, ip as u32);
-                    let (value, updated) =
-                        host.vm_method(&receiver, method, args, site, location!())?;
+                    let on_null = match (&receiver, chunk.receiver_at(ip as u32 - 1)) {
+                        (MacroValue::Null, Some(base)) => {
+                            host.vm_inline_on_null(base, method, args.clone(), location!())?
+                        }
+                        _ => None,
+                    };
+                    let (value, updated) = match on_null {
+                        Some(value) => (value, None),
+                        None => host.vm_method(&receiver, method, args, site, location!())?,
+                    };
                     self.note(started, || format!("method.{method}"));
                     if let Some(updated) = updated {
                         if place == WRITE_BACK {

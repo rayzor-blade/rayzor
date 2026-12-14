@@ -634,6 +634,12 @@ impl MacroInterpreter {
         {
             return Ok(value);
         }
+        if let MacroValue::Class(name) = base_val
+            && field == "new"
+            && let Some(constructor) = self.constructor_function(name)
+        {
+            return Ok(constructor);
+        }
         if let MacroValue::Object(object) = base_val {
             // One lock gives the class the object is an instance of and the field.
             let (owner, value) = object.with(|fields| {
@@ -671,6 +677,44 @@ impl MacroInterpreter {
             }
         }
         self.field_access(base_val, field, location)
+    }
+
+    /// `Class.new` as a function: it takes the constructor's parameters and
+    /// constructs the class.
+    fn constructor_function(&self, class: &str) -> Option<MacroValue> {
+        let registry = self.class_registry.as_ref()?;
+        let info = registry.find_executable_class(class)?;
+        let params = info
+            .constructor
+            .as_ref()
+            .map(|constructor| constructor.params.as_slice())
+            .unwrap_or_default();
+        let span = Span::default();
+        let at = |kind| Expr { kind, span };
+        let mut parts: Vec<String> = info.qualified_name.split('.').map(str::to_string).collect();
+        let name = parts.pop()?;
+        let body = at(ExprKind::New {
+            type_path: parser::TypePath {
+                package: parts,
+                name,
+                sub: None,
+            },
+            params: Vec::new(),
+            args: params
+                .iter()
+                .map(|param| at(ExprKind::Ident(param.name.clone())))
+                .collect(),
+        });
+        Some(MacroValue::Function(Arc::new(MacroFunction {
+            name: format!("{}.new", info.qualified_name),
+            params: params.iter().map(MacroParam::from_function_param).collect(),
+            body: Arc::new(body),
+            captures: Default::default(),
+            context: Some(self.function_context()),
+            return_type: None,
+            static_target: None,
+            owner: super::parallel::owner(),
+        })))
     }
 
     /// Where `span` is, in the file being run.
@@ -1556,17 +1600,20 @@ impl MacroInterpreter {
             }
 
             // --- Macro expression ---
-            ExprKind::MacroType(ty) => ReificationEngine::reify_type(ty, &self.env),
+            ExprKind::MacroType(ty) => ReificationEngine::reify_type(ty, &self.env)
+                .map_err(|error| error.located_at(location)),
             ExprKind::Macro(inner) if matches!(inner.kind, ExprKind::TypeDecl(_)) => {
                 let ExprKind::TypeDecl(decl) = &inner.kind else {
                     unreachable!()
                 };
                 self.type_definition_value(decl)
+                    .map_err(|error| error.located_at(location))
             }
             ExprKind::Macro(inner) => {
                 // macro expr — reify the expression, resolving dollar-idents from the environment
                 // e.g., `macro trace($e{msg})` resolves $e{msg} using the current env
                 self.reify_expression((**inner).clone())
+                    .map_err(|error| error.located_at(location))
             }
 
             // --- Reification block ---
@@ -1880,6 +1927,29 @@ impl MacroInterpreter {
         }
     }
 
+    /// `super.method(args)`: the parent of the running class declares `method`.
+    fn call_super_method(
+        &mut self,
+        method: &str,
+        args: Vec<MacroValue>,
+        location: SourceLocation,
+    ) -> Result<MacroValue, MacroError> {
+        let registry = self.class_registry.clone();
+        let declared = registry.as_ref().and_then(|registry| {
+            let owner = self.macro_class_stack.last()?;
+            let parent = registry.parent_class(registry.find_executable_class(owner)?)?;
+            registry.find_instance_method(&parent.qualified_name, method)
+        });
+        let Some(declared) = declared else {
+            return Err(MacroError::TypeError {
+                message: format!("super.{method}() without a parent method"),
+                location,
+            });
+        };
+        let this = self.env.get("this");
+        self.invoke_method(declared, args, this, location)
+    }
+
     /// Evaluate a function call
     fn eval_call(
         &mut self,
@@ -1981,6 +2051,13 @@ impl MacroInterpreter {
                         location,
                     })?;
                 return self.run_parent_constructor(&parent, arg_vals, location);
+            }
+
+            // `super.method(...)` runs the parent class's method on `this`.
+            ExprKind::Field {
+                expr: base, field, ..
+            } if matches!(base.kind, ExprKind::Super) => {
+                return self.call_super_method(field, arg_vals, location);
             }
 
             ExprKind::Ident(name) => {
@@ -2193,6 +2270,12 @@ impl MacroInterpreter {
             parser::TypeDeclaration::Typedef(t) => (t.name.clone(), Vec::new()),
             _ => (String::new(), Vec::new()),
         };
+        let declared_at = match decl {
+            parser::TypeDeclaration::Class(c) => c.span,
+            parser::TypeDeclaration::Interface(i) => i.span,
+            _ => parser::Span::default(),
+        };
+        let name = ReificationEngine::process_name(&name, &self.env, declared_at)?;
         let string = |v: &str| MacroValue::String(Arc::from(v));
         let mut values = Vec::with_capacity(fields.len());
         for field in &fields {
@@ -2467,6 +2550,8 @@ impl MacroInterpreter {
     ) -> Result<MacroValue, MacroError> {
         match &func {
             MacroValue::Function(macro_func) => self.call_function(macro_func, args, location),
+            // A `@:callable` abstract calls what it wraps.
+            MacroValue::Abstract(_, inner) => self.call_value((**inner).clone(), args, location),
             _ => Err(MacroError::TypeError {
                 message: format!("cannot call {}", func.type_name()),
                 location,
@@ -3003,6 +3088,7 @@ impl MacroInterpreter {
         if super::budget::exhausted() {
             return Err(MacroError::TimeBudgetExceeded { location });
         }
+        let args = self.align_optional_arguments(&method.params, args);
         let _profile = super::profile::enter(&method.name);
         self.call_depth += 1;
         if self.call_depth > self.max_call_depth {
@@ -3987,6 +4073,13 @@ impl MacroInterpreter {
                 registry
                     .enum_constructor(Some(&owner), name)
                     .or_else(|| registry.enum_constructor_in_module(&owner, name))
+                    // The enums a module's typedefs name come in with its types,
+                    // through however many typedefs lie between.
+                    .or_else(|| {
+                        registry.using_members(&owner)?.iter().find_map(|member| {
+                            registry.enum_constructor(Some(&self.resolve_class_name(member)), name)
+                        })
+                    })
             })
             .collect();
         if candidates.len() == 1 {
@@ -4829,35 +4922,43 @@ impl MacroInterpreter {
                 // typed Type ("Null<Int>", "String"). Answerable only while
                 // the live typer is installed; its absence surfaces as the
                 // deferral signal, same as Context.typeof.
-                "toString" => match args.first().map(|a| match a {
-                    // `TInst(c, tl)` rebuilt around a class handle.
-                    MacroValue::Enum(_, variant, payload)
-                        if matches!(&**variant, "TInst" | "TAbstract" | "TType" | "TEnum") =>
-                    {
-                        match payload.first() {
-                            Some(t @ MacroValue::Type(_)) => t,
-                            _ => a,
+                "toString" => {
+                    // `TInst(c, tl)` rebuilt around a class handle takes its arguments from `tl`.
+                    let rebuilt = match args.first() {
+                        Some(a @ MacroValue::Enum(_, variant, _))
+                            if matches!(&**variant, "TInst" | "TAbstract" | "TType" | "TEnum") =>
+                        {
+                            self.ctx_mut()
+                                .and_then(|ctx| ctx.coerce_type_value(a))
+                                .map(MacroValue::Type)
                         }
-                    }
-                    other => other,
-                }) {
-                    Some(MacroValue::Type(id)) => {
-                        let rendered = self.ctx_mut().and_then(|ctx| ctx.format_type(*id, false));
-                        match rendered {
-                            Some(text) => Ok(Some(MacroValue::String(Arc::from(text.as_str())))),
-                            None => Err(MacroError::NeedsTyper { location }),
+                        _ => None,
+                    };
+                    let subject = rebuilt.or_else(|| args.first().cloned());
+                    match subject.as_ref() {
+                        Some(MacroValue::Type(id)) => {
+                            let rendered =
+                                self.ctx_mut().and_then(|ctx| ctx.format_type(*id, false));
+                            match rendered {
+                                Some(text) => {
+                                    Ok(Some(MacroValue::String(Arc::from(text.as_str()))))
+                                }
+                                None => Err(MacroError::NeedsTyper { location }),
+                            }
                         }
-                    }
-                    // A `TFun` value, as `ClassField.overloads` gives.
-                    Some(t @ MacroValue::Enum(_, variant, _)) if &**variant == "TFun" => {
-                        let rendered = self.fun_type_string(t).map(|(text, _)| text);
-                        match rendered {
-                            Some(text) => Ok(Some(MacroValue::String(Arc::from(text.as_str())))),
-                            None => Err(MacroError::NeedsTyper { location }),
+                        // A `TFun` value, as `ClassField.overloads` gives.
+                        Some(t @ MacroValue::Enum(_, variant, _)) if &**variant == "TFun" => {
+                            let rendered = self.fun_type_string(t).map(|(text, _)| text);
+                            match rendered {
+                                Some(text) => {
+                                    Ok(Some(MacroValue::String(Arc::from(text.as_str()))))
+                                }
+                                None => Err(MacroError::NeedsTyper { location }),
+                            }
                         }
+                        _ => Ok(Some(MacroValue::Null)),
                     }
-                    _ => Ok(Some(MacroValue::Null)),
-                },
+                }
                 _ => Ok(None),
             },
             "haxe.macro.ComplexTypeTools" | "ComplexTypeTools" => match method {
@@ -5242,6 +5343,11 @@ impl MacroInterpreter {
         location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         self.updated_this = None;
+        if matches!(receiver, MacroValue::Null)
+            && let Some(value) = self.call_inline_on_null(place, method, args.clone(), location)?
+        {
+            return Ok(value);
+        }
         let result = self.method_call(receiver, method, args, location)?;
         if let Some(updated) = self.updated_this.take()
             && matches!(receiver, MacroValue::Abstract(..))
@@ -5253,6 +5359,154 @@ impl MacroInterpreter {
             self.assign_place(place, updated, location)?;
         }
         Ok(result)
+    }
+
+    /// Haxe gives an argument to the next parameter it unifies with, so an
+    /// optional parameter that cannot take the value is skipped and left null.
+    /// Only a basic or array type is judged to reject a value; the value goes
+    /// to the first later optional parameter that does not reject it.
+    fn align_optional_arguments(
+        &self,
+        params: &[MacroParam],
+        args: Vec<MacroValue>,
+    ) -> Vec<MacroValue> {
+        if args.len() >= params.len() {
+            return args;
+        }
+        let skippable =
+            |param: &MacroParam| (param.optional || param.default_value.is_some()) && !param.rest;
+        let rejects = |value: &MacroValue, param: &MacroParam| {
+            !matches!(
+                value,
+                MacroValue::Null | MacroValue::Abstract(..) | MacroValue::Expr(_)
+            ) && param.type_hint.as_ref().is_some_and(|ty| {
+                matches!(ty, parser::Type::Path { path, .. }
+                    if path.package.is_empty()
+                        && matches!(path.name.as_str(), "Array" | "String" | "Int" | "Float" | "Bool"))
+                    && !self.value_matches_type(value.underlying(), ty)
+            })
+        };
+        let mut aligned = Vec::with_capacity(params.len());
+        let mut at = 0;
+        for value in args {
+            while let Some(param) = params.get(at)
+                && skippable(param)
+                && rejects(&value, param)
+                && params[at + 1..]
+                    .iter()
+                    .take_while(|next| skippable(next))
+                    .any(|next| !rejects(&value, next))
+            {
+                aligned.push(MacroValue::Null);
+                at += 1;
+            }
+            aligned.push(value);
+            at += 1;
+        }
+        aligned
+    }
+
+    /// `place.method(args)` where `place` reads null and `method` is an `inline`
+    /// instance method of the class declared for it: the inlined body runs with
+    /// `this` null, as in Haxe.
+    fn call_inline_on_null(
+        &mut self,
+        place: &Expr,
+        method: &str,
+        args: Vec<MacroValue>,
+        location: SourceLocation,
+    ) -> Result<Option<MacroValue>, MacroError> {
+        let Some(registry) = self.class_registry.clone() else {
+            return Ok(None);
+        };
+        let Some(declared) = self.declared_class_of(place, 0) else {
+            return Ok(None);
+        };
+        match registry.find_instance_method(&declared, method) {
+            Some(inline) if inline.is_inline => self
+                .invoke_method(inline, args, Some(MacroValue::Null), location)
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The class a receiver is declared as: `this`, a field of the running
+    /// class, a parameter of one of its methods (when every declaration of that
+    /// name agrees), or a field of such a receiver.
+    fn declared_class_of(&mut self, place: &Expr, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        let registry = self.class_registry.clone()?;
+        let owner = self.macro_class_stack.last().cloned()?;
+        match &place.kind {
+            ExprKind::This => Some(owner.to_string()),
+            ExprKind::Ident(name) => {
+                let class = registry.find_executable_class(&owner)?;
+                // Bytecode keeps its locals out of the environment, so a name
+                // that is no field of the class is a local either way.
+                if self.env.get(name).is_none()
+                    && let Some(hint) = class.field_types.get(name).cloned()
+                {
+                    return self.class_of_hint(&hint, &owner);
+                }
+                let hints: Vec<parser::Type> = class
+                    .instance_methods
+                    .values()
+                    .chain(class.static_methods.values())
+                    .chain(class.constructor.as_ref())
+                    .flat_map(|method| method.params.iter())
+                    .filter(|param| param.name == *name)
+                    .filter_map(|param| param.type_hint.clone())
+                    .collect();
+                let mut classes = hints
+                    .iter()
+                    .map(|hint| self.class_of_hint(hint, &owner))
+                    .collect::<Option<Vec<_>>>()?
+                    .into_iter();
+                let first = classes.next()?;
+                classes.all(|other| other == first).then_some(first)
+            }
+            ExprKind::Field {
+                expr: base, field, ..
+            } => {
+                let base_class = self.declared_class_of(base, depth + 1)?;
+                let hint = registry
+                    .find_executable_class(&base_class)?
+                    .field_types
+                    .get(field)?
+                    .clone();
+                self.class_of_hint(&hint, &base_class)
+            }
+            _ => None,
+        }
+    }
+
+    /// The class a declared type names, read in the scope of class `scope`.
+    fn class_of_hint(&mut self, hint: &parser::Type, scope: &str) -> Option<String> {
+        let parser::Type::Path { path, .. } = hint else {
+            return None;
+        };
+        if !path.package.is_empty() {
+            return Some(format!("{}.{}", path.package.join("."), path.name));
+        }
+        let registry = self.class_registry.clone()?;
+        let class = registry.find_executable_class(scope)?;
+        if path.name == class.name {
+            return Some(scope.to_string());
+        }
+        self.macro_class_stack.push(Arc::from(scope));
+        let previous = std::mem::replace(&mut self.import_map, class.imports.clone());
+        let resolved = self.resolve_class_name(&path.name);
+        self.import_map = previous;
+        self.macro_class_stack.pop();
+        if registry.find_executable_class(&resolved).is_some() {
+            return Some(resolved);
+        }
+        // A class of the same package needs no import.
+        let (package, _) = scope.rsplit_once('.')?;
+        let sibling = format!("{package}.{}", path.name);
+        registry.find_executable_class(&sibling).map(|_| sibling)
     }
 
     /// Call a method on a value
@@ -5296,7 +5550,8 @@ impl MacroInterpreter {
         if !matches!(
             base,
             MacroValue::String(_) | MacroValue::Array(_) | MacroValue::Map(_)
-        ) && !matches!(base,MacroValue::Object(object) if object.read().contains_key(method) || object.read().get("__type__").and_then(MacroValue::as_string).is_some_and(|owner| self.class_registry.as_ref().and_then(|registry|registry.find_instance_method(owner,method)).is_some()))
+        ) && !(matches!(base, MacroValue::Type(_)) && is_type_tools_forward(method))
+            && !matches!(base,MacroValue::Object(object) if object.read().contains_key(method) || object.read().get("__type__").and_then(MacroValue::as_string).is_some_and(|owner| self.class_registry.as_ref().and_then(|registry|registry.find_instance_method(owner,method)).is_some()))
             && let Some(value) = self.try_extension(base, method, &args, location)?
         {
             return Ok(value);
@@ -5394,17 +5649,45 @@ impl MacroInterpreter {
                     |r| r.enrich_typed_view(view.clone(), Some(*id)),
                 ))
             }
-            MacroValue::Type(_)
-                if matches!(
-                    method,
-                    "follow"
-                        | "followWithAbstracts"
-                        | "applyTypeParameters"
-                        | "map"
-                        | "toString"
-                        | "toComplexType"
-                ) =>
-            {
+            // `haxe.macro.Type` is an enum: its value tools read the constructor
+            // view the typer gives the type.
+            MacroValue::Type(id) if enum_value_tool(method).is_some() => {
+                let (variant, payload) = self
+                    .ctx_mut()
+                    .and_then(|ctx| ctx.project_type(*id))
+                    .ok_or(MacroError::NeedsTyper { location })?;
+                match method {
+                    "getName" => Ok(MacroValue::from_str(&variant)),
+                    "getIndex" => Ok(MacroValue::Int(
+                        TYPE_CONSTRUCTORS
+                            .iter()
+                            .position(|name| *name == variant)
+                            .map_or(-1, |index| index as i64),
+                    )),
+                    "getParameters" => Ok(MacroValue::array(payload)),
+                    _ => {
+                        let same = match args.first() {
+                            Some(MacroValue::Type(other)) => {
+                                other == id
+                                    || self
+                                        .ctx_mut()
+                                        .and_then(|ctx| ctx.project_type(*other))
+                                        .is_some_and(|(name, parameters)| {
+                                            name == variant
+                                                && parameters.len() == payload.len()
+                                                && parameters
+                                                    .iter()
+                                                    .zip(&payload)
+                                                    .all(|(a, b)| a.haxe_equals(b))
+                                        })
+                            }
+                            _ => false,
+                        };
+                        Ok(MacroValue::Bool(same))
+                    }
+                }
+            }
+            MacroValue::Type(_) if is_type_tools_forward(method) => {
                 let mut all = vec![base.clone()];
                 all.extend(args);
                 self.try_static_call("haxe.macro.TypeTools", method, &all, location)?
@@ -5463,14 +5746,14 @@ impl MacroInterpreter {
                         location,
                     })
             }
-            _ => {
-                // Check for well-known static classes
-                // The base might be an identifier that represents a class
-                Err(MacroError::TypeError {
+            // Not a method of the value: a `using` extension in scope.
+            _ => match self.try_extension(base, method, &args, location)? {
+                Some(value) => Ok(value),
+                None => Err(MacroError::TypeError {
                     message: format!("cannot call method '{}' on {}", method, base.type_name()),
                     location,
-                })
-            }
+                }),
+            },
         }
     }
 
@@ -6873,6 +7156,11 @@ impl MacroInterpreter {
         }
         match value {
             MacroValue::Array(arr) => Ok(arr.read().as_ref().clone()),
+            // `using StringTools`: a string iterates its character codes.
+            MacroValue::String(text) => Ok((0..self.characters.len(text))
+                .filter_map(|index| self.characters.at(text, index))
+                .map(|character| MacroValue::Int(character as i64))
+                .collect()),
             MacroValue::Map(entries) => Ok(entries
                 .read()
                 .iter()
@@ -7745,6 +8033,32 @@ fn path_ends_with_expr_enum(base: &Expr) -> bool {
 /// The haxe.macro constructors a macro can build with arguments, as
 /// (enum, variant). `expr_adt` turns every ExprDef among them back into
 /// syntax.
+/// The constructors of `haxe.macro.Type`, in declaration order.
+const TYPE_CONSTRUCTORS: [&str; 9] = [
+    "TMono",
+    "TEnum",
+    "TInst",
+    "TType",
+    "TFun",
+    "TAnonymous",
+    "TDynamic",
+    "TLazy",
+    "TAbstract",
+];
+
+/// The `haxe.macro.TypeTools` functions a `Type` receiver forwards to the host.
+fn is_type_tools_forward(method: &str) -> bool {
+    matches!(
+        method,
+        "follow"
+            | "followWithAbstracts"
+            | "applyTypeParameters"
+            | "map"
+            | "toString"
+            | "toComplexType"
+    )
+}
+
 fn expr_enum_ctor(name: &str) -> Option<(&'static str, &'static str)> {
     const EXPR_DEFS: &[&str] = &[
         "EConst",
@@ -8489,6 +8803,23 @@ mod tests {
         for off in ["0", "off", "false"] {
             assert!(!MacroInterpreter::vm_enabled(Some(off)));
         }
+    }
+
+    #[test]
+    fn a_typer_type_matches_the_declared_macro_type() {
+        let interp = MacroInterpreter::new(MacroRegistry::new());
+        let declared = parser::Type::Path {
+            path: parser::TypePath {
+                package: vec!["haxe".into(), "macro".into()],
+                name: "Type".into(),
+                sub: None,
+            },
+            params: Vec::new(),
+            span: Span::default(),
+        };
+        let found = MacroValue::Type(crate::tast::TypeId::from_raw(7));
+        assert!(interp.value_matches_type(&found, &declared));
+        assert!(!interp.value_matches_type(&MacroValue::Int(1), &declared));
     }
 
     fn eval(source: &str) -> Result<MacroValue, MacroError> {

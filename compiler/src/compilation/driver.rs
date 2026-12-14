@@ -362,6 +362,7 @@ impl CompilationUnit {
         // them at their sites. The expander must outlive `lowering` below.
         let mut deferred_macro_calls: Vec<crate::macro_system::expander::DeferredMacroCall> =
             Vec::new();
+        let mut defined_types: Vec<crate::macro_system::context_api::DefinedType> = Vec::new();
         let mut deferred_macro_expander: Option<
             std::cell::RefCell<crate::macro_system::MacroExpander>,
         > = None;
@@ -557,6 +558,7 @@ impl CompilationUnit {
                 }
             }
             deferred_macro_calls = expansion.deferred.clone();
+            defined_types = expansion.defined_types.clone();
             if kept_expander.registry().macro_count() != 0
                 || kept_expander.has_generic_builds()
                 || kept_expander.has_deferred_builds()
@@ -838,6 +840,8 @@ impl CompilationUnit {
                 .iter()
                 .chain(self.loaded_import_haxe_files.iter()),
         );
+
+        lowering.set_defined_types(defined_types);
 
         // Re-expansion of typer-dependent macro calls at their sites.
         if let Some(ref expander_cell) = deferred_macro_expander {

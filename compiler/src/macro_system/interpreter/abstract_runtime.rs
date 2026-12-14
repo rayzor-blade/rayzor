@@ -94,6 +94,7 @@ impl MacroInterpreter {
                                         })
                             })
                     }
+                    "haxe.macro.Type" if matches!(value, MacroValue::Type(_)) => true,
                     _ if path.name == "Expr" => is_expr_value(value),
                     _ => {
                         if let MacroValue::Enum(owner, _, _) = value {
@@ -213,6 +214,16 @@ impl MacroInterpreter {
                         Some(inner) => self.coerce_type(value, inner, location, depth + 1),
                         None => Ok(value),
                     };
+                }
+                // A constructor named bare belongs to the macro enum the context
+                // declares: `TAnonymous` is `ComplexType`'s where a `Type` is not wanted.
+                let declared = path.sub.as_deref().unwrap_or(&path.name);
+                if let MacroValue::Enum(owner, variant, payload) = &value
+                    && let Some(tag) = enum_ctor_tag(variant)
+                    && matches!(declared, "ComplexType" | "FieldType")
+                    && owner.rsplit('.').next() != Some(declared)
+                {
+                    return Ok(build_enum_ctor_value(tag, payload));
                 }
                 if path.package.is_empty()
                     && path.sub.is_none()
@@ -611,10 +622,10 @@ impl MacroInterpreter {
             };
             let previous = std::mem::replace(&mut self.import_map, class.imports.clone());
             let accepts = candidate.params.first().is_some_and(|param| {
-                param
-                    .type_hint
-                    .as_ref()
-                    .is_none_or(|ty| self.value_matches_type(value, ty))
+                param.type_hint.as_ref().is_none_or(|ty| {
+                    self.value_matches_type(value, ty)
+                        || matches!(value, MacroValue::Null) && !names_basic_type(ty)
+                })
             });
             self.import_map = previous;
             if accepts {
@@ -912,4 +923,14 @@ fn path_name(ty: &parser::Type) -> &str {
         parser::Type::Path { path, .. } => &path.name,
         _ => "",
     }
+}
+
+/// Whether `ty` names `Int`, `Float`, `Bool` or `Single`, which `null` is not.
+fn names_basic_type(ty: &parser::Type) -> bool {
+    matches!(
+        ty,
+        parser::Type::Path { path, .. }
+            if path.package.is_empty()
+                && matches!(path.name.as_str(), "Int" | "Float" | "Bool" | "Single")
+    )
 }

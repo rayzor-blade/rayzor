@@ -1812,6 +1812,7 @@ pub struct AstLowering<'a> {
     generic_placeholders: BTreeMap<String, TypeId>,
     generated_declarations: Vec<TypedDeclaration>,
     generated_type_names: std::collections::BTreeSet<String>,
+    pending_defined_types: Vec<crate::macro_system::context_api::DefinedType>,
     macro_probe_depth: usize,
     deferred_expansion_depth: usize,
     macro_probe_write_target: Option<parser::Span>,

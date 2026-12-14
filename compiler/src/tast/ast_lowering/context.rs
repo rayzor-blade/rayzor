@@ -120,6 +120,7 @@ impl<'a> AstLowering<'a> {
             generic_placeholders: BTreeMap::new(),
             generated_declarations: Vec::new(),
             generated_type_names: std::collections::BTreeSet::new(),
+            pending_defined_types: Vec::new(),
             macro_probe_depth: 0,
             deferred_expansion_depth: 0,
             macro_probe_write_target: None,
@@ -151,6 +152,15 @@ impl<'a> AstLowering<'a> {
 
     /// Hand over the expander and the call sites it deferred. Lowering
     /// re-expands each site when it reaches it, with itself as the typer.
+    /// Types a macro defined in a package of their own, declared before the
+    /// file's bodies are lowered.
+    pub fn set_defined_types(
+        &mut self,
+        defined: Vec<crate::macro_system::context_api::DefinedType>,
+    ) {
+        self.pending_defined_types = defined;
+    }
+
     pub fn set_deferred_macros(
         &mut self,
         expander: &'a std::cell::RefCell<crate::macro_system::MacroExpander>,

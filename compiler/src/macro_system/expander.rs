@@ -73,6 +73,9 @@ pub struct ExpansionResult {
     pub deferred: Vec<DeferredMacroCall>,
     /// `onAfterTyping`/`onGenerate` callbacks, run once the compile is typed.
     pub hooks: Vec<(String, MacroValue)>,
+    /// Types a macro defined in a package of their own, which lowering declares
+    /// in that package ahead of the file's bodies.
+    pub defined_types: Vec<super::context_api::DefinedType>,
 }
 
 /// Top-level macro expansion orchestrator.
@@ -363,6 +366,7 @@ impl MacroExpander {
                 expansion_origins: Vec::new(),
                 deferred: Vec::new(),
                 hooks: Vec::new(),
+                defined_types: Vec::new(),
             };
         }
 
@@ -423,8 +427,13 @@ impl MacroExpander {
             ));
         }
 
+        let mut packaged = Vec::new();
         for defined in std::mem::take(&mut self.defined_types) {
-            file.declarations.push(defined_declaration(&defined));
+            if defined.pack.is_empty() {
+                file.declarations.push(defined_declaration(&defined));
+            } else {
+                packaged.push(defined);
+            }
         }
 
         let diagnostics = self.context.take_diagnostics();
@@ -437,6 +446,7 @@ impl MacroExpander {
             expansion_origins,
             deferred: std::mem::take(&mut self.deferred),
             hooks: std::mem::take(&mut self.hooks),
+            defined_types: packaged,
         }
     }
 
@@ -1690,8 +1700,8 @@ pub(crate) fn defined_declaration(
         modifiers: Vec::new(),
         name: defined.name.clone(),
         type_params: defined.type_params.clone(),
-        extends: None,
-        implements: Vec::new(),
+        extends: defined.superclass.clone(),
+        implements: defined.interfaces.clone(),
         fields,
         span: parser::Span::default(),
         is_abstract: false,
@@ -1704,7 +1714,7 @@ pub(crate) fn defined_declaration(
                 modifiers: class.modifiers,
                 name: class.name,
                 type_params: class.type_params,
-                extends: Vec::new(),
+                extends: defined.interfaces.clone(),
                 fields: class.fields,
                 span: class.span,
             })

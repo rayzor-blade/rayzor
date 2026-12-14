@@ -226,6 +226,13 @@ impl<'a> AstLowering<'a> {
             }
         }
 
+        // Types a macro defined in a package of their own, ahead of the bodies that name them.
+        for defined in std::mem::take(&mut self.pending_defined_types) {
+            if let Err(e) = self.lower_generated_type(&defined) {
+                self.context.add_error(e);
+            }
+        }
+
         // Second pass: Process declarations with full type resolution
         for (index, declaration) in file.declarations.iter().enumerate() {
             if lowered_aliases.contains(&index) {

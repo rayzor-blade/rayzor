@@ -1527,6 +1527,11 @@ impl<'s> BytecodeCompiler<'s> {
         {
             return self.refuse("a call the interpreter reads as syntax");
         }
+        if let ExprKind::Field { expr: base, .. } = &callee.kind
+            && matches!(base.kind, ExprKind::Super)
+        {
+            return self.refuse("a call through super");
+        }
         let nargs =
             u8::try_from(args.len()).or_else(|_| self.refuse("a call with many arguments"))?;
         match &callee.kind {
@@ -1641,12 +1646,19 @@ impl<'s> BytecodeCompiler<'s> {
                         ("charCodeAt", 1) => Fast::CharCodeAt,
                         _ => Fast::None,
                     };
-                    self.emit(Insn::CallMethod {
+                    let at = self.emit(Insn::CallMethod {
                         name,
                         nargs,
                         place,
                         fast,
                     });
+                    if matches!(
+                        base.kind,
+                        ExprKind::Ident(_) | ExprKind::This | ExprKind::Field { .. }
+                    ) {
+                        let receiver = self.chunk.expr(base);
+                        self.chunk.receivers.push((at as u32, receiver));
+                    }
                     if let Some((expr, scope)) = write_back {
                         self.emit(Insn::WriteBack { expr, scope });
                     }

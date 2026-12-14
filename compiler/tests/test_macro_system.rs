@@ -1116,6 +1116,8 @@ fn test_context_defined_types() {
         fields: vec![],
         field_values: vec![],
         type_params: vec![],
+        superclass: None,
+        interfaces: vec![],
         pos: unknown_loc(),
     });
 
@@ -1811,6 +1813,409 @@ class Main { static function main() { Builder.make(); } }
         .filter_map(|origin| origin.expanded_text.as_deref())
         .collect();
     assert_eq!(texts, ["\"ababcc\""], "{texts:?}");
+}
+
+#[test]
+fn a_bare_constructor_comes_in_through_the_typedef_of_a_used_module() {
+    let mut classes = class_registry::ClassRegistry::new();
+    for (name, source) in [
+        (
+            "kit/Choice.hx",
+            "package kit; enum Choice<T> { Pick(v:T); Nothing; }",
+        ),
+        ("kit/Api.hx", "package kit; typedef Maybe<T> = kit.Mid<T>;"),
+        ("kit/Mid.hx", "package kit; typedef Mid<T> = kit.Choice<T>;"),
+        (
+            "other/Else.hx",
+            "package other; enum Else { Nothing; Other(v:Int); }",
+        ),
+    ] {
+        classes.register_file(&parser::parse_haxe_file(name, source, false).unwrap());
+    }
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+using kit.Api;
+class Builder {
+    public static macro function make():Expr {
+        var other = other.Else.Other(1);
+        var none = Nothing;
+        return macro $v{Type.enumConstructor(none) + "/" + Type.enumConstructor(Pick(3)) + "/" + Type.enumConstructor(other)};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("\"Nothing/Pick/Other\"")
+    );
+}
+
+#[test]
+fn a_class_constructor_is_a_function_value() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Widget {
+    public var n:Int;
+    public function new(n:Int) this.n = n;
+}
+class Builder {
+    public static macro function make():Expr {
+        var ctor = Widget.new;
+        var made = [1, 2].map(Widget.new);
+        return macro $v{ctor(41).n + made[1].n};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("43")
+    );
+}
+
+#[test]
+fn a_string_iterates_its_character_codes_under_using_string_tools() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+using StringTools;
+class Builder {
+    public static macro function make():Expr {
+        var sum = 0;
+        for (code in "ab") sum += code;
+        return macro $v{sum};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("195")
+    );
+}
+
+#[test]
+fn a_super_call_in_a_switch_arm_survives_the_bytecode_tier() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Base {
+    public function new() {}
+    public function drive(t:Int):Int return t + 100;
+}
+class Derived extends Base {
+    override public function drive(t:Int):Int
+        return switch t {
+            case 1: 11;
+            default: super.drive(t);
+        }
+}
+class Builder {
+    public static macro function make():Expr {
+        var d = new Derived();
+        var total = 0;
+        for (i in 0...6) total += d.drive(i);
+        return macro $v{total};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("525")
+    );
+}
+
+#[test]
+fn a_spliced_declaration_of_several_locals_declares_them_in_the_enclosing_block() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function make():Expr {
+        var vars:Array<Var> = [{ name: "first", expr: macro 40, type: null }, { name: "second", expr: macro 2, type: null }];
+        var declaration:Expr = { expr: EVars(vars), pos: haxe.macro.Context.currentPos() };
+        var body = macro {
+            $declaration;
+            first + second;
+        };
+        var shape = switch body.expr {
+            case EBlock(items): switch items[0].expr { case EVars(vars): "flat" + vars.length; case EBlock(_): "nested"; default: "other"; }
+            default: "none";
+        };
+        return macro $v{shape};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("\"flat2\"")
+    );
+}
+
+#[test]
+fn a_bare_constructor_takes_the_enum_the_return_type_declares() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+import haxe.macro.Type;
+class Builder {
+    static function wrap(fields:Array<Field>):ComplexType return TAnonymous(fields);
+    public static macro function make():Expr {
+        var ct = wrap([]);
+        var enumName = std.Type.getEnumName(std.Type.getEnum(ct));
+        return macro $v{enumName.indexOf("ComplexType") >= 0};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("true")
+    );
+}
+
+#[test]
+fn a_dunder_call_in_a_macro_quote_is_a_call() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function make():Expr {
+        var quoted = macro __missing__("x");
+        var shape = switch quoted.expr { case ECall(_, args): "call" + args.length; default: "other"; };
+        return macro $v{shape};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("\"call1\"")
+    );
+}
+
+#[test]
+fn a_nameless_class_reification_is_a_type_definition() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Builder {
+    public static macro function make():Expr {
+        var ct:ComplexType = TPath({pack: [], name: "Int"});
+        var def = macro class {
+            public var n:Int;
+            public function f(v:$ct):Int { return 1; }
+        };
+        var name = "Spliced";
+        var named = macro class $name { public function g() {} };
+        return macro $v{def.fields.length + ":" + named.name};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("\"2:Spliced\"")
+    );
+}
+
+#[test]
+fn a_value_skips_the_optional_parameters_it_does_not_fit() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Util {
+    public static function build(e:Int, ?args:Array<Int>, ?ret:String, ?flag:Bool = true):String
+        return (args == null ? "none" : "list") + "/" + ret + "/" + flag;
+    public static function typed(e:Int, ?args:Array<Int>, ?ret:ComplexType):String
+        return (args == null ? "none" : "list") + "/" + (ret == null ? "null" : "type");
+}
+class Builder {
+    public static macro function make():Expr {
+        var ct:ComplexType = TPath({pack: [], name: "Int"});
+        return macro $v{Util.build(1, "x") + "," + Util.build(1, [2], "y", false) + "," + Util.typed(1, ct)};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("\"none/x/true,list/y/false,none/type\"")
+    );
+}
+
+#[test]
+fn an_inline_method_runs_on_a_null_receiver() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Node {
+    public var next:Node;
+    public var depth:Int;
+    public function new(next:Node, depth:Int) {
+        this.next = next;
+        this.depth = depth;
+    }
+    extern public inline function height():Int return this == null ? 0 : depth;
+    public function sum():Int return next.height() + height();
+    public function over(other:Node):Int return other.height() + other.next.height();
+    public function under(p:Node):Int return p.height() + 1;
+}
+class Builder {
+    static function probe(n:Node):Int return n.height();
+    public static macro function make():Expr {
+        var node = new Node(null, 5);
+        var total = node.over(new Node(null, 7));
+        for (i in 0...5) total += node.sum() + node.under(null) + probe(null);
+        return macro $v{total};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("37")
+    );
+}
+
+#[test]
+fn a_callable_abstract_calls_the_function_it_wraps() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+@:callable
+abstract Step(Int->Int) {
+    public inline function new(f:Int->Int) this = f;
+}
+class Builder {
+    public static macro function make():Expr {
+        var step = new Step(function(x) return x + 1);
+        return macro $v{step(41)};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("42")
+    );
+}
+
+#[test]
+fn super_calls_run_the_parent_method_on_this() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+class Base {
+    public function new() {}
+    public function label(x:Int):String return "base" + x;
+}
+class Derived extends Base {
+    override public function label(x:Int):String return "derived/" + super.label(x + 1);
+}
+class Builder {
+    public static macro function make():Expr {
+        return macro $v{new Derived().label(1)};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("\"derived/base2\"")
+    );
+}
+
+#[test]
+fn a_using_extension_takes_a_null_receiver() {
+    let file = parse(
+        r#"
+import haxe.macro.Expr;
+using Names;
+class Names {
+    static public function orDefault(s:String):String return s == null ? "none" : s;
+    static public function plusOne(n:Int):Int return n + 1;
+}
+class Builder {
+    public static macro function make():Expr {
+        var missing:String = null;
+        return macro $v{missing.orDefault() + "/" + "set".orDefault()};
+    }
+}
+class Main { static function main() Builder.make(); }
+"#,
+    );
+    let mut classes = class_registry::ClassRegistry::new();
+    classes.register_file(&file);
+    let result = MacroExpander::with_class_registry(classes).expand_file(file);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.expansion_origins[0].expanded_text.as_deref(),
+        Some("\"none/set\"")
+    );
 }
 
 #[test]

@@ -23,6 +23,22 @@ use std::sync::Arc;
 /// The reification engine processes macro blocks and dollar identifiers.
 pub struct ReificationEngine;
 
+/// Whether `elements` are the declarations of one `var a, b` statement.
+fn declares_a_group(elements: &[parser::BlockElement]) -> bool {
+    let declaration = |element: &parser::BlockElement| match element {
+        parser::BlockElement::Expr(Expr {
+            kind: ExprKind::Var { attrs, .. } | ExprKind::Final { attrs, .. },
+            ..
+        }) => Some(attrs.grouped),
+        _ => None,
+    };
+    elements.len() > 1
+        && declaration(&elements[0]) == Some(false)
+        && elements[1..]
+            .iter()
+            .all(|element| declaration(element) == Some(true))
+}
+
 impl ReificationEngine {
     pub(crate) fn reify_type(
         ty: &parser::Type,
@@ -219,7 +235,20 @@ impl ReificationEngine {
                     match elem {
                         parser::BlockElement::Expr(e) => {
                             let processed = Self::process_expr(e, env)?;
-                            new_elements.push(parser::BlockElement::Expr(processed));
+                            match processed.kind {
+                                // A spliced declaration of several locals declares them
+                                // in this block, not in a block of its own.
+                                ExprKind::Block(declarations)
+                                    if matches!(e.kind, ExprKind::DollarIdent { .. })
+                                        && declares_a_group(&declarations) =>
+                                {
+                                    new_elements.extend(declarations);
+                                }
+                                kind => new_elements.push(parser::BlockElement::Expr(Expr {
+                                    kind,
+                                    span: processed.span,
+                                })),
+                            }
                         }
                         other => new_elements.push(other.clone()),
                     }

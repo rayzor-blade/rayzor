@@ -54,10 +54,15 @@ impl AstLowering<'_> {
                     location,
                 }
             }
-            error => super::LoweringError::SemanticError {
-                message: format!("macro '{name}' failed during typing: {error}"),
-                location,
-            },
+            error => {
+                let at = crate::macro_system::context_api::named_position_string(&error.location())
+                    .map(|position| format!(" at {position}"))
+                    .unwrap_or_default();
+                super::LoweringError::SemanticError {
+                    message: format!("macro '{name}' failed during typing: {error}{at}"),
+                    location,
+                }
+            }
         }
     }
     /// Macro type queries retain declared aliases and abstracts before storage lowering.
@@ -663,7 +668,7 @@ impl AstLowering<'_> {
         Ok(Some(result.type_hint))
     }
 
-    fn lower_generated_type(
+    pub(crate) fn lower_generated_type(
         &mut self,
         defined: &crate::macro_system::context_api::DefinedType,
     ) -> super::LoweringResult<()> {
@@ -1631,6 +1636,29 @@ impl DeferredMacroTyper<'_, '_> {
 }
 
 impl DeferredMacroTyper<'_, '_> {
+    /// The type of the declaration `kind` is an instance of, with no type arguments.
+    fn declaration_handle(&mut self, id: TypeId, kind: &crate::tast::core::TypeKind) -> TypeId {
+        use crate::tast::core::TypeKind;
+        let mut bare = kind.clone();
+        match &mut bare {
+            TypeKind::Class { type_args, .. }
+            | TypeKind::Interface { type_args, .. }
+            | TypeKind::Enum { type_args, .. }
+            | TypeKind::Abstract { type_args, .. }
+            | TypeKind::TypeAlias { type_args, .. }
+                if !type_args.is_empty() =>
+            {
+                type_args.clear();
+            }
+            _ => return id,
+        }
+        self.lowering
+            .context
+            .type_table
+            .borrow_mut()
+            .create_type(bare)
+    }
+
     /// `expr` with its macro calls expanded, or None when it has none or the
     /// expander is unavailable.
     fn expand_probe_macros(&mut self, expr: &parser::Expr) -> Option<parser::Expr> {
@@ -2457,10 +2485,13 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
         // abstracts haxe models them as.
         let args_of =
             |args: &[TypeId]| V::array(args.iter().map(|&a| V::Type(a)).collect::<Vec<_>>());
+        // `Ref<ClassType>` names the declaration, so its handle carries no arguments.
+        let handle = self.declaration_handle(id, &kind);
         Some(match kind {
-            TypeKind::TypeAlias { type_args, .. } => {
-                ("TType".to_string(), vec![V::Type(id), args_of(&type_args)])
-            }
+            TypeKind::TypeAlias { type_args, .. } => (
+                "TType".to_string(),
+                vec![V::Type(handle), args_of(&type_args)],
+            ),
             TypeKind::Class {
                 symbol_id,
                 type_args,
@@ -2485,14 +2516,15 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                     Some(crate::tast::symbols::SymbolKind::Enum) => "TEnum",
                     _ => "TInst",
                 };
-                (ctor.to_string(), vec![V::Type(id), args_of(&type_args)])
+                (ctor.to_string(), vec![V::Type(handle), args_of(&type_args)])
             }
-            TypeKind::Enum { type_args, .. } => {
-                ("TEnum".to_string(), vec![V::Type(id), args_of(&type_args)])
-            }
+            TypeKind::Enum { type_args, .. } => (
+                "TEnum".to_string(),
+                vec![V::Type(handle), args_of(&type_args)],
+            ),
             TypeKind::Abstract { type_args, .. } => (
                 "TAbstract".to_string(),
-                vec![V::Type(id), args_of(&type_args)],
+                vec![V::Type(handle), args_of(&type_args)],
             ),
             TypeKind::Optional { inner_type } => (
                 "TAbstract".to_string(),
@@ -2800,7 +2832,45 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                 }
             }
         } else if let TypeKind::Anonymous { fields: members } = &kind {
+            let en = |owner: &str, name: &str, args: Vec<V>| {
+                V::Enum(Arc::from(owner), Arc::from(name), Arc::new(args))
+            };
+            let var_access = |access: &parser::PropertyAccess| {
+                en(
+                    "VarAccess",
+                    match access {
+                        parser::PropertyAccess::Default => "AccNormal",
+                        parser::PropertyAccess::Null => "AccNo",
+                        parser::PropertyAccess::Never => "AccNever",
+                        parser::PropertyAccess::Dynamic | parser::PropertyAccess::Custom(_) => {
+                            "AccCall"
+                        }
+                    },
+                    Vec::new(),
+                )
+            };
             fields.extend(members.iter().map(|f| {
+                let kind = if f.access.is_method {
+                    en(
+                        "FieldKind",
+                        "FMethod",
+                        vec![en("MethodKind", "MethNormal", Vec::new())],
+                    )
+                } else {
+                    en(
+                        "FieldKind",
+                        "FVar",
+                        vec![var_access(&f.access.getter), var_access(&f.access.setter)],
+                    )
+                };
+                let metadata = if f.optional {
+                    vec![object(ObjectFields::from([(
+                        "name".to_string(),
+                        string(":optional"),
+                    )]))]
+                } else {
+                    Vec::new()
+                };
                 object(ObjectFields::from([
                     (
                         "name".to_string(),
@@ -2813,6 +2883,24 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                         ),
                     ),
                     ("type".to_string(), V::Type(f.type_id)),
+                    ("isPublic".to_string(), V::Bool(f.is_public)),
+                    ("isFinal".to_string(), V::Bool(f.access.is_final)),
+                    ("isExtern".to_string(), V::Bool(false)),
+                    ("isAbstract".to_string(), V::Bool(false)),
+                    ("params".to_string(), array(Vec::new())),
+                    ("doc".to_string(), V::Null),
+                    (
+                        "pos".to_string(),
+                        V::Position(crate::tast::SourceLocation::unknown()),
+                    ),
+                    ("kind".to_string(), kind),
+                    (
+                        "meta".to_string(),
+                        object(ObjectFields::from([(
+                            "__meta__".to_string(),
+                            array(metadata),
+                        )])),
+                    ),
                 ]))
             }));
         }
@@ -2826,7 +2914,39 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             },
         );
         view.insert("statics".to_string(), reference(array(statics)));
+        if matches!(
+            kind,
+            TypeKind::Int
+                | TypeKind::Float
+                | TypeKind::Bool
+                | TypeKind::Void
+                | TypeKind::Optional { .. }
+        ) {
+            view.insert("from".to_string(), array(Vec::new()));
+            view.insert("to".to_string(), array(Vec::new()));
+        }
         if let (TypeKind::Abstract { .. }, Some(symbol)) = (&kind, symbol) {
+            let (from, to) = self
+                .lowering
+                .abstract_casts
+                .get(&symbol)
+                .cloned()
+                .unwrap_or_default();
+            let casts = |types: Vec<TypeId>| {
+                array(
+                    types
+                        .into_iter()
+                        .map(|t| {
+                            object(ObjectFields::from([
+                                ("t".to_string(), V::Type(t)),
+                                ("field".to_string(), V::Null),
+                            ]))
+                        })
+                        .collect(),
+                )
+            };
+            view.insert("from".to_string(), casts(from));
+            view.insert("to".to_string(), casts(to));
             let unops = self
                 .lowering
                 .abstract_unops

@@ -5,6 +5,18 @@ use crate::macro_system::bytecode::Iter;
 use crate::macro_system::environment::VariableBinding;
 
 impl MacroInterpreter {
+    /// `receiver.method(args)` where the receiver reads null: an `inline` method
+    /// of the receiver's declared class runs on it, as the inlined body would.
+    pub(crate) fn vm_inline_on_null(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: Vec<MacroValue>,
+        location: SourceLocation,
+    ) -> Result<Option<MacroValue>, MacroError> {
+        self.call_inline_on_null(receiver, method, args, location)
+    }
+
     /// `receiver.method(args)`. An abstract method that reassigns `this` also
     /// returns the new receiver.
     pub(crate) fn vm_method(

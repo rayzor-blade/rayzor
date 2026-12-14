@@ -138,6 +138,19 @@ pub enum MacroError {
 }
 
 impl MacroError {
+    /// A reification error that names no file takes `at`, the quoted code's.
+    pub(crate) fn located_at(self, at: SourceLocation) -> Self {
+        match self {
+            MacroError::ReificationError { message, location } if location.file_id == 0 => {
+                MacroError::ReificationError {
+                    message,
+                    location: at,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Get the source location for this error
     pub fn location(&self) -> SourceLocation {
         match self {
