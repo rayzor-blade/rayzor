@@ -2046,7 +2046,11 @@ class Builder {
         };
         var name = "Spliced";
         var named = macro class $name { public function g() {} };
-        return macro $v{def.fields.length + ":" + named.name};
+        var argument = switch def.fields[1].kind {
+            case FFun(f): switch f.args[0].type { case TPath(p): p.name; default: "other"; }
+            default: "none";
+        };
+        return macro $v{def.fields.length + ":" + named.name + ":" + argument};
     }
 }
 class Main { static function main() Builder.make(); }
@@ -2058,7 +2062,7 @@ class Main { static function main() Builder.make(); }
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     assert_eq!(
         result.expansion_origins[0].expanded_text.as_deref(),
-        Some("\"2:Spliced\"")
+        Some("\"2:Spliced:Int\"")
     );
 }
 

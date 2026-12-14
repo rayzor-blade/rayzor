@@ -2319,16 +2319,26 @@ impl MacroInterpreter {
                 .transpose()?;
             // A function's parameters and declared return type ride along.
             let signature = match &field.kind {
-                parser::ClassFieldKind::Function(func) => Some((
-                    func.params
-                        .iter()
-                        .map(super::expr_adt::arg_value)
-                        .collect::<Vec<_>>(),
-                    func.return_type
-                        .as_ref()
-                        .map(super::expr_adt::complex_type_of)
-                        .unwrap_or(MacroValue::Null),
-                )),
+                parser::ClassFieldKind::Function(func) => {
+                    let mut args = Vec::with_capacity(func.params.len());
+                    for param in &func.params {
+                        let argument = super::expr_adt::arg_value(param);
+                        if let (Some(ty), MacroValue::Object(fields)) =
+                            (&param.type_hint, &argument)
+                        {
+                            let reified = ReificationEngine::reify_type(ty, &self.env)?;
+                            fields.write(|fields| {
+                                fields.insert("type".to_string(), reified);
+                            });
+                        }
+                        args.push(argument);
+                    }
+                    let ret = match &func.return_type {
+                        Some(ty) => ReificationEngine::reify_type(ty, &self.env)?,
+                        None => MacroValue::Null,
+                    };
+                    Some((args, ret))
+                }
                 _ => None,
             };
             let expr = match expr {
