@@ -1,0 +1,5 @@
+[project]
+name = "private-abstracts-per-module"
+entry = "./PrivateAbstractsPerModule.hx"
+[build]
+class-paths = ["."]

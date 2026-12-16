@@ -2242,16 +2242,17 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             && let Some(qualified) = type_qualified_name(self.lowering, id)
         {
             let segments: Vec<&str> = name.split('.').collect();
-            // `pkg.Module.Type` names a subtype registered as `pkg.Type`.
+            // `pkg.Module.Type` names a subtype registered as `pkg.Type`, or as
+            // `pkg._Module.Type` when the module declares it private.
             let module_subtype = segments.len() >= 3
                 && segments[segments.len() - 2].starts_with(|c: char| c.is_ascii_uppercase())
-                && qualified
-                    == [
-                        &segments[..segments.len() - 2],
-                        &segments[segments.len() - 1..],
-                    ]
-                    .concat()
-                    .join(".");
+                && {
+                    let package = segments[..segments.len() - 2].join(".");
+                    let module = segments[segments.len() - 2];
+                    let name = segments[segments.len() - 1];
+                    qualified == format!("{package}.{name}")
+                        || qualified == format!("{package}._{module}.{name}")
+                };
             if qualified != name && !module_subtype {
                 return Err(format!("Type not found '{name}'"));
             }
@@ -2713,10 +2714,13 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                     .resolve_qualified_path_to_file_force(name)
             })
         }) {
-            view.insert(
-                "pack".to_string(),
-                array(pack.iter().map(|part| string(part)).collect()),
-            );
+            // A private type's `pack` keeps its `_Module` segment.
+            if !private {
+                view.insert(
+                    "pack".to_string(),
+                    array(pack.iter().map(|part| string(part)).collect()),
+                );
+            }
             view.insert("module".to_string(), string(&module));
         }
         let mut metadata = Vec::new();

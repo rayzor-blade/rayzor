@@ -1861,6 +1861,72 @@ class M {
         test.expect("test thread").join().expect("test body");
     }
 
+    #[test]
+    fn a_macro_sees_a_private_abstract_and_class_under_their_module_path() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-private-path-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            std::fs::write(
+                root.join("p/Mod.hx"),
+                "package p;
+private abstract Cell(Int) { public inline function new(v:Int) this = v; }
+private class Hidden { public function new() {} }
+class Mod {
+  public static function cell():Cell return new Cell(1);
+  public static function make():Hidden return new Hidden();
+}",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("M.hx"),
+                "import haxe.macro.Context;
+import haxe.macro.Expr;
+import haxe.macro.Type;
+class M {
+  public static macro function f():Expr {
+    var out = \"\";
+    switch (Context.typeof(macro p.Mod.cell())) {
+      case TAbstract(a, _):
+        var t = a.get();
+        out = \"abstract:\" + t.name + \"|\" + t.pack.join(\".\") + \"|\" + t.module + \"|\" + t.isPrivate;
+      default: out = \"other\";
+    }
+    switch (Context.typeof(macro p.Mod.make())) {
+      case TInst(c, _):
+        var t = c.get();
+        out += \",class:\" + t.name + \"|\" + t.pack.join(\".\") + \"|\" + t.module + \"|\" + t.isPrivate;
+      default:
+    }
+    Context.error(out, Context.currentPos());
+    return macro 0;
+  }
+}
+",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig::default());
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            let main = root.join("Main.hx");
+            unit.add_file(
+                "class Main { static function main() { M.f(); } }",
+                main.to_str().unwrap(),
+            )
+            .expect("source");
+            let result = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            let errors = result.expect_err("the macro reports what it saw");
+            assert!(
+                errors.iter().any(|error| error
+                    .message
+                    .contains("abstract:Cell|p._Mod|p.Mod|true,class:Hidden|p._Mod|p.Mod|true")),
+                "{errors:?}"
+            );
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
     /// Compiles `Main` against a build macro whose output alone names
     /// `lib.Made`, with the given source for it. Returns the macro's run count.
     fn build_macro_naming_a_module(made: &'static str, tag: &str) -> usize {

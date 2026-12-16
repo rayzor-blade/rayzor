@@ -177,8 +177,12 @@ impl<'a> AstLowering<'a> {
         // Reuse the symbol created by the declaration pre-pass. Creating a
         // second abstract symbol here disconnects qualified field lookups from
         // the field initializers lowered below.
-        let shadows_foreign = self.root_slot_is_other_package_type(abstract_name);
-        let abstract_symbol = if shadows_foreign {
+        let own_private = self.module_private_abstract(abstract_decl, abstract_name);
+        let shadows_foreign =
+            own_private.is_none() && self.root_slot_is_other_package_type(abstract_name);
+        let abstract_symbol = if let Some(symbol) = own_private {
+            symbol
+        } else if shadows_foreign {
             match self.package_type_symbol(abstract_name, crate::tast::SymbolKind::Abstract) {
                 Some(symbol) => symbol,
                 None => {
@@ -204,11 +208,14 @@ impl<'a> AstLowering<'a> {
         };
 
         // A pre-registered type starts in the root scope. Its identity comes
-        // from the declaring package rather than that scope's path.
-        if self.context.current_package.is_some() {
-            self.register_symbol_with_package(abstract_symbol, &abstract_decl.name);
-        } else {
-            self.context.update_symbol_qualified_name(abstract_symbol);
+        // from the declaring package rather than that scope's path. A private
+        // abstract is named under `pack._Module` since pre-registration.
+        if own_private.is_none() {
+            if self.context.current_package.is_some() {
+                self.register_symbol_with_package(abstract_symbol, &abstract_decl.name);
+            } else {
+                self.context.update_symbol_qualified_name(abstract_symbol);
+            }
         }
 
         // A `@:build` that needed the typer runs now, through the class-shaped
@@ -286,11 +293,17 @@ impl<'a> AstLowering<'a> {
             .unwrap_or_default();
 
         // Add abstract to the root scope so it can be resolved for forward references
-        self.context
-            .scope_tree
-            .get_scope_mut(ScopeId::first())
-            .expect("Root scope should exist")
-            .add_symbol(abstract_symbol, abstract_name);
+        if own_private.is_none() {
+            self.context
+                .scope_tree
+                .get_scope_mut(ScopeId::first())
+                .expect("Root scope should exist")
+                .add_symbol(abstract_symbol, abstract_name);
+        }
+
+        // A module-private abstract qualifies its members as `_Module.Name.member`.
+        let scope_text = self.abstract_member_prefix(abstract_decl, own_private.is_some());
+        let scope_name = self.context.intern_string(&scope_text);
 
         // Enter abstract scope with name
         let existing_scope = self
@@ -311,8 +324,7 @@ impl<'a> AstLowering<'a> {
             self.context.current_scope = scope_id;
             scope_id
         } else {
-            self.context
-                .enter_named_scope(ScopeKind::Class, abstract_name)
+            self.context.enter_named_scope(ScopeKind::Class, scope_name)
         };
         if let Some(symbol) = self.context.symbol_table.get_symbol_mut(abstract_symbol) {
             symbol.scope_id = abstract_scope;
@@ -661,7 +673,7 @@ impl<'a> AstLowering<'a> {
                             .expect("abstract field map was initialized")
                             .push((member_name, sym, effective_static));
                     }
-                    let qualified = format!("{}.{}", abstract_decl.name, name);
+                    let qualified = format!("{scope_text}.{name}");
                     if let Some(symbol) = self.context.symbol_table.get_symbol_mut(sym) {
                         symbol.qualified_name =
                             Some(self.context.string_interner.intern(&qualified));

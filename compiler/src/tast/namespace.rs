@@ -164,6 +164,12 @@ pub struct NamespaceResolver {
     /// Type names each module declares, by package path then module name
     module_types: BTreeMap<Vec<InternedString>, BTreeMap<InternedString, BTreeSet<InternedString>>>,
 
+    /// The package a module's private types register under, by package path
+    /// then module name
+    #[serde(default)]
+    module_private_packages:
+        BTreeMap<Vec<InternedString>, BTreeMap<InternedString, Vec<InternedString>>>,
+
     /// What searches of the file system found, as of the effects macros had
     /// been allowed when they were made.
     #[serde(skip)]
@@ -208,6 +214,7 @@ impl NamespaceResolver {
             source_paths: Vec::new(),
             stdlib_paths: Vec::new(),
             module_types: BTreeMap::new(),
+            module_private_packages: BTreeMap::new(),
             found: Default::default(),
         };
 
@@ -316,6 +323,20 @@ impl NamespaceResolver {
             .entry(module)
             .or_default()
             .extend(names);
+    }
+
+    /// Record the package under which module `module` of `package` registers
+    /// its private types.
+    pub fn record_module_private_package(
+        &mut self,
+        package: Vec<InternedString>,
+        module: InternedString,
+        private: Vec<InternedString>,
+    ) {
+        self.module_private_packages
+            .entry(package)
+            .or_default()
+            .insert(module, private);
     }
 
     /// Whether module `module` of `package` declares a type called `name`.
@@ -667,16 +688,24 @@ impl NamespaceResolver {
                 }
             }
         }
-        // Module subtypes share their module's package in the symbol table.
+        // Module subtypes share their module's package in the symbol table,
+        // or sit in its private package when the module declares them private.
         let (module, package) = path.package.split_last()?;
         if !self.module_declares(package, *module, path.name) {
             return None;
         }
-        self.package_paths
+        let named_in = |segments: &[InternedString]| {
+            self.package_paths
+                .get(segments)
+                .and_then(|id| self.packages.get(id))
+                .and_then(|package| package.symbols.get(&path.name))
+                .copied()
+        };
+        self.module_private_packages
             .get(package)
-            .and_then(|id| self.packages.get(id))
-            .and_then(|package| package.symbols.get(&path.name))
-            .copied()
+            .and_then(|modules| modules.get(module))
+            .and_then(|private| named_in(private.as_slice()))
+            .or_else(|| named_in(package))
     }
 
     /// Debug: list all packages
@@ -916,6 +945,33 @@ mod tests {
         let path = QualifiedPath::new(vec![com, example], player);
         let found = resolver.lookup_symbol(&path);
         assert_eq!(found, Some(symbol_id));
+    }
+
+    #[test]
+    fn module_qualified_names_reach_the_private_types_of_the_module() {
+        let mut interner = StringInterner::new();
+        let mut resolver = NamespaceResolver::new();
+        let widgets = interner.intern("widgets");
+        let styles = interner.intern("Styles");
+        let private = interner.intern("_Styles");
+        let align = interner.intern("Align");
+        let home = resolver.get_or_create_package(vec![widgets, private]);
+        let symbol = SymbolId::from_raw(7);
+        resolver.register_symbol(home, align, symbol);
+        resolver.record_module_types(vec![widgets], styles, [align]);
+        resolver.record_module_private_package(vec![widgets], styles, vec![widgets, private]);
+        assert_eq!(
+            resolver.lookup_symbol(&QualifiedPath::new(vec![widgets, styles], align)),
+            Some(symbol)
+        );
+        assert_eq!(
+            resolver.lookup_symbol(&QualifiedPath::new(vec![widgets, private], align)),
+            Some(symbol)
+        );
+        assert_eq!(
+            resolver.lookup_symbol(&QualifiedPath::new(vec![widgets], align)),
+            None
+        );
     }
 
     #[test]

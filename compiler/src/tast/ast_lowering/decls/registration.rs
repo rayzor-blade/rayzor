@@ -68,7 +68,7 @@ impl<'a> AstLowering<'a> {
             return;
         };
         let module = self.context.string_interner.intern(module);
-        let package = file
+        let package: Vec<InternedString> = file
             .package
             .iter()
             .flat_map(|package| package.path.iter())
@@ -78,6 +78,11 @@ impl<'a> AstLowering<'a> {
             .iter()
             .map(|name| self.context.string_interner.intern(name))
             .collect();
+        if let Some(private) = self.private_scope_of(file) {
+            self.context
+                .namespace_resolver
+                .record_module_private_package(package.clone(), module, private);
+        }
         self.context
             .namespace_resolver
             .record_module_types(package, module, names);
@@ -251,6 +256,37 @@ impl<'a> AstLowering<'a> {
             .copied()
     }
 
+    /// The current module's own private abstract `abstract_decl` declares, if it is one.
+    pub(crate) fn module_private_abstract(
+        &self,
+        abstract_decl: &parser::AbstractDecl,
+        name: InternedString,
+    ) -> Option<SymbolId> {
+        (self.private_scope.is_some()
+            && crate::tast::sig_index::is_module_private_abstract(abstract_decl))
+        .then(|| self.own_private_type(name))
+        .flatten()
+    }
+
+    /// The text the members of `abstract_decl` qualify under: `_Module.Name`
+    /// for a private abstract of this module, else its name.
+    pub(crate) fn abstract_member_prefix(
+        &self,
+        abstract_decl: &parser::AbstractDecl,
+        private: bool,
+    ) -> String {
+        match (private, self.private_scope.as_ref()) {
+            (true, Some(scope)) => {
+                let module = scope
+                    .last()
+                    .and_then(|module| self.context.string_interner.get(*module))
+                    .unwrap_or_default();
+                format!("{module}.{}", abstract_decl.name)
+            }
+            _ => abstract_decl.name.clone(),
+        }
+    }
+
     /// Whether `symbol` is a type private to its module (registered under `pack._Module`).
     pub(crate) fn is_module_private_type(&self, symbol: SymbolId) -> bool {
         let interner = &self.context.string_interner;
@@ -272,18 +308,29 @@ impl<'a> AstLowering<'a> {
 
     /// Mint the module-private symbol for `name`, bound under `pack._Module` and
     /// leaving the root scope's binding as it was.
-    fn create_module_private_type(&mut self, name: InternedString) -> SymbolId {
+    fn create_module_private_type(
+        &mut self,
+        name: InternedString,
+        kind: crate::tast::SymbolKind,
+    ) -> SymbolId {
         let root = self
             .context
             .symbol_table
             .lookup_symbol(ScopeId::first(), name)
             .map(|s| s.id);
         // A typedef starts as a class placeholder, as at package level, so a
-        // reference resolved before its declaration lowers still names it.
-        let symbol = self
-            .context
-            .symbol_table
-            .create_class_in_scope(name, ScopeId::first());
+        // reference resolved before its declaration lowers still names it. An
+        // abstract is minted as one.
+        let symbol = match kind {
+            crate::tast::SymbolKind::Abstract => self
+                .context
+                .symbol_table
+                .create_abstract_in_scope(name, ScopeId::first()),
+            _ => self
+                .context
+                .symbol_table
+                .create_class_in_scope(name, ScopeId::first()),
+        };
         match root {
             Some(root) => {
                 self.context
@@ -450,7 +497,8 @@ impl<'a> AstLowering<'a> {
 
                 if self.registers_module_private(declaration) {
                     if self.own_private_type(class_name).is_none() {
-                        let class_symbol = self.create_module_private_type(class_name);
+                        let class_symbol = self
+                            .create_module_private_type(class_name, crate::tast::SymbolKind::Class);
                         let class_type = self.context.type_table.borrow_mut().create_type(
                             crate::tast::core::TypeKind::Class {
                                 symbol_id: class_symbol,
@@ -804,7 +852,10 @@ impl<'a> AstLowering<'a> {
 
                 if self.registers_module_private(declaration) {
                     if self.own_private_type(typedef_name).is_none() {
-                        self.create_module_private_type(typedef_name);
+                        self.create_module_private_type(
+                            typedef_name,
+                            crate::tast::SymbolKind::Class,
+                        );
                     }
                     return Ok(());
                 }
@@ -911,6 +962,27 @@ impl<'a> AstLowering<'a> {
                     .and_then(|u| self.lower_type(u).ok());
                 if has_tps {
                     self.context.pop_type_parameters();
+                }
+
+                if self.registers_module_private(declaration) {
+                    if self.own_private_type(abstract_name).is_none() {
+                        let symbol = self.create_module_private_type(
+                            abstract_name,
+                            crate::tast::SymbolKind::Abstract,
+                        );
+                        let abstract_type = self
+                            .context
+                            .type_table
+                            .borrow_mut()
+                            .create_abstract_type(symbol, pre_underlying, Vec::new());
+                        self.context
+                            .symbol_table
+                            .update_symbol_type(symbol, abstract_type);
+                        self.context
+                            .symbol_table
+                            .register_type_symbol_mapping(abstract_type, symbol);
+                    }
+                    return Ok(());
                 }
 
                 // The root slot holds another package's type (`haxe.Int64`
@@ -1371,10 +1443,13 @@ impl<'a> AstLowering<'a> {
     pub(crate) fn pre_register_abstract_casts(&mut self, abstract_decl: &parser::AbstractDecl) {
         let abstract_name = self.context.intern_string(&abstract_decl.name);
         let Some(abstract_symbol) = self
-            .context
-            .symbol_table
-            .lookup_symbol(ScopeId::first(), abstract_name)
-            .map(|entry| entry.id)
+            .module_private_abstract(abstract_decl, abstract_name)
+            .or_else(|| {
+                self.context
+                    .symbol_table
+                    .lookup_symbol(ScopeId::first(), abstract_name)
+                    .map(|entry| entry.id)
+            })
         else {
             return;
         };
@@ -1454,14 +1529,22 @@ impl<'a> AstLowering<'a> {
     ) -> LoweringResult<()> {
         let abstract_name = self.context.intern_string(&abstract_decl.name);
         let Some(abstract_symbol) = self
-            .context
-            .symbol_table
-            .lookup_symbol(ScopeId::first(), abstract_name)
-            .map(|entry| entry.id)
+            .module_private_abstract(abstract_decl, abstract_name)
+            .or_else(|| {
+                self.context
+                    .symbol_table
+                    .lookup_symbol(ScopeId::first(), abstract_name)
+                    .map(|entry| entry.id)
+            })
         else {
             return Ok(());
         };
         self.record_unary_operators(abstract_symbol, abstract_decl);
+        let member_prefix = self.abstract_member_prefix(
+            abstract_decl,
+            self.module_private_abstract(abstract_decl, abstract_name)
+                .is_some(),
+        );
 
         let underlying_type = abstract_decl
             .underlying
@@ -1521,7 +1604,7 @@ impl<'a> AstLowering<'a> {
                 symbol.flags = symbol
                     .flags
                     .union(crate::tast::symbols::SymbolFlags::STATIC);
-                let qualified = format!("{}.{}", abstract_decl.name, name);
+                let qualified = format!("{member_prefix}.{name}");
                 symbol.qualified_name = Some(self.context.string_interner.intern(&qualified));
             }
             self.class_fields

@@ -1629,6 +1629,62 @@ mod preprocessor_tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn a_private_abstract_is_found_through_its_module() {
+        let root = std::env::temp_dir().join(format!(
+            "rayzor-private-abstract-index-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        let module = root.join("p/Mod.hx");
+        std::fs::write(
+            &module,
+            "package p;\n@:forward(substring)\nprivate abstract Cell(String) {}\nclass Mod {}\n",
+        )
+        .unwrap();
+        let mut index = StaticSigIndex::default();
+        let resolve = |name: &str| (name == "p.Mod").then(|| module.clone());
+        assert_eq!(
+            index.declaration_module("p._Mod.Cell", &resolve),
+            Some((vec!["p".to_string()], "p.Mod".to_string()))
+        );
+        assert!(index.forwards_instance("p._Mod.Cell", "substring"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_plain_private_abstract_is_scoped_to_its_module() {
+        let index = StaticSigIndex::default();
+        let source = "package p;
+private abstract A(Int) {}
+private enum abstract B(Int) {}
+@:enum private abstract C(Int) {}
+abstract D(Int) {}
+class Mod {}
+";
+        let file = parser::haxe_parser::parse_haxe_file_with_config(
+            "p/Mod.hx",
+            source,
+            true,
+            false,
+            &index.preprocessor,
+        )
+        .unwrap();
+        let scoped: Vec<(String, bool)> = file
+            .declarations
+            .iter()
+            .filter_map(|decl| match decl {
+                parser::TypeDeclaration::Abstract(a) => {
+                    Some((a.name.clone(), is_module_private(decl)))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = [("A", true), ("B", false), ("C", false), ("D", false)]
+            .map(|(name, private)| (name.to_string(), private));
+        assert_eq!(scoped, expected);
+    }
 }
 
 /// The `_Module` segment Haxe paths a user module's private types under
@@ -1654,8 +1710,9 @@ fn private_type_module(name: &str) -> Option<String> {
     Some(segments.join("."))
 }
 
-/// A private class or typedef, the declarations scoped to their module. A
-/// `@:generic` template stays at package level, where its instances find it.
+/// A private class, typedef or plain abstract, the declarations scoped to
+/// their module. A `@:generic` template stays at package level, where its
+/// instances find it; an enum abstract's values are bare names of the root scope.
 pub(crate) fn is_module_private(decl: &parser::TypeDeclaration) -> bool {
     let access = match decl {
         parser::TypeDeclaration::Class(d)
@@ -1667,7 +1724,18 @@ pub(crate) fn is_module_private(decl: &parser::TypeDeclaration) -> bool {
             &d.access
         }
         parser::TypeDeclaration::Typedef(d) => &d.access,
+        parser::TypeDeclaration::Abstract(d) if is_module_private_abstract(d) => &d.access,
         _ => return false,
     };
     matches!(access, Some(parser::Access::Private))
+}
+
+/// A private abstract that is not an enum abstract.
+pub(crate) fn is_module_private_abstract(decl: &parser::AbstractDecl) -> bool {
+    matches!(decl.access, Some(parser::Access::Private))
+        && !decl.is_enum_abstract
+        && !decl
+            .meta
+            .iter()
+            .any(|m| m.name.trim_start_matches(':') == "enum")
 }

@@ -1220,24 +1220,28 @@ impl ClassRegistry {
             return view;
         };
         // The enriched view is a new object; the reflected one is left as it is.
+        let private = matches!(fields.get("isPrivate"), Some(V::Bool(true)));
         let mut view = fields.as_ref().clone();
         view.insert(
             "module".to_string(),
             V::String(Arc::from(definition.module.as_str())),
         );
-        view.insert(
-            "pack".to_string(),
-            V::array(
-                definition
-                    .module
-                    .rsplit_once('.')
-                    .map_or("", |(pack, _)| pack)
-                    .split('.')
-                    .filter(|part| !part.is_empty())
-                    .map(V::from_str)
-                    .collect(),
-            ),
-        );
+        // A private type's `pack` keeps its `_Module` segment.
+        if !private {
+            view.insert(
+                "pack".to_string(),
+                V::array(
+                    definition
+                        .module
+                        .rsplit_once('.')
+                        .map_or("", |(pack, _)| pack)
+                        .split('.')
+                        .filter(|part| !part.is_empty())
+                        .map(V::from_str)
+                        .collect(),
+                ),
+            );
+        }
         let mut metadata = metadata_entries(&definition.metadata);
         if let Some(V::Object(meta)) = view.get("meta")
             && let Some(V::Array(entries)) = meta.read().get("__meta__")
