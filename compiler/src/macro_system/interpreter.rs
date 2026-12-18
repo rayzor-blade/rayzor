@@ -2337,7 +2337,12 @@ impl MacroInterpreter {
                         Some(ty) => ReificationEngine::reify_type(ty, &self.env)?,
                         None => MacroValue::Null,
                     };
-                    Some((args, ret))
+                    let params = func
+                        .type_params
+                        .iter()
+                        .map(super::expr_adt::type_param_value)
+                        .collect();
+                    Some((args, ret, params))
                 }
                 _ => None,
             };
@@ -2351,9 +2356,10 @@ impl MacroInterpreter {
             if let Some(ty) = field_type {
                 kind.insert("type".to_string(), ty);
             }
-            if let Some((args, ret)) = signature {
+            if let Some((args, ret, params)) = signature {
                 kind.insert("args".to_string(), MacroValue::array(args));
                 kind.insert("ret".to_string(), ret);
+                kind.insert("params".to_string(), MacroValue::array(params));
             }
             let mut value = ObjectFields::new();
             value.insert("name".to_string(), string(&field_name));
@@ -2403,21 +2409,7 @@ impl MacroInterpreter {
         };
         let params = type_params
             .iter()
-            .map(|p| {
-                let mut entry = ObjectFields::new();
-                entry.insert("name".to_string(), string(&p.name));
-                entry.insert(
-                    "constraints".to_string(),
-                    array(p.constraints.iter().map(complex).collect()),
-                );
-                entry.insert("params".to_string(), array(Vec::new()));
-                entry.insert("meta".to_string(), array(Vec::new()));
-                entry.insert(
-                    "defaultType".to_string(),
-                    p.default_type.as_ref().map_or(MacroValue::Null, complex),
-                );
-                MacroValue::object(entry)
-            })
+            .map(super::expr_adt::type_param_value)
             .collect();
         let mut td = ObjectFields::new();
         td.insert("pack".to_string(), MacroValue::array(Vec::new()));

@@ -249,10 +249,23 @@ impl AstLowering<'_> {
                 self.macro_probe_method_value(*method_symbol, expression)?;
                 self.macro_probe_member_access(*method_symbol, expression)?;
             }
-            TypedExpressionKind::MethodCall { method_symbol, .. }
-            | TypedExpressionKind::StaticMethodCall { method_symbol, .. } => {
+            TypedExpressionKind::MethodCall {
+                method_symbol,
+                arguments,
+                ..
+            }
+            | TypedExpressionKind::StaticMethodCall {
+                method_symbol,
+                arguments,
+                ..
+            } => {
                 if matches!(source.kind, ExprKind::Call { .. }) {
                     self.macro_probe_member_access(*method_symbol, expression)?;
+                }
+                if let Some(message) =
+                    self.macro_probe_constraint_mismatch(*method_symbol, arguments)
+                {
+                    return Err(error(message));
                 }
             }
             TypedExpressionKind::ArrayAccess { array, .. }
@@ -488,6 +501,64 @@ impl AstLowering<'_> {
             "{{ {} }} has extra field {}",
             shown.join(", "),
             name(extra.name)
+        ))
+    }
+
+    /// A structure argument for a formal typed by a parameter constrained to
+    /// a structure (`func<T:{a:Int}>(v:T)`), when it lacks a field the
+    /// constraint requires.
+    fn macro_probe_constraint_mismatch(
+        &self,
+        callee: SymbolId,
+        arguments: &[TypedExpression],
+    ) -> Option<String> {
+        let (have, want, missing) = {
+            let table = self.context.type_table.borrow();
+            let callee_type = self.context.symbol_table.get_symbol(callee)?.type_id;
+            let TypeKind::Function { params, .. } = &table.get(callee_type)?.kind else {
+                return None;
+            };
+            let structure = |ty: TypeId| match table
+                .get(Self::resolve_alias_chain(&table, ty))
+                .map(|t| &t.kind)
+            {
+                Some(TypeKind::Anonymous { fields }) => Some(fields.clone()),
+                _ => None,
+            };
+            params
+                .iter()
+                .zip(arguments)
+                .find_map(|(formal, argument)| {
+                    let Some(TypeKind::TypeParameter { constraints, .. }) =
+                        table.get(*formal).map(|t| &t.kind)
+                    else {
+                        return None;
+                    };
+                    let given = structure(argument.expr_type)?;
+                    constraints.iter().find_map(|constraint| {
+                        let required = structure(*constraint)?;
+                        let missing = required
+                            .iter()
+                            .find(|f| !f.optional && !given.iter().any(|g| g.name == f.name))?
+                            .name;
+                        Some((argument.expr_type, *constraint, missing))
+                    })
+                })?
+        };
+        let render = |id| {
+            super::macro_defer::render_type(
+                id,
+                self.context.type_table,
+                self.context.symbol_table,
+                self.context.string_interner,
+                0,
+            )
+        };
+        Some(format!(
+            "{} should be {}: has no field {}",
+            render(have),
+            render(want),
+            self.context.string_interner.get(missing).unwrap_or("")
         ))
     }
 

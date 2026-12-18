@@ -873,8 +873,15 @@ impl ImportResolver {
                 } else if let Some(path) = Self::module_subtype(import, name, ns) {
                     push(path, &mut candidates);
                 } else if import.is_wildcard && !import.exclusions.contains(&name) {
-                    let wildcard_path = import.package_path.package.clone();
-                    push(QualifiedPath::new(wildcard_path, name), &mut candidates);
+                    // `import a.b.*` is entered as package `a` and name `b`. It
+                    // offers only a type that package holds, so a name it does not
+                    // supply stays free for the builtins.
+                    let mut package = import.package_path.package.clone();
+                    package.push(import.package_path.name);
+                    let path = QualifiedPath::new(package, name);
+                    if ns.lookup_symbol(&path).is_some() {
+                        push(path, &mut candidates);
+                    }
                 }
             }
         }
@@ -972,6 +979,35 @@ mod tests {
             resolver.lookup_symbol(&QualifiedPath::new(vec![widgets], align)),
             None
         );
+    }
+
+    #[test]
+    fn a_wildcard_import_offers_only_the_types_its_package_holds() {
+        let mut interner = StringInterner::new();
+        let mut resolver = NamespaceResolver::new();
+        let haxe = interner.intern("haxe");
+        let io = interner.intern("io");
+        let bytes = interner.intern("Bytes");
+        let array = interner.intern("Array");
+        let home = resolver.get_or_create_package(vec![haxe, io]);
+        resolver.register_symbol(home, bytes, SymbolId::from_raw(3));
+        let mut imports = ImportResolver::new();
+        let scope = ScopeId::first();
+        imports.add_import(
+            scope,
+            ImportEntry {
+                package_path: QualifiedPath::new(vec![haxe], io),
+                alias: None,
+                exclusions: Vec::new(),
+                is_wildcard: true,
+                location: crate::tast::SourceLocation::unknown(),
+            },
+        );
+        assert_eq!(
+            imports.resolve_type(bytes, &[scope], &resolver),
+            vec![QualifiedPath::new(vec![haxe, io], bytes)]
+        );
+        assert!(imports.resolve_type(array, &[scope], &resolver).is_empty());
     }
 
     #[test]

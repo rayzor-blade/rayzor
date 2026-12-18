@@ -1265,7 +1265,7 @@ pub(crate) fn value_to_class_field(value: &MacroValue) -> Option<ClassField> {
 
             ClassFieldKind::Function(parser::Function {
                 name: name.clone(),
-                type_params: Vec::new(),
+                type_params: super::expr_adt::type_params_of(kind_field("params").as_ref(), span),
                 params,
                 return_type,
                 body: body.map(|body| std::sync::Arc::new(*body)),

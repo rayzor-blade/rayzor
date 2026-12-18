@@ -96,6 +96,8 @@ impl<'a> AstLowering<'a> {
             class_constructor_symbols: BTreeMap::new(),
             inferred_param_types: BTreeMap::new(),
             expected_lambda_params_stack: Vec::new(),
+            call_result_hints: Vec::new(),
+            call_result_hint: None,
             expected_arg_type_stack: Vec::new(),
             suppress_callee_hint: false,
             hinted_receiver: None,

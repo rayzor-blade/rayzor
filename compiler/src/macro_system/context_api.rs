@@ -2329,39 +2329,7 @@ fn value_to_defined_type(
         .filter_map(value_to_build_field)
         .collect();
 
-    let type_params = match obj.get("params") {
-        Some(MacroValue::Array(params)) => params
-            .read()
-            .iter()
-            .filter_map(|param| {
-                let MacroValue::Object(param) = param else {
-                    return None;
-                };
-                let constraints = match param.read().get("constraints") {
-                    Some(MacroValue::Array(types)) => types
-                        .read()
-                        .iter()
-                        .filter_map(|ty| {
-                            super::expr_adt::type_of_value(ty, parser::Span::default())
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                Some(parser::TypeParam {
-                    name: param.read().get("name")?.as_string()?.to_string(),
-                    constraints,
-                    variance: parser::Variance::Invariant,
-                    meta: Vec::new(),
-                    default_type: param
-                        .read()
-                        .get("defaultType")
-                        .and_then(|ty| super::expr_adt::type_of_value(ty, parser::Span::default())),
-                    span: parser::Span::default(),
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
+    let type_params = super::expr_adt::type_params_of(obj.get("params"), parser::Span::default());
     // `TDClass(superClass, interfaces, ..)`.
     let (superclass, interfaces) = match obj.get("kind") {
         Some(MacroValue::Enum(_, variant, payload)) if &**variant == "TDClass" => {

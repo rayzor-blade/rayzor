@@ -10,7 +10,8 @@ use super::ast_bridge::span_to_location;
 use super::value::MacroValue;
 use parser::{
     AssignOp, BinaryOp, BlockElement, Case, Catch, Expr, ExprKind, Function, FunctionParam,
-    Metadata, ObjectField, Pattern, Span, StringPart, Type, TypePath, UnaryOp, VarAttrs,
+    Metadata, ObjectField, Pattern, Span, StringPart, Type, TypeParam, TypePath, UnaryOp, VarAttrs,
+    Variance,
 };
 use std::sync::Arc;
 
@@ -733,14 +734,51 @@ fn function_value(func: &Function, kind: MacroValue) -> MacroValue {
         ("expr", opt_sub(func.body.as_deref())),
         (
             "params",
-            arr(func
-                .type_params
-                .iter()
-                .map(|tp| obj(vec![("name", s(&tp.name))]))
-                .collect()),
+            arr(func.type_params.iter().map(type_param_value).collect()),
         ),
     ]);
     en("ExprDef", "EFunction", vec![kind, f])
+}
+
+/// A `TypeParamDecl` value.
+pub(crate) fn type_param_value(p: &TypeParam) -> MacroValue {
+    obj(vec![
+        ("name", s(&p.name)),
+        (
+            "constraints",
+            arr(p.constraints.iter().map(complex_type_of).collect()),
+        ),
+        ("params", arr(Vec::new())),
+        ("meta", arr(Vec::new())),
+        (
+            "defaultType",
+            p.default_type
+                .as_ref()
+                .map_or(MacroValue::Null, complex_type_of),
+        ),
+    ])
+}
+
+/// The type parameters an `Array<TypeParamDecl>` value declares.
+pub(crate) fn type_params_of(v: Option<&MacroValue>, span: Span) -> Vec<TypeParam> {
+    list_of(v)
+        .iter()
+        .filter_map(|decl| {
+            Some(TypeParam {
+                name: string_of(field(decl, "name").as_ref())?,
+                constraints: list_of(field(decl, "constraints").as_ref())
+                    .iter()
+                    .filter_map(|ty| type_of_value(ty, span))
+                    .collect(),
+                variance: Variance::Invariant,
+                meta: Vec::new(),
+                default_type: field(decl, "defaultType")
+                    .as_ref()
+                    .and_then(|ty| type_of_value(ty, span)),
+                span,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn arg_value(p: &FunctionParam) -> MacroValue {
@@ -1322,7 +1360,7 @@ fn opt_expr_of(v: Option<&MacroValue>, span: Span) -> Option<Box<Expr>> {
 fn function_of(f: &MacroValue, name: String, span: Span) -> Function {
     Function {
         name,
-        type_params: Vec::new(),
+        type_params: type_params_of(field(f, "params").as_ref(), span),
         params: list_of(field(f, "args").as_ref())
             .iter()
             .map(|a| FunctionParam {

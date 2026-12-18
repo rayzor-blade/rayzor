@@ -1861,6 +1861,120 @@ class M {
         test.expect("test thread").join().expect("test body");
     }
 
+    /// The messages of the type errors found in `main` after lowering `source`.
+    fn type_errors_of(root: &std::path::Path, source: &str) -> Vec<String> {
+        let mut unit = CompilationUnit::new_editor_preview(CompilationConfig {
+            import_declarations: true,
+            lazy_import_builds: true,
+            ..Default::default()
+        });
+        unit.load_stdlib().expect("stdlib");
+        unit.add_source_path(root.to_path_buf());
+        let main = root.join("Main.hx");
+        let main = main.to_str().unwrap();
+        unit.set_editor_entry(main);
+        unit.add_file(source, main).expect("source");
+        unit.lower_to_tast().expect("the program lowers");
+        unit.check_typed_file(main)
+            .diagnostics
+            .iter()
+            .map(|d| d.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_wildcard_import_leaves_the_builtin_types_to_the_builtins() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-wildcard-builtin-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let errors = type_errors_of(
+                &root,
+                "import haxe.io.*;
+class Holder { public var items = new Array<Int>(); public function new() {} }
+class Main {
+  static function main() {
+    var made = new Array<Int>();
+    var same:Array<Int> = made;
+    new Holder().items = [];
+  }
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_call_binds_a_type_parameter_only_its_result_names_from_the_context() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-return-only-param-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let errors = type_errors_of(
+                &root,
+                "class Main {
+  static function die(s:String):Dynamic throw s;
+  static function sgen<T>(f:String):T return die(f);
+  function igen<T>(f:String):T return die(f);
+  static function a():Int { var n:Int = sgen(\"x\"); return n; }
+  function b():String { return this.igen(\"x\"); }
+  static function c():Int { function m<T>(f:String):T return die(f); return m(\"n\"); }
+  static function d():{ var id:Int; } {
+    return ({ id: if (true) 1 else sgen(\"id\") } : { var id:Int; });
+  }
+  static function e():Array<Int> { var xs:Array<Int>; xs = sgen(\"xs\"); return xs; }
+  static function main() {}
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_macro_built_function_keeps_its_type_parameters() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-macro-type-params-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("Gen.hx"),
+                "import haxe.macro.Context;
+import haxe.macro.Expr;
+class Gen {
+  public static function build():Array<Field> {
+    var added = macro class {
+      public function ident<T>(value:T):T return value;
+      public function pick(flag:Bool):Int {
+        function missing<T>(name:String):T return null;
+        return if (flag) 1 else missing(\"n\");
+      }
+    };
+    return Context.getBuildFields().concat(added.fields);
+  }
+}",
+            )
+            .unwrap();
+            let errors = type_errors_of(
+                &root,
+                "@:build(Gen.build())
+class Subject { public function new() {} }
+class Main {
+  static function main() {
+    var a:Int = new Subject().ident(3);
+    var b:String = new Subject().ident(\"x\");
+  }
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
     #[test]
     fn a_macro_sees_a_private_abstract_and_class_under_their_module_path() {
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {

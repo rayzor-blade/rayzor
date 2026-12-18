@@ -1767,6 +1767,13 @@ pub struct AstLowering<'a> {
     /// `None` at the top means no usable hint (untyped lambda call, dynamic
     /// dispatch, …) — the existing scope-walk resolution applies.
     expected_arg_type_stack: Vec<Option<TypeId>>,
+    /// Calls at the tail of a value whose type the context fixes, by span. A
+    /// call there binds the type parameters only its result mentions from
+    /// that type, as Haxe unifies a monomorph the context fixes.
+    call_result_hints: Vec<(parser::Span, TypeId)>,
+    /// The hint of the call being lowered, read where its type arguments are
+    /// inferred. Cleared while any nested expression lowers.
+    call_result_hint: Option<TypeId>,
     /// Re-entrancy guard for the best-effort callee-hint resolution.
     /// `resolve_callee_*` lowers a call's RECEIVER (`lower_expression(obj)`)
     /// to find its method; when that receiver is itself a call this re-enters

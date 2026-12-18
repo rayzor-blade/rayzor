@@ -267,6 +267,67 @@ impl<'a> AstLowering<'a> {
         self.lower_expression(expr)
     }
 
+    /// Lowers `expr` as a value of type `expected`: a call at its tail binds
+    /// the type parameters only its result mentions from `expected`.
+    pub(crate) fn lower_value_expression_of(
+        &mut self,
+        expr: &parser::Expr,
+        expected: Option<TypeId>,
+    ) -> LoweringResult<TypedExpression> {
+        self.with_tail_call_hints(expr, expected, |this| this.lower_value_expression(expr))
+    }
+
+    /// Runs `lower` with `expected` recorded for the calls that give the
+    /// value of `expr`.
+    pub(crate) fn with_tail_call_hints<T>(
+        &mut self,
+        expr: &parser::Expr,
+        expected: Option<TypeId>,
+        lower: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let mark = self.call_result_hints.len();
+        if let Some(expected) = expected {
+            self.note_tail_calls(expr, expected);
+        }
+        let lowered = lower(self);
+        self.call_result_hints.truncate(mark);
+        lowered
+    }
+
+    /// Records `expected` for each call that gives the value of `expr`.
+    fn note_tail_calls(&mut self, expr: &parser::Expr, expected: TypeId) {
+        match &expr.kind {
+            ExprKind::Call { .. } => self.call_result_hints.push((expr.span, expected)),
+            ExprKind::Paren(inner) | ExprKind::Meta { expr: inner, .. } => {
+                self.note_tail_calls(inner, expected)
+            }
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.note_tail_calls(then_branch, expected);
+                if let Some(branch) = else_branch {
+                    self.note_tail_calls(branch, expected);
+                }
+            }
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.note_tail_calls(then_expr, expected);
+                self.note_tail_calls(else_expr, expected);
+            }
+            ExprKind::Block(elements) => {
+                if let Some(parser::BlockElement::Expr(last)) = elements.last() {
+                    self.note_tail_calls(last, expected);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// With a Float among Int and Float literal values, the Int ones widen.
     fn widen_mixed_numeric(&self, values: Vec<&mut TypedExpression>) {
         self.widen_ints(values, false);
@@ -475,6 +536,7 @@ impl<'a> AstLowering<'a> {
                 _ => {}
             }
         }
+        let call_result_hint = self.call_result_hint.take();
         let result = self
             .lower_expression_unnested(expression)
             .and_then(|mut typed| {
@@ -519,6 +581,7 @@ impl<'a> AstLowering<'a> {
             result
         };
         self.macro_private_access = private_access;
+        self.call_result_hint = call_result_hint;
         self.closure_depth -= usize::from(closure);
         if closure {
             self.coroutine_scopes.pop();
@@ -1459,7 +1522,11 @@ impl<'a> AstLowering<'a> {
                         }
                     };
                     self.expected_lambda_params_stack.push(lambda_hint);
-                    let result = self.lower_expression(right);
+                    let result = self.with_tail_call_hints(
+                        right,
+                        matches!(op, parser::AssignOp::Assign).then_some(target_expr.expr_type),
+                        |this| this.lower_expression(right),
+                    );
                     self.expected_lambda_params_stack.pop();
                     self.expected_arg_type_stack.pop();
                     self.context.expected_new_type_hint = prev_hint;
@@ -2605,7 +2672,8 @@ impl<'a> AstLowering<'a> {
                     // declared return type, as a Var annotation supplies them.
                     let prev_hint = self.context.expected_new_type_hint;
                     self.context.expected_new_type_hint = self.context.expected_return_type;
-                    let lowered = self.lower_value_expression(expr);
+                    let lowered =
+                        self.lower_value_expression_of(expr, self.context.expected_return_type);
                     self.context.expected_new_type_hint = prev_hint;
                     let lowered = self
                         .coerce_arg_via_abstract_to(lowered?, self.context.expected_return_type);
@@ -2955,7 +3023,7 @@ impl<'a> AstLowering<'a> {
                         self.expected_lambda_params_stack.pop();
                         value
                     } else {
-                        self.lower_value_expression(&field.expr)
+                        self.lower_value_expression_of(&field.expr, target)
                     };
                     self.expected_arg_type_stack.pop();
                     self.context.expected_new_type_hint = previous_hint;
@@ -3151,7 +3219,7 @@ impl<'a> AstLowering<'a> {
                 // At runtime, it acts as an implicit cast (identity for same type, coercion otherwise).
                 let target_type = self.lower_type(type_hint)?;
                 self.expected_arg_type_stack.push(Some(target_type));
-                let lowered = self.lower_value_expression(expr);
+                let lowered = self.lower_value_expression_of(expr, Some(target_type));
                 self.expected_arg_type_stack.pop();
                 let typed_expr = self.retype_literal_to(lowered?, target_type);
 
@@ -3635,7 +3703,7 @@ impl<'a> AstLowering<'a> {
                     self.expected_arg_type_stack.push(declared_type);
                     let prev_expected =
                         self.enter_var_init(init_expr, declared_type, type_hint.as_ref());
-                    let result = self.lower_value_expression(init_expr);
+                    let result = self.lower_value_expression_of(init_expr, declared_type);
                     self.var_init_expected = prev_expected;
                     self.expected_arg_type_stack.pop();
                     self.expected_lambda_params_stack.pop();
@@ -3858,7 +3926,7 @@ impl<'a> AstLowering<'a> {
                     self.expected_arg_type_stack.push(declared_type);
                     let prev_expected =
                         self.enter_var_init(init_expr, declared_type, type_hint.as_ref());
-                    let result = self.lower_value_expression(init_expr);
+                    let result = self.lower_value_expression_of(init_expr, declared_type);
                     self.var_init_expected = prev_expected;
                     self.expected_arg_type_stack.pop();
                     self.expected_lambda_params_stack.pop();

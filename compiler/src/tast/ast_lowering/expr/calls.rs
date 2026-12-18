@@ -2748,6 +2748,7 @@ impl<'a> AstLowering<'a> {
             &arguments,
             Some(formal_ty),
             fixed,
+            true,
         );
         if fixes_result {
             // This argument is already the implicit conversion's source: it
@@ -3246,6 +3247,24 @@ impl<'a> AstLowering<'a> {
         expr: &Expr,
         args: &[Expr],
     ) -> LoweringResult<TypedExpression> {
+        let hint = self
+            .call_result_hints
+            .iter()
+            .rev()
+            .find(|(span, _)| *span == expression.span)
+            .map(|(_, ty)| *ty);
+        let outer = std::mem::replace(&mut self.call_result_hint, hint);
+        let lowered = self.lower_call_expression_hinted(expression, expr, args);
+        self.call_result_hint = outer;
+        lowered
+    }
+
+    fn lower_call_expression_hinted(
+        &mut self,
+        expression: &Expr,
+        expr: &Expr,
+        args: &[Expr],
+    ) -> LoweringResult<TypedExpression> {
         if let Some(callee) = self.overload_callee(expr, args)? {
             let call = Expr {
                 kind: ExprKind::Call {
@@ -3661,7 +3680,7 @@ impl<'a> AstLowering<'a> {
                 _ => None,
             };
             let result = slf
-                .lower_value_expression(empty_map.as_ref().unwrap_or(&args[i]))
+                .lower_value_expression_of(empty_map.as_ref().unwrap_or(&args[i]), arg_type_hint)
                 .map(|typed| slf.instantiate_function_reference(typed, arg_type_hint));
             slf.context.expected_new_type_hint = previous_new_hint;
             slf.expected_arg_type_stack.pop();
@@ -5506,6 +5525,16 @@ impl<'a> AstLowering<'a> {
                                     type_arguments,
                                     return_type,
                                 ),
+                            // A parameter only the result names is bound by the context.
+                            TypedExpressionKind::MethodCall { type_arguments, .. }
+                                if self.mentions_type_param(return_type) =>
+                            {
+                                self.return_type_with_type_args(
+                                    method_symbol,
+                                    type_arguments,
+                                    return_type,
+                                )
+                            }
                             _ => return_type,
                         };
                         let usage = VariableUsage::Copy;
@@ -5573,6 +5602,14 @@ impl<'a> AstLowering<'a> {
                 type_arguments,
                 ..
             } => self.return_type_with_type_args(*method_symbol, type_arguments, expr_type),
+            // A parameter only the result names is bound by the context.
+            TypedExpressionKind::MethodCall {
+                method_symbol,
+                type_arguments,
+                ..
+            } if self.mentions_type_param(expr_type) => {
+                self.return_type_with_type_args(*method_symbol, type_arguments, expr_type)
+            }
             // A local generic function: its result names the literal's own T.
             TypedExpressionKind::FunctionCall {
                 function,
@@ -6167,7 +6204,13 @@ impl<'a> AstLowering<'a> {
         callee_symbol: SymbolId,
         arguments: &[TypedExpression],
     ) -> Vec<TypeId> {
-        self.infer_call_type_arguments_with_result(callee_symbol, arguments, None, Vec::new())
+        self.infer_call_type_arguments_with_result(
+            callee_symbol,
+            arguments,
+            self.call_result_hint,
+            Vec::new(),
+            false,
+        )
     }
 
     /// As `infer_call_type_arguments`, for a method called on `receiver`:
@@ -6179,7 +6222,13 @@ impl<'a> AstLowering<'a> {
         receiver: TypeId,
     ) -> Vec<TypeId> {
         let fixed = self.receiver_class_bindings(receiver);
-        self.infer_call_type_arguments_with_result(callee_symbol, arguments, None, fixed)
+        self.infer_call_type_arguments_with_result(
+            callee_symbol,
+            arguments,
+            self.call_result_hint,
+            fixed,
+            false,
+        )
     }
 
     /// The parameters a conversion's `result` names, bound to the expected
@@ -6250,12 +6299,16 @@ impl<'a> AstLowering<'a> {
         Vec::new()
     }
 
+    /// With `rebind_nullable`, a variable an argument binds to `Null<X>` takes
+    /// the `X` the expected result names; a context that only names a
+    /// parameter the arguments leave open does not rebind one they bound.
     fn infer_call_type_arguments_with_result(
         &self,
         callee_symbol: SymbolId,
         arguments: &[TypedExpression],
         expected_result: Option<TypeId>,
         fixed: Vec<(SymbolId, TypeId)>,
+        rebind_nullable: bool,
     ) -> Vec<TypeId> {
         use crate::tast::core::TypeKind;
         let is_fixed = |var: &SymbolId| fixed.iter().any(|(bound, _)| bound == var);
@@ -6318,10 +6371,11 @@ impl<'a> AstLowering<'a> {
                     // A `Null<X>` argument where the result wants `X` passes as
                     // `X`: the variable is the non-null type.
                     Some((_, bound)) => {
-                        let nullable_of_result = matches!(
-                            self.context.type_table.borrow().get(*bound).map(|t| &t.kind),
-                            Some(TypeKind::Optional { inner_type }) if *inner_type == ty
-                        );
+                        let nullable_of_result = rebind_nullable
+                            && matches!(
+                                self.context.type_table.borrow().get(*bound).map(|t| &t.kind),
+                                Some(TypeKind::Optional { inner_type }) if *inner_type == ty
+                            );
                         if nullable_of_result {
                             *bound = ty;
                         }
@@ -6734,20 +6788,30 @@ impl<'a> AstLowering<'a> {
         else {
             return Vec::new();
         };
-        let params = match self
+        let (params, return_type) = match self
             .context
             .type_table
             .borrow()
             .get(fn_type)
             .map(|t| &t.kind)
         {
-            Some(TypeKind::Function { params, .. }) => params.clone(),
+            Some(TypeKind::Function {
+                params,
+                return_type,
+                ..
+            }) => (params.clone(), *return_type),
             _ => return Vec::new(),
         };
         let mut mentioned = std::collections::BTreeSet::new();
         for p in &params {
             self.collect_type_param_symbols(*p, 0, &mut mentioned);
         }
+        // A parameter only the result names can be bound by the call's context.
+        let context_binds_result = self.call_result_hint.is_some() && {
+            let mut in_result = std::collections::BTreeSet::new();
+            self.collect_type_param_symbols(return_type, 0, &mut in_result);
+            !in_result.is_subset(&mentioned)
+        };
         let direct: std::collections::BTreeSet<SymbolId> = {
             let tt = self.context.type_table.borrow();
             params
@@ -6788,7 +6852,11 @@ impl<'a> AstLowering<'a> {
             self.collect_type_param_symbols(*param, 0, &mut callback_params);
             !callback_params.is_empty()
         });
-        if mentioned.is_subset(&direct) && primitive_directs && !generic_callback {
+        if mentioned.is_subset(&direct)
+            && primitive_directs
+            && !generic_callback
+            && !context_binds_result
+        {
             return Vec::new();
         }
         // A structure argument (`{iterator: ..}`) for a generic parameter is
@@ -6811,6 +6879,10 @@ impl<'a> AstLowering<'a> {
             return Vec::new();
         }
         self.infer_call_type_arguments(callee_symbol, arguments)
+    }
+
+    fn mentions_type_param(&self, ty: TypeId) -> bool {
+        self.type_mentions_type_param(&self.context.type_table.borrow(), ty)
     }
 
     /// A call's return type with the type arguments it was specialized with
