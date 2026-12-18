@@ -1907,6 +1907,44 @@ class Main {
     }
 
     #[test]
+    fn a_generic_build_takes_its_own_allowance_once_the_ambient_deadline_has_passed() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            use crate::macro_system::budget;
+            use std::time::{Duration, Instant};
+            let root = std::env::temp_dir().join(format!(
+                "rayzor-generic-build-budget-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let _allowance = budget::limit(Some(Duration::from_secs(60)));
+            budget::adopt(Some(Instant::now() - Duration::from_secs(1)));
+            let errors = type_errors_of(
+                &root,
+                "import haxe.macro.Context;
+import haxe.macro.Expr;
+class Target { public var n:Int; public function new(n:Int) this.n = n; }
+@:genericBuild(Builder.make()) class Built<T> {}
+class Builder {
+  public static macro function make():ComplexType {
+    var total = 0;
+    for (i in 0...5000) total += i;
+    return macro : Target;
+  }
+}
+class Main {
+  static function main() {
+    var built = new Built<Int>(5);
+    var n:Int = built.n;
+  }
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
     fn a_call_binds_a_type_parameter_only_its_result_names_from_the_context() {
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             let root = std::env::temp_dir()

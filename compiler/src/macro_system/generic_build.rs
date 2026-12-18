@@ -33,6 +33,7 @@ impl GenericBuildEngine {
         span: parser::Span,
         typer: &mut dyn super::context_api::MacroTyper,
     ) -> Result<GenericBuildResult, MacroError> {
+        let _budget = super::budget::invocation();
         let location = super::errors::span_to_location(span);
         let call = info
             .class

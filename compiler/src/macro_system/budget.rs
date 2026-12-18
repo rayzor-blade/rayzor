@@ -115,6 +115,8 @@ impl Drop for Invocation {
 }
 
 /// Each top-level macro gets the configured allowance; nested work shares it.
+/// Every entry that starts macro evaluation takes one, so earlier work in the
+/// same pass does not count against the macro.
 pub fn invocation() -> Invocation {
     if IN_MACRO.with(|active| active.replace(true)) {
         return Invocation(None);

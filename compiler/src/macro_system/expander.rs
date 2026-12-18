@@ -1589,6 +1589,7 @@ pub fn run_generation_hooks(
     files: &[HaxeFile],
     class_registry: ClassRegistry,
 ) -> Result<Vec<MacroDiagnostic>, MacroError> {
+    let _budget = super::budget::invocation();
     let context = class_registry.macro_context();
     let types = MacroValue::array(files.iter().flat_map(module_types).collect());
     let mut interp = MacroInterpreter::with_class_registry(
