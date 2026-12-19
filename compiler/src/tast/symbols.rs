@@ -925,13 +925,19 @@ impl SymbolTable {
         let Some(ids) = self.symbols_by_simple_name.get(&name) else {
             return Vec::new();
         };
+        let matching = |id: &SymbolId| {
+            self.get_symbol(*id)
+                .filter(|s| s.name == name && predicate(s))
+        };
+        // Ids are recorded in creation order, so the list is almost always
+        // already ordered and free of repeats.
+        if ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return ids.iter().filter_map(matching).collect();
+        }
         let mut ids = ids.clone();
         ids.sort_unstable();
         ids.dedup();
-        ids.into_iter()
-            .filter_map(|id| self.get_symbol(id))
-            .filter(|s| s.name == name && predicate(s))
-            .collect()
+        ids.iter().filter_map(matching).collect()
     }
 
     pub fn find_symbols<F>(&self, predicate: F) -> Vec<&Symbol>
