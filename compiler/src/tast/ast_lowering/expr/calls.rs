@@ -973,24 +973,22 @@ impl<'a> AstLowering<'a> {
             self.context.string_interner.get(method_name),
         ) {
             let expected_qname = format!("{}.{}", class_qname, method_name_str);
-            if let Some(sym) = self
-                .context
-                .symbol_table
-                .find_symbols_named(method_name, |sym| {
-                    // A placeholder an earlier attempt made is not the method.
-                    sym.kind == crate::tast::symbols::SymbolKind::Function
-                        && sym.name == method_name
-                        && !sym
-                            .flags
-                            .contains(crate::tast::SymbolFlags::METHOD_PLACEHOLDER)
-                        && sym
-                            .qualified_name
-                            .and_then(|qn| self.context.string_interner.get(qn))
-                            .map(|qn| qn == expected_qname)
-                            .unwrap_or(false)
-                })
-                .into_iter()
-                .next()
+            // A name no symbol carries was never interned.
+            if let Some(expected) = self.context.string_interner.get_id(&expected_qname)
+                && let Some(sym) = self
+                    .context
+                    .symbol_table
+                    .find_symbols_named(method_name, |sym| {
+                        // A placeholder an earlier attempt made is not the method.
+                        sym.kind == crate::tast::symbols::SymbolKind::Function
+                            && sym.name == method_name
+                            && !sym
+                                .flags
+                                .contains(crate::tast::SymbolFlags::METHOD_PLACEHOLDER)
+                            && sym.qualified_name == Some(expected)
+                    })
+                    .into_iter()
+                    .next()
             {
                 return Some(sym.id);
             }
