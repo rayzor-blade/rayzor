@@ -148,6 +148,17 @@ pub(crate) fn record(
             })
             .map(|s| s.definition_location.byte_offset as usize),
     );
+    // Where each local or parameter of this file is first declared, by name.
+    let mut shadowing = std::collections::HashMap::<&str, usize>::new();
+    for symbol in unit.symbol_table.all_symbols().filter(|s| {
+        matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter)
+            && s.definition_location.file_id == file_id
+    }) {
+        if let Some(name) = unit.string_interner.get(symbol.name) {
+            let first = shadowing.entry(name).or_insert(usize::MAX);
+            *first = (*first).min(symbol.definition_location.byte_offset as usize);
+        }
+    }
     for (index, token) in tokens
         .iter()
         .enumerate()
@@ -173,12 +184,10 @@ pub(crate) fn record(
         } else {
             // A missing expression reference must not turn a shadowing local
             // into a similarly named type from another module.
-            if unit.symbol_table.all_symbols().any(|s| {
-                matches!(s.kind, SymbolKind::Variable | SymbolKind::Parameter)
-                    && unit.string_interner.get(s.name) == Some(name)
-                    && s.definition_location.file_id == file_id
-                    && s.definition_location.byte_offset as usize <= token.span.start
-            }) {
+            if shadowing
+                .get(name)
+                .is_some_and(|&first| first <= token.span.start)
+            {
                 continue;
             }
             visible.get(name).and_then(|path| types.get(path))
