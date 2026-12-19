@@ -10,6 +10,7 @@ thread_local! {
     static ALLOWANCE: Cell<Option<Duration>> = const { Cell::new(None) };
     static IN_MACRO: Cell<bool> = const { Cell::new(false) };
     static PREVIEW: Cell<bool> = const { Cell::new(false) };
+    static ABANDON_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// A suspended compiler task's macro allowance; paused time is not execution.
@@ -20,6 +21,7 @@ pub struct State {
     active: bool,
     ticks: u32,
     preview: bool,
+    abandon_at: Option<Instant>,
 }
 
 /// When this thread's budget runs out, if it has one.
@@ -43,6 +45,34 @@ pub fn replace_state(state: State) -> State {
         active: IN_MACRO.replace(state.active),
         ticks: TICKS.replace(state.ticks),
         preview: PREVIEW.replace(state.preview),
+        abandon_at: ABANDON_AT.replace(state.abandon_at),
+    }
+}
+
+/// The unwind payload that ends a pass which ran past its limit.
+pub struct Abandoned;
+
+/// Restores the previous limit when dropped.
+pub struct Abandon(Option<Instant>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        ABANDON_AT.set(self.0);
+    }
+}
+
+/// Ends this thread's pass with an `Abandoned` unwind at the first check after
+/// `limit`, for a provisional pass whose result is worth little once it is late.
+pub fn abandon_after(limit: Duration) -> Abandon {
+    Abandon(ABANDON_AT.replace(Some(Instant::now() + limit)))
+}
+
+/// Unwinds with `Abandoned` when the pass has run past its limit.
+pub fn abandon_if_late() {
+    if let Some(at) = ABANDON_AT.get()
+        && Instant::now() >= at
+    {
+        std::panic::resume_unwind(Box::new(Abandoned));
     }
 }
 
@@ -133,15 +163,18 @@ pub fn exhausted() -> bool {
         return true;
     }
     crate::cooperative::checkpoint();
-    let Some(deadline) = DEADLINE.with(Cell::get) else {
-        return false;
-    };
     let tick = TICKS.with(|t| {
         let n = t.get().wrapping_add(1);
         t.set(n);
         n
     });
-    tick % 1024 == 0 && Instant::now() >= deadline
+    if tick % 1024 != 0 {
+        return false;
+    }
+    abandon_if_late();
+    DEADLINE
+        .with(Cell::get)
+        .is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 #[cfg(test)]
@@ -161,6 +194,19 @@ mod tests {
         }
         assert!(!previewing());
         assert!(ALLOWANCE.get().is_none());
+    }
+
+    #[test]
+    fn a_late_pass_unwinds_and_the_limit_follows_its_suspended_task() {
+        let late = abandon_after(Duration::ZERO);
+        let caught = std::panic::catch_unwind(abandon_if_late).expect_err("late");
+        assert!(caught.is::<Abandoned>());
+        let suspended = replace_state(State::default());
+        abandon_if_late();
+        let _ = replace_state(suspended);
+        assert!(std::panic::catch_unwind(abandon_if_late).is_err());
+        drop(late);
+        abandon_if_late();
     }
 
     #[test]

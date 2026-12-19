@@ -12,6 +12,9 @@ use compiler::{
 use serde_json::json;
 use std::{collections::HashSet, path::PathBuf};
 
+/// The longest a provisional pass runs before it is dropped.
+const LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub(crate) fn infer(
     context: &crate::context::LspContext,
     uri: &str,
@@ -21,6 +24,8 @@ pub(crate) fn infer(
 ) -> Option<Snapshot> {
     let started = std::time::Instant::now();
     let _preview = compiler::macro_system::budget::preview();
+    // Past this a preview no longer answers sooner than the full pass would.
+    let _late = compiler::macro_system::budget::abandon_after(LIMIT);
     let filename = crate::context::uri_to_path(uri);
     let mut preprocessor = parser::preprocessor::PreprocessorConfig::default();
     preprocessor.add_defines(config.user_defines.iter().chain(&config.extra_defines));

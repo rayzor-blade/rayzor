@@ -508,6 +508,7 @@ impl<'a> AstLowering<'a> {
         expression: &Expr,
     ) -> LoweringResult<TypedExpression> {
         crate::cooperative::checkpoint();
+        crate::macro_system::budget::abandon_if_late();
         if let Some(desugared) = Self::desugar_safe_navigation(expression) {
             return self.lower_expression(&desugared);
         }
