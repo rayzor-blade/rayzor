@@ -500,6 +500,8 @@ pub struct TypeTable {
 
     /// Intersections not yet merged into the structure they denote.
     unmerged_intersections: Vec<TypeId>,
+    /// The `TypeAlias` types in creation order; not saved, rebuilt on load.
+    alias_types: Vec<TypeId>,
 
     /// Generic instances cache for performance
     generic_cache: BTreeMap<(TypeId, Vec<TypeId>), TypeId>,
@@ -646,6 +648,7 @@ impl TypeTable {
             placeholder_targets: BTreeMap::new(),
             pending_placeholders: Vec::new(),
             unmerged_intersections: Vec::new(),
+            alias_types: Vec::new(),
             usage_stats,
             string_interner: StringInterner::new(),
             type_cache: Rc::new(TypeCache::new()),
@@ -700,6 +703,7 @@ impl TypeTable {
             placeholder_targets: BTreeMap::new(),
             pending_placeholders: Vec::new(),
             unmerged_intersections: Vec::new(),
+            alias_types: Vec::new(),
             usage_stats,
             string_interner: StringInterner::new(),
             type_cache: Rc::new(TypeCache::new()),
@@ -771,6 +775,13 @@ impl TypeTable {
     pub(crate) fn restore_pending_placeholders(&mut self, mut pending: Vec<(String, TypeId)>) {
         pending.append(&mut self.pending_placeholders);
         self.pending_placeholders = pending;
+    }
+
+    /// The `TypeAlias` types, in the order `iter` yields them.
+    pub fn alias_types(&self) -> impl Iterator<Item = (TypeId, &Type)> {
+        self.alias_types
+            .iter()
+            .map(|&id| (id, self.types[id.as_raw() as usize]))
     }
 
     /// Iterate over all types in the table
@@ -870,6 +881,9 @@ impl TypeTable {
         self.usage_stats.insert(type_id, TypeUsageStats::default());
         if matches!(static_type_ref.kind, TypeKind::Intersection { .. }) {
             self.unmerged_intersections.push(type_id);
+        }
+        if matches!(static_type_ref.kind, TypeKind::TypeAlias { .. }) {
+            self.alias_types.push(type_id);
         }
 
         type_id
@@ -1728,6 +1742,7 @@ impl serde::Serialize for TypeTable {
             placeholder_targets,
             pending_placeholders,
             unmerged_intersections,
+            alias_types: _,
             generic_cache,
             usage_stats,
             common_types,
@@ -1759,7 +1774,7 @@ impl<'de> serde::Deserialize<'de> for TypeTable {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let loaded = LoadedTypeTable::deserialize(deserializer)?;
         let arena = TypedArena::with_capacity(loaded.types.len().max(64));
-        let types = loaded
+        let types: Vec<&'static Type> = loaded
             .types
             .into_iter()
             .map(|ty| {
@@ -1768,6 +1783,12 @@ impl<'de> serde::Deserialize<'de> for TypeTable {
                 let stored: &'static Type = unsafe { std::mem::transmute(stored) };
                 stored
             })
+            .collect();
+        let alias_types = types
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| matches!(ty.kind, TypeKind::TypeAlias { .. }))
+            .map(|(index, _)| TypeId::from_raw(index as u32))
             .collect();
         Ok(TypeTable {
             arena,
@@ -1782,6 +1803,7 @@ impl<'de> serde::Deserialize<'de> for TypeTable {
             placeholder_targets: loaded.placeholder_targets,
             pending_placeholders: loaded.pending_placeholders,
             unmerged_intersections: loaded.unmerged_intersections,
+            alias_types,
             generic_cache: loaded.generic_cache,
             usage_stats: loaded.usage_stats,
             common_types: loaded.common_types,
@@ -1938,6 +1960,27 @@ mod tests {
         assert!(table.dynamic_type().is_valid());
 
         assert!(table.len() >= 6); // At least the primitive types
+    }
+
+    #[test]
+    fn alias_types_follow_creation_order_and_survive_a_save() {
+        let mut table = TypeTable::new();
+        let int = table.int_type();
+        let alias = |table: &mut TypeTable, symbol: u32| {
+            table.create_type(TypeKind::TypeAlias {
+                symbol_id: SymbolId::from_raw(symbol),
+                target_type: int,
+                type_args: Vec::new(),
+            })
+        };
+        let first = alias(&mut table, 1);
+        table.create_type(TypeKind::Array { element_type: int });
+        let second = alias(&mut table, 2);
+        let ids = |table: &TypeTable| table.alias_types().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(&table), [first, second]);
+        let saved = postcard::to_allocvec(&table).expect("the table saves");
+        let loaded: TypeTable = postcard::from_bytes(&saved).expect("the table loads");
+        assert_eq!(ids(&loaded), [first, second]);
     }
 
     #[test]

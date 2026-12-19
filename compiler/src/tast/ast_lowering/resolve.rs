@@ -1457,9 +1457,12 @@ impl<'a> AstLowering<'a> {
     /// recovery, `infer_expression_type`'s `FieldAccess` shape-read loop
     /// can't recognise the receiver as Anonymous and falls through to the
     /// Dynamic fallback in `infer_builtin_method_type`.
-    pub(crate) fn find_typedef_anonymous_target_by_qname(&self, qname: &str) -> Option<TypeId> {
+    pub(crate) fn find_typedef_anonymous_target_by_qname(
+        &self,
+        qname: crate::tast::InternedString,
+    ) -> Option<TypeId> {
         let type_table = self.context.type_table.borrow();
-        for (_tid, ti) in type_table.iter() {
+        for (_tid, ti) in type_table.alias_types() {
             if let crate::tast::core::TypeKind::TypeAlias {
                 symbol_id,
                 target_type,
@@ -1470,11 +1473,7 @@ impl<'a> AstLowering<'a> {
                     .context
                     .symbol_table
                     .get_symbol(*symbol_id)
-                    .and_then(|s| {
-                        s.qualified_name
-                            .and_then(|n| self.context.string_interner.get(n))
-                    })
-                    == Some(qname);
+                    .is_some_and(|s| s.qualified_name == Some(qname));
                 if matches {
                     let mut resolved = *target_type;
                     let mut hops = 0;

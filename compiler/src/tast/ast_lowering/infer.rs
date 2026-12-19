@@ -767,14 +767,11 @@ impl<'a> AstLowering<'a> {
                                     .context
                                     .symbol_table
                                     .get_symbol(*symbol_id)
-                                    .and_then(|s| {
-                                        s.qualified_name
-                                            .and_then(|n| self.context.string_interner.get(n))
-                                    })
-                                    .map(|s| s.to_string());
+                                    .and_then(|s| s.qualified_name)
+                                    .filter(|n| self.context.string_interner.get(*n).is_some());
                                 if let Some(qname) = qname {
                                     if let Some(anon_ty) =
-                                        self.find_typedef_anonymous_target_by_qname(&qname)
+                                        self.find_typedef_anonymous_target_by_qname(qname)
                                     {
                                         pending.push((anon_ty, through_constraint));
                                     }
