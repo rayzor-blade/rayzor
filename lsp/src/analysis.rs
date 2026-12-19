@@ -1056,23 +1056,66 @@ pub fn first_markup_cursor(text: &str) -> Option<u32> {
     Some(text[..token.span.start].chars().count() as u32 + 1)
 }
 
+/// The inline markup literals of a text, or `None` when it does not lex.
+type Markup = Option<Vec<String>>;
+
+thread_local! {
+    /// The markup of the last few texts asked about: a snapshot asks about every
+    /// name in a document, which should lex it once.
+    static MARKUP: std::cell::RefCell<Vec<(u64, Markup)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn fingerprint(text: &str) -> u64 {
+    const MIX: u64 = 0x517c_c1b7_2722_0a95;
+    let mut hash = text.len() as u64;
+    let (words, rest) = text.as_bytes().as_chunks::<8>();
+    for word in words {
+        hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(MIX);
+    }
+    for &byte in rest {
+        hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(MIX);
+    }
+    hash
+}
+
+fn markup_literals(text: &str) -> Markup {
+    let tokens = parser::lexer::Lexer::new(text).tokenize().ok()?;
+    Some(
+        tokens
+            .iter()
+            .filter(|token| token.kind == parser::token::TokenKind::MarkupLit)
+            .filter_map(|token| text.get(token.span.start..token.span.end))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 /// Whether `name` is written as a word inside an inline markup literal of `text`.
 pub fn named_in_markup(text: &str, name: &str) -> bool {
-    let Ok(tokens) = parser::lexer::Lexer::new(text).tokenize() else {
-        return true;
-    };
-    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    tokens
-        .iter()
-        .filter(|token| token.kind == parser::token::TokenKind::MarkupLit)
-        .filter_map(|token| text.get(token.span.start..token.span.end))
-        .any(|markup| {
+    let key = fingerprint(text);
+    MARKUP.with_borrow_mut(|cache| {
+        let at = match cache.iter().position(|(held, _)| *held == key) {
+            Some(at) => at,
+            None => {
+                if cache.len() == 8 {
+                    cache.remove(0);
+                }
+                cache.push((key, markup_literals(text)));
+                cache.len() - 1
+            }
+        };
+        let Some(literals) = &cache[at].1 else {
+            return true;
+        };
+        let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        literals.iter().any(|markup| {
             markup.match_indices(name).any(|(at, _)| {
                 let before = markup[..at].bytes().next_back();
                 let after = markup.as_bytes().get(at + name.len()).copied();
                 !before.is_some_and(word) && !after.is_some_and(word)
             })
         })
+    })
 }
 
 /// Whether the cursor at (line, col) is inside a string literal's text, or inside a
