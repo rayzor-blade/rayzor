@@ -1509,12 +1509,10 @@ pub fn stdlib_member_completions(
                         return None;
                     }
                     let detail = compiler::macro_system::printer::Printer::new().print_expr(
-                        &compiler::macro_system::MacroValue::Expr(std::sync::Arc::new(
-                            parser::Expr {
-                                kind: expr,
-                                span: field.span,
-                            },
-                        )),
+                        &compiler::macro_system::MacroValue::expr(parser::Expr {
+                            kind: expr,
+                            span: field.span,
+                        }),
                     );
                     Some(CompletionEntry {
                         label: name,

@@ -876,7 +876,7 @@ fn test_reification_simple_expr() {
     // Should produce MacroValue::Expr containing the int literal
     match result {
         MacroValue::Expr(e) => {
-            assert!(matches!(e.kind, ExprKind::Int(42)));
+            assert!(matches!(e.read().kind, ExprKind::Int(42)));
         }
         _ => panic!("expected Expr value from reification"),
     }
@@ -890,7 +890,7 @@ fn test_reification_string_expr() {
 
     match result {
         MacroValue::Expr(e) => {
-            assert!(matches!(e.kind, ExprKind::String(ref s) if s == "hello"));
+            assert!(matches!(e.read().kind, ExprKind::String(ref s) if s == "hello"));
         }
         _ => panic!("expected Expr value"),
     }
@@ -913,7 +913,7 @@ fn test_reification_preserves_structure() {
 
     match result {
         MacroValue::Expr(e) => {
-            assert!(matches!(e.kind, ExprKind::Binary { .. }));
+            assert!(matches!(e.read().kind, ExprKind::Binary { .. }));
         }
         _ => panic!("expected Expr value"),
     }

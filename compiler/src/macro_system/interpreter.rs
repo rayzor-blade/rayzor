@@ -1628,7 +1628,7 @@ impl MacroInterpreter {
                     // $kind{expr} — evaluate the arg and splice
                     let val = self.eval_expr(arg_expr)?;
                     let result_expr = ReificationEngine::splice_value(name, val, expr.span)?;
-                    Ok(MacroValue::Expr(Arc::new(result_expr)))
+                    Ok(MacroValue::expr(result_expr))
                 } else {
                     // $name — lookup in environment
                     self.env.get(name).ok_or(MacroError::UndefinedVariable {
@@ -1806,7 +1806,7 @@ impl MacroInterpreter {
             ExprKind::Field {
                 expr: base, field, ..
             } => {
-                // Direct bindings propagate field writes through shared aliases.
+                // Direct bindings write through to every alias.
                 let base_var_name = match &base.kind {
                     ExprKind::This => Some("this"),
                     ExprKind::Ident(name) => Some(name.as_str()),
@@ -1819,12 +1819,7 @@ impl MacroInterpreter {
                 }
                 // Fallback: complex base expressions (e.g. a.b.field = value)
                 let mut base_val = self.eval_expr(base)?;
-                let old = base_val.clone();
                 if base_val.set_field(field, new_val.clone()) {
-                    if !old.same_reference(&base_val) {
-                        self.replace_references(&old, &base_val);
-                        self.assign_base(base, base_val)?;
-                    }
                     Ok(new_val)
                 } else {
                     Err(MacroError::TypeError {
@@ -1877,54 +1872,9 @@ impl MacroInterpreter {
     }
 
     fn mutate_object_field(&mut self, name: &str, field: &str, value: MacroValue) -> bool {
-        let Some(old) = self.env.get(name) else {
-            return false;
-        };
-        let mut new = old.clone();
-        if !new.set_field(field, value) {
-            return false;
-        }
-        self.replace_references(&old, &new);
-        true
-    }
-
-    /// Repoint every alias of the expression `old` at its new copy `new`.
-    /// Objects, arrays and maps are written in place and need no repointing.
-    fn replace_references(&mut self, old: &MacroValue, new: &MacroValue) {
-        if !matches!(old, MacroValue::Expr(_)) || old.same_reference(new) {
-            return;
-        }
-        let mut updates = super::value::ReferenceUpdates::new();
-        self.env.replace_references_with(old, new, &mut updates);
-        for frame in &mut self.call_frames {
-            frame.replace_references_with(old, new, &mut updates);
-        }
-        if let Some(registry) = &self.class_registry {
-            registry.replace_static_references(old, new, &mut updates);
-        }
-    }
-
-    /// Re-assign a base expression after mutation
-    fn assign_base(&mut self, base: &Expr, value: MacroValue) -> Result<(), MacroError> {
-        match &base.kind {
-            ExprKind::Ident(name) => {
-                if !self.env.contains(name)
-                    && matches!(self.env.get("this"), Some(MacroValue::Object(this)) if this.read().contains_key(name))
-                    && self.mutate_object_field("this", name, value.clone())
-                {
-                    return Ok(());
-                }
-                if !self.env.set(name, value.clone()) {
-                    self.write_class_static(name, value);
-                }
-                Ok(())
-            }
-            ExprKind::This => {
-                self.env.set("this", value);
-                Ok(())
-            }
-            _ => Ok(()), // nested assignments on temporaries are discarded
-        }
+        self.env
+            .get(name)
+            .is_some_and(|mut held| held.set_field(field, value))
     }
 
     /// `super.method(args)`: the parent of the running class declares `method`.
@@ -2481,10 +2431,10 @@ impl MacroInterpreter {
         }
         let rebuilt = MacroValue::Enum(enum_name.clone(), variant.clone(), Arc::new(mapped));
         if let MacroValue::Expr(original) = &e {
-            return Ok(MacroValue::Expr(Arc::new(super::expr_adt::expr_of(
+            return Ok(MacroValue::expr(super::expr_adt::expr_of(
                 &rebuilt,
-                original.span,
-            ))));
+                original.peek().span,
+            )));
         }
         Ok(MacroValue::object(ObjectFields::from([
             ("expr".into(), rebuilt),
@@ -3059,7 +3009,6 @@ impl MacroInterpreter {
         let updated = cell.map(|cell| cell.lock().expect("macro variable lock poisoned").clone());
         self.updated_this = None;
         if let Some((old, new)) = this.zip(updated) {
-            self.replace_references(&old, &new);
             if !old.haxe_equals(&new) {
                 self.updated_this = Some(new);
             }
@@ -6130,7 +6079,7 @@ impl MacroInterpreter {
             let typed = self
                 .ctx_mut()
                 .ok_or(MacroError::NeedsTyper { location })?
-                .type_expr(source, position)?;
+                .type_expr(&source.read(), position)?;
             if obj.get("__enum_value__") == Some(&MacroValue::Bool(true))
                 && let (Some(ty), MacroValue::Object(fields)) = (obj.get("type"), &typed)
                 && fields.read().get("t") != Some(ty)
@@ -6781,6 +6730,7 @@ impl MacroInterpreter {
             },
             MacroValue::Expr(expr) => {
                 // Field access on reified expressions (e.g., expr.expr, expr.pos)
+                let expr = expr.read();
                 match field {
                     "pos" => {
                         let position = if expr.span.start >= super::errors::NAMED_FILE_SPAN {
@@ -6921,9 +6871,9 @@ impl MacroInterpreter {
     ///
     /// The three target shapes mirror `eval_assignment`:
     /// - `Ident` — read, update, `env.set`.
-    /// - `Field` — fast path via `mutate_object_field`, fallback via
-    ///   `assign_base` on the evaluated base `MacroValue::Object`.
-    /// - `Index` — COW through `assign_base`, mirroring the `Assign` path.
+    /// - `Field` — fast path via `mutate_object_field`, fallback on the
+    ///   evaluated base value.
+    /// - `Index` — written in place, mirroring the `Assign` path.
     fn eval_inc_dec(
         &mut self,
         op: &UnaryOp,
@@ -7617,8 +7567,7 @@ impl MacroInterpreter {
             parser::Pattern::Const(Expr {
                 kind: ExprKind::Macro(pattern),
                 ..
-            }) => self
-                .match_quoted_value(value, &MacroValue::Expr(Arc::new(pattern.as_ref().clone()))),
+            }) => self.match_quoted_value(value, &MacroValue::expr(pattern.as_ref().clone())),
 
             parser::Pattern::Const(expr)
                 if matches!(
@@ -9152,6 +9101,48 @@ class Probe {
             result
         };
         (run(false), run(true))
+    }
+
+    #[test]
+    fn expression_writes_reach_every_alias_on_both_engines() {
+        let source = r#"class P {
+            public static macro function through_locals():String {
+                var a = macro 1;
+                var b = a;
+                var held = [a];
+                var box = { inner: a };
+                a.expr = (macro 2).expr;
+                return Std.string(b.expr) + Std.string(held[0].expr) + Std.string(box.inner.expr);
+            }
+            public static macro function through_a_call():String {
+                var a = macro 1;
+                var b = a;
+                rewrite(a);
+                return Std.string(b.expr);
+            }
+            static function rewrite(e:Expr):Void {
+                e.expr = (macro 7).expr;
+            }
+        }"#;
+        for name in ["through_locals", "through_a_call"] {
+            let (interpreted, compiled) = on_both_engines_with_classes(source, name, Vec::new());
+            let (interpreted, compiled) = (interpreted.unwrap(), compiled.unwrap());
+            assert_eq!(
+                interpreted.to_display_string(),
+                compiled.to_display_string(),
+                "{name}: the engines disagree"
+            );
+        }
+        let (interpreted, _) = on_both_engines_with_classes(source, "through_locals", Vec::new());
+        assert_eq!(
+            interpreted.unwrap().to_display_string(),
+            "EConst(CInt(2,null))EConst(CInt(2,null))EConst(CInt(2,null))"
+        );
+        let (interpreted, _) = on_both_engines_with_classes(source, "through_a_call", Vec::new());
+        assert_eq!(
+            interpreted.unwrap().to_display_string(),
+            "EConst(CInt(7,null))"
+        );
     }
 
     #[test]
@@ -12070,6 +12061,7 @@ class Probe {
         let MacroValue::Expr(expression) = value else {
             panic!("expected a quoted expression");
         };
+        let expression = expression.read();
         let ExprKind::New { args, .. } = &expression.kind else {
             panic!("expected a constructor expression");
         };
@@ -12297,7 +12289,7 @@ class Probe {
             span: parser::Span::default(),
         };
         let mut obj = ObjectFields::new();
-        obj.insert("expr".to_string(), MacroValue::Expr(Arc::new(inner)));
+        obj.insert("expr".to_string(), MacroValue::expr(inner));
         obj.insert("endPos".to_string(), MacroValue::Int(7));
         let key_obj = MacroValue::object(obj);
 
@@ -12745,6 +12737,7 @@ impl MacroInterpreter {
         match value {
             MacroValue::Object(map) => Some(map.read()),
             MacroValue::Expr(e) => {
+                let e = e.read();
                 let mut map = ObjectFields::new();
                 map.insert(
                     "expr".to_string(),

@@ -119,7 +119,7 @@ impl Primitive {
     }
 }
 
-/// Storage shared by every alias of a Haxe object, array or map.
+/// Storage shared by every alias of a Haxe object, array, map or expression.
 ///
 /// Reads take a snapshot of the current contents; a write changes the
 /// contents in place, so every alias observes it. A write copies the contents
@@ -140,9 +140,14 @@ impl<T: Send + Sync + 'static> Shared<T> {
     }
 
     pub fn new(value: T) -> Self {
+        Self::from_arc(Arc::new(value))
+    }
+
+    /// A container that starts out sharing `contents` with its other holders.
+    pub fn from_arc(contents: Arc<T>) -> Self {
         Self(Arc::new(Slot {
             owner: super::parallel::owner(),
-            contents: Mutex::new(Arc::new(value)),
+            contents: Mutex::new(contents),
         }))
     }
 
@@ -286,8 +291,9 @@ pub enum MacroValue {
     /// Enum value: (enum_name, variant_name, args)
     Enum(Arc<str>, Arc<str>, Arc<Vec<MacroValue>>),
 
-    /// A reified AST expression node, copied on write
-    Expr(Arc<Expr>),
+    /// A reified AST expression node. Aliases share one cell, so a write to
+    /// its `expr` or `pos` is seen through every alias.
+    Expr(Shared<Expr>),
 
     /// A reference to a resolved type in the compiler
     Type(TypeId),
@@ -300,51 +306,6 @@ pub enum MacroValue {
 
     /// A source position value
     Position(SourceLocation),
-}
-
-/// Repoints aliases of an expression whose field was written: expressions are
-/// copied on write, so the containers and variables holding the old copy are
-/// updated to the new one. Each container and variable is visited once.
-#[derive(Default)]
-pub(crate) struct ReferenceUpdates {
-    visited: std::collections::HashSet<usize>,
-    // Holds every visited container so its address is not reused mid-walk.
-    retained: Vec<MacroValue>,
-}
-
-impl ReferenceUpdates {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn replace_binding(
-        &mut self,
-        binding: &super::environment::VariableBinding,
-        old: &MacroValue,
-        new: &MacroValue,
-    ) {
-        if !self
-            .visited
-            .insert(Arc::as_ptr(binding) as *const () as usize)
-        {
-            return;
-        }
-        // Captures can refer back to their own function's binding.
-        let mut value = binding
-            .lock()
-            .expect("macro variable lock poisoned")
-            .clone();
-        if value.replace_reference(old, new, self) {
-            *binding.lock().expect("macro variable lock poisoned") = value;
-        }
-    }
-}
-
-#[inline]
-fn scan_checkpoint(index: usize) {
-    if index.is_multiple_of(128) {
-        crate::cooperative::poll();
-    }
 }
 
 impl MacroValue {
@@ -367,6 +328,17 @@ impl MacroValue {
             MacroValue::Abstract(_, inner) => inner.holds_shared(),
             _ => false,
         }
+    }
+
+    /// A reified expression of its own.
+    pub fn expr(expression: Expr) -> Self {
+        Self::Expr(Shared::new(expression))
+    }
+
+    /// A reified expression of its own that starts out sharing `expression`'s
+    /// storage with whoever else holds it.
+    pub fn expr_shared(expression: Arc<Expr>) -> Self {
+        Self::Expr(Shared::from_arc(expression))
     }
 
     pub fn array(values: Vec<MacroValue>) -> Self {
@@ -410,7 +382,7 @@ impl MacroValue {
             (Self::Object(a), Self::Object(b)) => a.ptr_eq(b),
             (Self::Array(a), Self::Array(b)) => a.ptr_eq(b),
             (Self::Map(a), Self::Map(b)) => a.ptr_eq(b),
-            (Self::Expr(a), Self::Expr(b)) => Arc::ptr_eq(a, b),
+            (Self::Expr(a), Self::Expr(b)) => a.ptr_eq(b),
             (Self::Function(a), Self::Function(b)) => Arc::ptr_eq(a, b),
             (Self::Abstract(owner, a), Self::Abstract(other, b)) => {
                 owner == other && Arc::ptr_eq(a, b)
@@ -639,114 +611,7 @@ impl MacroValue {
         })
     }
 
-    /// Repoint aliases of the expression `old` at `new`. Containers are updated
-    /// in place; returns whether `self` itself must be replaced.
-    pub(crate) fn replace_reference(
-        &mut self,
-        old: &Self,
-        new: &Self,
-        updates: &mut ReferenceUpdates,
-    ) -> bool {
-        if self.same_reference(old) {
-            *self = new.clone();
-            return true;
-        }
-        match self {
-            Self::Abstract(_, inner) => {
-                let mut value = (**inner).clone();
-                if value.replace_reference(old, new, updates) {
-                    *inner = Arc::new(value);
-                    return true;
-                }
-                false
-            }
-            Self::Function(function) => {
-                for (i, binding) in function.captures.values().enumerate() {
-                    scan_checkpoint(i);
-                    updates.replace_binding(binding, old, new);
-                }
-                false
-            }
-            Self::Enum(_, _, values) => {
-                let mut changed = false;
-                let mut replacement = values.as_ref().clone();
-                for (i, value) in replacement.iter_mut().enumerate() {
-                    scan_checkpoint(i);
-                    changed |= value.replace_reference(old, new, updates);
-                }
-                if changed {
-                    *values = Arc::new(replacement);
-                }
-                changed
-            }
-            Self::Object(fields) => {
-                if updates.visited.insert(fields.address()) {
-                    updates.retained.push(Self::Object(fields.clone()));
-                    let changes: Vec<_> = fields
-                        .read()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (key, value))| {
-                            scan_checkpoint(i);
-                            let mut value = value.clone();
-                            value
-                                .replace_reference(old, new, updates)
-                                .then(|| (key.clone(), value))
-                        })
-                        .collect();
-                    if !changes.is_empty() {
-                        fields.write(|fields| fields.extend(changes));
-                    }
-                }
-                false
-            }
-            Self::Array(values) => {
-                if updates.visited.insert(values.address()) {
-                    updates.retained.push(Self::Array(values.clone()));
-                    let changes: Vec<_> = values
-                        .read()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, value)| {
-                            scan_checkpoint(i);
-                            let mut value = value.clone();
-                            value
-                                .replace_reference(old, new, updates)
-                                .then_some((i, value))
-                        })
-                        .collect();
-                    if !changes.is_empty() {
-                        values.write(|values| {
-                            for (i, value) in changes {
-                                values[i] = value;
-                            }
-                        });
-                    }
-                }
-                false
-            }
-            Self::Map(entries) => {
-                if updates.visited.insert(entries.address()) {
-                    updates.retained.push(Self::Map(entries.clone()));
-                    let mut replacement = entries.read().to_vec();
-                    let mut changed = false;
-                    for (i, (key, value)) in replacement.iter_mut().enumerate() {
-                        scan_checkpoint(i);
-                        changed |= key.replace_reference(old, new, updates);
-                        changed |= value.replace_reference(old, new, updates);
-                    }
-                    if changed {
-                        entries.set(replacement.into());
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// Write a field of an object, in place, or of a reified expression, which
-    /// yields a new expression the caller propagates.
+    /// Write a field of an object or of a reified expression, in place.
     pub(crate) fn set_field(&mut self, field: &str, value: Self) -> bool {
         match self {
             Self::Object(fields) => {
@@ -767,20 +632,21 @@ impl MacroValue {
             }
             Self::Expr(expression) => match (field, value) {
                 ("expr", value) => {
-                    let Some(replacement) = super::expr_adt::try_expr_of(&value, expression.span)
-                    else {
+                    let span = expression.peek().span;
+                    let Some(replacement) = super::expr_adt::try_expr_of(&value, span) else {
                         return false;
                     };
-                    *Arc::make_mut(expression) = replacement;
+                    expression.set(replacement);
                     true
                 }
                 ("pos", Self::Position(position)) => {
-                    let expression = Arc::make_mut(expression);
-                    let length = expression.span.end.saturating_sub(expression.span.start);
-                    expression.span = parser::Span::new(
-                        position.byte_offset as usize,
-                        position.byte_offset as usize + length,
-                    );
+                    expression.write(|expression| {
+                        let length = expression.span.end.saturating_sub(expression.span.start);
+                        expression.span = parser::Span::new(
+                            position.byte_offset as usize,
+                            position.byte_offset as usize + length,
+                        );
+                    });
                     true
                 }
                 _ => false,
@@ -916,10 +782,10 @@ impl MacroValue {
         }
     }
 
-    /// Try to get as an Expr reference
-    pub fn as_expr(&self) -> Option<&Expr> {
+    /// The expression's contents at this moment.
+    pub fn as_expr(&self) -> Option<Arc<Expr>> {
         match self {
-            MacroValue::Expr(e) => Some(e),
+            MacroValue::Expr(e) => Some(e.read()),
             _ => None,
         }
     }

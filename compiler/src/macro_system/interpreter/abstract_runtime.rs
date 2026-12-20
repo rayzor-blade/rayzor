@@ -738,6 +738,7 @@ impl MacroInterpreter {
         pattern: &MacroValue,
     ) -> Result<bool, MacroError> {
         if let MacroValue::Expr(expr) = pattern {
+            let expr = expr.read();
             match &expr.kind {
                 ExprKind::Ident(name) if name == "_" => return Ok(true),
                 ExprKind::DollarIdent { name, arg: None } => {
@@ -783,7 +784,10 @@ impl MacroInterpreter {
                 _ => {}
             }
             let actual = match value {
-                MacroValue::Expr(expr) => ast_bridge::expr_kind_to_value(&expr.kind, expr.span),
+                MacroValue::Expr(expr) => {
+                    let expr = expr.read();
+                    ast_bridge::expr_kind_to_value(&expr.kind, expr.span)
+                }
                 MacroValue::Object(object) => object
                     .read()
                     .get("expr")
@@ -898,7 +902,6 @@ impl MacroInterpreter {
         self.env.pop_scope();
         self.updated_this = None;
         if let Some((old, new)) = this.zip(updated) {
-            self.replace_references(&old, &new);
             if !old.haxe_equals(&new) {
                 self.updated_this = Some(new);
             }

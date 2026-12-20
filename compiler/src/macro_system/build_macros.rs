@@ -497,7 +497,7 @@ fn matching_shell(
 ) -> bool {
     match (before, after) {
         (MacroValue::Expr(a), MacroValue::Expr(b)) => {
-            children.push((a.clone(), b.clone()));
+            children.push((a.read(), b.read()));
             true
         }
         (MacroValue::Array(a), MacroValue::Array(b)) => {
@@ -1005,7 +1005,7 @@ fn class_field_to_build_field(field: &ClassField) -> BuildField {
             params: m
                 .params
                 .iter()
-                .map(|p| MacroValue::Expr(Arc::new(p.clone())))
+                .map(|p| MacroValue::expr(p.clone()))
                 .collect(),
             pos: super::errors::span_to_location(m.span),
         })
@@ -1192,7 +1192,7 @@ pub(crate) fn value_to_class_field(value: &MacroValue) -> Option<ClassField> {
                 // A body is opaque syntax, or an `{expr, pos}` object when
                 // its fields carry source positions.
                 let raw = match &v {
-                    MacroValue::Expr(e) => (**e).clone(),
+                    MacroValue::Expr(e) => (*e.read()).clone(),
                     MacroValue::Object(_) => super::expr_adt::try_expr_of(&v, span)?,
                     _ => return None,
                 };

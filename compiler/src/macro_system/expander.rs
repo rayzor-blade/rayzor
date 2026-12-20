@@ -1418,7 +1418,7 @@ impl MacroExpander {
         let arg_values: Vec<MacroValue> = expanded_args
             .iter()
             .map(|argument| {
-                let value = MacroValue::Expr(Arc::new(argument.clone()));
+                let value = MacroValue::expr(argument.clone());
                 self.source_file.as_deref().map_or_else(
                     || value.clone(),
                     |file| super::ast_bridge::with_source_positions(&value, file),
@@ -1660,7 +1660,7 @@ fn module_types(file: &HaxeFile) -> Vec<MacroValue> {
                         MacroValue::array(
                             m.params
                                 .iter()
-                                .map(|p| MacroValue::Expr(Arc::new(p.clone())))
+                                .map(|p| MacroValue::expr(p.clone()))
                                 .collect(),
                         ),
                     );
@@ -1734,7 +1734,7 @@ pub(crate) fn defined_declaration(
 ///
 /// Haxe source for the complete expansion; editors truncate only its hint label.
 pub(crate) fn expanded_expr_source(expr: &Expr) -> String {
-    super::printer::Printer::new().print_expr(&MacroValue::Expr(Arc::new(expr.clone())))
+    super::printer::Printer::new().print_expr(&MacroValue::expr(expr.clone()))
 }
 
 /// a Debug representation of the expression kind, so expanded macro results

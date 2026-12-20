@@ -116,7 +116,9 @@ impl MacroDefinition {
     /// type.
     pub fn bind_argument(&self, i: usize, arg: MacroValue) -> MacroValue {
         match (&arg, self.value_params.get(i)) {
-            (MacroValue::Expr(e), Some(true)) => super::expr_adt::constant_of(e).unwrap_or(arg),
+            (MacroValue::Expr(e), Some(true)) => {
+                super::expr_adt::constant_of(&e.read()).unwrap_or(arg)
+            }
             (_, Some(true)) => super::expr_adt::try_expr_of(&arg, parser::Span::default())
                 .and_then(|expr| super::expr_adt::constant_of(&expr))
                 .unwrap_or(arg),

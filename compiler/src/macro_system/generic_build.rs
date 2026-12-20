@@ -105,7 +105,7 @@ impl GenericBuildEngine {
                 parser::ExprKind::Call { args, .. } => args
                     .iter()
                     .cloned()
-                    .map(|e| super::value::MacroValue::Expr(Arc::new(e)))
+                    .map(super::value::MacroValue::expr)
                     .collect(),
                 _ => Vec::new(),
             };

@@ -47,7 +47,10 @@ fn variant(v: &MacroValue) -> Option<(&str, &[MacroValue])> {
 /// The ExprDef an expression value stands for.
 fn def_of(v: &MacroValue) -> Option<MacroValue> {
     match v {
-        MacroValue::Expr(e) => Some(expr_kind_to_value(&e.kind, e.span)),
+        MacroValue::Expr(e) => {
+            let e = e.read();
+            Some(expr_kind_to_value(&e.kind, e.span))
+        }
         MacroValue::Object(m) => m.read().get("expr").cloned(),
         MacroValue::Enum(e, _, _) if &**e == "ExprDef" => Some(v.clone()),
         _ => None,

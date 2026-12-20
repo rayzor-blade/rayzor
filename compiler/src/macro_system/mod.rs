@@ -59,7 +59,7 @@
 //! - **`context_api`**: `haxe.macro.Context` implementation
 //! - **`build_macros`**: `@:build` / `@:autoBuild` metadata processing
 //! - **`environment`**: Lexical scoping with scope stack
-//! - **`value`**: Runtime value types (MacroValue enum, Arc-based COW)
+//! - **`value`**: Runtime value types (MacroValue enum; containers and expressions are shared cells)
 //! - **`ast_bridge`**: Conversion between parser AST and macro values
 //! - **`errors`**: Macro-specific error types and diagnostics
 

@@ -93,11 +93,10 @@ impl Environment {
         }
     }
 
-    /// Write a field of a variable's value; a reified expression's new copy
-    /// replaces the old one in every alias.
-    /// Returns whether the variable and field support mutation.
+    /// Write a field of a variable's value, in place: every alias of the value
+    /// sees it. Returns whether the variable and field support mutation.
     pub fn mutate_object_field(&mut self, var_name: &str, field: &str, value: MacroValue) -> bool {
-        let Some(old) = self.get(var_name) else {
+        let Some(mut held) = self.get(var_name) else {
             return false;
         };
         if self
@@ -107,25 +106,7 @@ impl Environment {
             super::parallel::abort();
             return true;
         }
-        let mut new = old.clone();
-        if !new.set_field(field, value) {
-            return false;
-        }
-        if !old.same_reference(&new) {
-            self.replace_references_with(&old, &new, &mut super::value::ReferenceUpdates::new());
-        }
-        true
-    }
-
-    pub(crate) fn replace_references_with(
-        &mut self,
-        old: &MacroValue,
-        new: &MacroValue,
-        updates: &mut super::value::ReferenceUpdates,
-    ) {
-        for (_, binding) in &self.vars {
-            updates.replace_binding(binding, old, new);
-        }
+        held.set_field(field, value)
     }
 
     fn insert(&mut self, name: String, binding: VariableBinding) {
@@ -285,13 +266,13 @@ mod tests {
     }
 
     #[test]
-    fn expression_writes_repoint_aliases() {
+    fn expression_writes_reach_aliases() {
         let mut env = Environment::new();
         let expr = |kind| {
-            MacroValue::Expr(std::sync::Arc::new(parser::Expr {
+            MacroValue::expr(parser::Expr {
                 kind,
                 span: parser::Span::new(0, 0),
-            }))
+            })
         };
         let e = expr(parser::ExprKind::Null);
         env.define("e", e.clone());
@@ -304,7 +285,7 @@ mod tests {
         let held = env.get("holder").unwrap().as_array().unwrap()[0].clone();
         assert!(held.same_reference(&current));
         assert!(matches!(
-            current.as_expr().map(|e| &e.kind),
+            current.as_expr().map(|e| e.kind.clone()),
             Some(parser::ExprKind::Bool(true))
         ));
     }

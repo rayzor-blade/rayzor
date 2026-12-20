@@ -301,16 +301,12 @@ impl MacroInterpreter {
         value: MacroValue,
         location: SourceLocation,
     ) -> Result<(), MacroError> {
-        let old = base.clone();
-        let mut new = old.clone();
-        if !new.set_field(field, value) {
+        if !base.set_field(field, value) {
             return Err(MacroError::TypeError {
-                message: format!("cannot assign field '{field}' on {}", old.type_name()),
+                message: format!("cannot assign field '{field}' on {}", base.type_name()),
                 location,
             });
         }
-        self.replace_references(&old, &new);
-        *base = new;
         Ok(())
     }
 

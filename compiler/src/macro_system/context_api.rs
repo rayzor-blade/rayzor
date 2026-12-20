@@ -877,7 +877,7 @@ impl MacroContext {
         // The expression itself, so `Context.storeTypedExpr` can give back what
         // was typed. A real typed AST is not kept, and this round trip is what
         // the `storeTypedExpr(typeExpr(e))` idiom actually needs.
-        let source = MacroValue::Expr(Arc::new(expr.clone()));
+        let source = MacroValue::expr(expr.clone());
         obj.insert("__source__".to_string(), source.clone());
         let typed_def = match self
             .typed_literal(expr, location)
@@ -1025,7 +1025,7 @@ impl MacroContext {
         typed_receiver.insert("t".to_string(), MacroValue::Type(receiver_ty));
         typed_receiver.insert(
             "__source__".to_string(),
-            MacroValue::Expr(Arc::new((**receiver).clone())),
+            MacroValue::expr((**receiver).clone()),
         );
         Some(enum_value(
             "TypedExprDef",
@@ -1053,7 +1053,7 @@ impl MacroContext {
 
         // Extract the expression from the parsed wrapper
         if let Some(expr) = extract_body_expr(&file) {
-            Ok(MacroValue::Expr(Arc::new(expr)))
+            Ok(MacroValue::expr(expr))
         } else {
             Err(MacroError::ContextError {
                 method: "parse".to_string(),
@@ -1070,7 +1070,7 @@ impl MacroContext {
         _location: SourceLocation,
     ) -> Result<MacroValue, MacroError> {
         let expr = super::ast_bridge::value_to_expr(value);
-        Ok(MacroValue::Expr(Arc::new(expr)))
+        Ok(MacroValue::expr(expr))
     }
 
     /// `Context.getBuildFields()` — Get fields of the class being built
@@ -1306,14 +1306,7 @@ impl MacroContext {
             "getCallArguments" => Ok(self
                 .call_arguments
                 .as_ref()
-                .map(|args| {
-                    MacroValue::array(
-                        args.iter()
-                            .cloned()
-                            .map(|e| MacroValue::Expr(Arc::new(e)))
-                            .collect(),
-                    )
-                })
+                .map(|args| MacroValue::array(args.iter().cloned().map(MacroValue::expr).collect()))
                 .unwrap_or(MacroValue::Null)),
             "getLocalModule" => Ok(self.get_local_module()),
             "getLocalMethod" => Ok(self.get_local_method()),
@@ -1511,7 +1504,7 @@ impl MacroContext {
             // caller that does not inspect the result.
             "storeTypedExpr" | "getTypedExpr" => match args.first() {
                 Some(MacroValue::Object(fields)) => match fields.read().get("__source__") {
-                    Some(expr @ MacroValue::Expr(_)) => Ok(expr.clone()),
+                    Some(MacroValue::Expr(expr)) => Ok(MacroValue::Expr(expr.copy())),
                     _ => Err(MacroError::ContextError {
                         method: "storeTypedExpr".to_string(),
                         message: "storeTypedExpr expects the result of Context.typeExpr"
@@ -1519,7 +1512,7 @@ impl MacroContext {
                         location,
                     }),
                 },
-                Some(expr @ MacroValue::Expr(_)) => Ok(expr.clone()),
+                Some(MacroValue::Expr(expr)) => Ok(MacroValue::Expr(expr.copy())),
                 _ => Err(MacroError::ContextError {
                     method: method.to_string(),
                     message: "Invalid expression".to_string(),
@@ -1624,7 +1617,7 @@ impl MacroContext {
                 let code = arg_as_string(args, 0, "parseInlineString", location)?;
                 let pos = arg_as_position(args, 1).unwrap_or(location);
                 let mut parsed = self.parse(&code, location)?;
-                if let MacroValue::Expr(expr) = &mut parsed {
+                if let MacroValue::Expr(expr) = &parsed {
                     let file_base = match named_file(pos.file_id) {
                         Some((name, contents)) => {
                             // Unregistered, the parsed string is all there is of it.
@@ -1637,10 +1630,11 @@ impl MacroContext {
                         None => 0,
                     };
                     let base = file_base + pos.byte_offset as usize;
-                    let expr = Arc::make_mut(expr);
-                    let start = expr.span.start.saturating_sub(PARSE_PREFIX.len());
-                    let end = expr.span.end.saturating_sub(PARSE_PREFIX.len());
-                    expr.span = parser::Span::new(base + start, base + end);
+                    expr.write(|expr| {
+                        let start = expr.span.start.saturating_sub(PARSE_PREFIX.len());
+                        let end = expr.span.end.saturating_sub(PARSE_PREFIX.len());
+                        expr.span = parser::Span::new(base + start, base + end);
+                    });
                 }
                 Ok(parsed)
             }
@@ -1824,7 +1818,7 @@ fn build_field_to_value(field: &BuildField) -> MacroValue {
                 None => MacroValue::Null,
             };
             let expr_val = match expr {
-                Some(e) => MacroValue::Expr(Arc::from(e.as_ref().clone())),
+                Some(e) => MacroValue::expr(e.as_ref().clone()),
                 None => MacroValue::Null,
             };
             kind_obj.insert("type".to_string(), type_val.clone());
@@ -1854,10 +1848,7 @@ fn build_field_to_value(field: &BuildField) -> MacroValue {
                 kind_obj.insert("ret".to_string(), super::expr_adt::complex_type_of(rt));
             }
             if let Some(b) = body {
-                kind_obj.insert(
-                    "expr".to_string(),
-                    MacroValue::Expr(Arc::from(b.as_ref().clone())),
-                );
+                kind_obj.insert("expr".to_string(), MacroValue::expr(b.as_ref().clone()));
             }
             MacroValue::object(kind_obj)
         }
@@ -1882,7 +1873,7 @@ fn build_field_to_value(field: &BuildField) -> MacroValue {
             }
             let expr = expr
                 .as_ref()
-                .map(|e| MacroValue::Expr(Arc::new((**e).clone())))
+                .map(|e| MacroValue::expr((**e).clone()))
                 .unwrap_or(MacroValue::Null);
             kind_obj.insert("expr".into(), expr.clone());
             kind_obj.insert(

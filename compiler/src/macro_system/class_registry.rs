@@ -502,19 +502,6 @@ impl ClassRegistry {
         )
     }
 
-    pub(crate) fn replace_static_references(
-        &self,
-        old: &super::value::MacroValue,
-        new: &super::value::MacroValue,
-        updates: &mut super::value::ReferenceUpdates,
-    ) {
-        if let Ok(mut statics) = self.statics.lock() {
-            for value in statics.values_mut() {
-                value.replace_reference(old, new, updates);
-            }
-        }
-    }
-
     /// Register all classes from a single HaxeFile.
     pub fn register_file(&mut self, file: &HaxeFile) {
         crate::cooperative::poll();
@@ -1365,7 +1352,7 @@ impl ClassRegistry {
                     field
                         .init_expr
                         .as_ref()
-                        .map(|expr| V::Expr(expr.clone()))
+                        .map(|expr| V::expr_shared(expr.clone()))
                         .unwrap_or(V::Null),
                 );
                 if field.is_enum_value {
@@ -1916,12 +1903,7 @@ fn metadata_entries(metadata: &[Metadata]) -> Vec<super::value::MacroValue> {
                 ("name".to_string(), V::String(Arc::from(name))),
                 (
                     "params".to_string(),
-                    V::array(
-                        m.params
-                            .iter()
-                            .map(|p| V::Expr(Arc::new(p.clone())))
-                            .collect(),
-                    ),
+                    V::array(m.params.iter().map(|p| V::expr(p.clone())).collect()),
                 ),
                 (
                     "pos".to_string(),

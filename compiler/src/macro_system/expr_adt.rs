@@ -155,7 +155,7 @@ fn obj(fields: Vec<(&str, MacroValue)>) -> MacroValue {
 }
 
 fn sub(e: &Expr) -> MacroValue {
-    MacroValue::Expr(Arc::new(e.clone()))
+    MacroValue::expr(e.clone())
 }
 
 fn opt_sub(e: Option<&Expr>) -> MacroValue {
@@ -1388,7 +1388,7 @@ fn function_of(f: &MacroValue, name: String, span: Span) -> Function {
 pub fn try_expr_of(v: &MacroValue, span: Span) -> Option<Expr> {
     let mk = |kind| Expr { kind, span };
     match v {
-        MacroValue::Expr(e) => Some((**e).clone()),
+        MacroValue::Expr(e) => Some((*e.read()).clone()),
         MacroValue::Object(m) if matches!(m.read().get("expr"), Some(MacroValue::Enum(e, _, _)) if &**e == "ExprDef") =>
         {
             let span = m
@@ -1419,7 +1419,7 @@ pub fn try_expr_of(v: &MacroValue, span: Span) -> Option<Expr> {
                     else {
                         return None;
                     };
-                    parsed.kind.clone()
+                    parsed.read().kind.clone()
                 }
                 "CString" => ExprKind::String(text),
                 "CIdent" => match text.as_str() {

@@ -142,7 +142,7 @@ impl ReificationEngine {
     /// provided environment and spliced into the result.
     pub fn reify_expr(expr: &Expr, env: &Environment) -> Result<MacroValue, MacroError> {
         let reified = Self::process_expr(expr, env)?;
-        Ok(MacroValue::Expr(Arc::new(reified)))
+        Ok(MacroValue::expr(reified))
     }
 
     /// Process an expression, resolving dollar identifiers against the environment.
@@ -173,7 +173,7 @@ impl ReificationEngine {
                         MacroValue::Array(items) => {
                             for item in items.read().iter() {
                                 out.push(match item {
-                                    MacroValue::Expr(inner) => (**inner).clone(),
+                                    MacroValue::Expr(inner) => (*inner.read()).clone(),
                                     other => ast_bridge::value_to_expr(other),
                                 });
                             }
@@ -975,7 +975,7 @@ impl ReificationEngine {
 
             // $e{value} — splice as expression directly
             "e" => match value {
-                MacroValue::Expr(expr) => Ok((*expr).clone()),
+                MacroValue::Expr(expr) => Ok((*expr.read()).clone()),
                 // For non-Expr values, convert to expression
                 other => Ok(ast_bridge::value_to_expr(&other)),
             },
@@ -987,7 +987,7 @@ impl ReificationEngine {
                         .read()
                         .iter()
                         .map(|item| match item {
-                            MacroValue::Expr(e) => Ok((**e).clone()),
+                            MacroValue::Expr(e) => Ok((*e.read()).clone()),
                             other => Ok(ast_bridge::value_to_expr(other)),
                         })
                         .collect();
@@ -1065,7 +1065,9 @@ impl ReificationEngine {
                         .read()
                         .iter()
                         .map(|item| match item {
-                            MacroValue::Expr(e) => Ok(parser::BlockElement::Expr((**e).clone())),
+                            MacroValue::Expr(e) => {
+                                Ok(parser::BlockElement::Expr((*e.read()).clone()))
+                            }
                             other => {
                                 Ok(parser::BlockElement::Expr(ast_bridge::value_to_expr(other)))
                             }
@@ -1104,7 +1106,7 @@ mod tests {
         let result = ReificationEngine::reify_expr(&expr, &env).unwrap();
         match result {
             MacroValue::Expr(e) => {
-                assert_eq!(e.kind, ExprKind::Int(42));
+                assert_eq!(e.read().kind, ExprKind::Int(42));
             }
             _ => panic!("expected Expr"),
         }
@@ -1125,7 +1127,7 @@ mod tests {
         let result = ReificationEngine::reify_expr(&expr, &env).unwrap();
         match result {
             MacroValue::Expr(e) => {
-                assert_eq!(e.kind, ExprKind::Int(42));
+                assert_eq!(e.read().kind, ExprKind::Int(42));
             }
             _ => panic!("expected Expr with int value"),
         }
@@ -1174,7 +1176,7 @@ mod tests {
         };
         let result = ReificationEngine::splice_value(
             "e",
-            MacroValue::Expr(Arc::new(inner_expr.clone())),
+            MacroValue::expr(inner_expr.clone()),
             Span::default(),
         )
         .unwrap();
@@ -1226,18 +1228,18 @@ mod tests {
     fn test_array_literal_splice_flattens_dollar_a() {
         let mut env = Environment::new();
         let items = vec![
-            MacroValue::Expr(Arc::new(Expr {
+            MacroValue::expr(Expr {
                 kind: ExprKind::Int(10),
                 span: Span::default(),
-            })),
-            MacroValue::Expr(Arc::new(Expr {
+            }),
+            MacroValue::expr(Expr {
                 kind: ExprKind::Int(20),
                 span: Span::default(),
-            })),
-            MacroValue::Expr(Arc::new(Expr {
+            }),
+            MacroValue::expr(Expr {
                 kind: ExprKind::Int(30),
                 span: Span::default(),
-            })),
+            }),
         ];
         env.define("xs", MacroValue::array(items));
 
@@ -1258,7 +1260,7 @@ mod tests {
 
         let reified = ReificationEngine::reify_expr(&outer, &env).unwrap();
         match reified {
-            MacroValue::Expr(arc_expr) => match &arc_expr.kind {
+            MacroValue::Expr(arc_expr) => match &arc_expr.read().kind {
                 ExprKind::Array(elems) => {
                     assert_eq!(
                         elems.len(),
@@ -1279,14 +1281,14 @@ mod tests {
     #[test]
     fn test_splice_value_a() {
         let items = vec![
-            MacroValue::Expr(Arc::new(Expr {
+            MacroValue::expr(Expr {
                 kind: ExprKind::Int(1),
                 span: Span::default(),
-            })),
-            MacroValue::Expr(Arc::new(Expr {
+            }),
+            MacroValue::expr(Expr {
                 kind: ExprKind::Int(2),
                 span: Span::default(),
-            })),
+            }),
         ];
         let result =
             ReificationEngine::splice_value("a", MacroValue::array(items), Span::default())
@@ -1303,13 +1305,13 @@ mod tests {
 
     #[test]
     fn test_splice_value_b() {
-        let items = vec![MacroValue::Expr(Arc::new(Expr {
+        let items = vec![MacroValue::expr(Expr {
             kind: ExprKind::Return(Some(Box::new(Expr {
                 kind: ExprKind::Int(42),
                 span: Span::default(),
             }))),
             span: Span::default(),
-        }))];
+        })];
         let result =
             ReificationEngine::splice_value("b", MacroValue::array(items), Span::default())
                 .unwrap();
@@ -1345,7 +1347,7 @@ mod tests {
 
         let result = ReificationEngine::reify_expr(&expr, &env).unwrap();
         match result {
-            MacroValue::Expr(e) => match &e.kind {
+            MacroValue::Expr(e) => match &e.read().kind {
                 ExprKind::Block(elements) => {
                     assert_eq!(elements.len(), 2);
                     // First element should be the spliced string

@@ -57,12 +57,12 @@ pub fn expr_to_value(expr: &Expr) -> Result<MacroValue, MacroError> {
         } => match &inner.kind {
             ExprKind::Int(i) => Ok(MacroValue::Int(-i)),
             ExprKind::Float(f) => Ok(MacroValue::Float(-f)),
-            _ => Ok(MacroValue::Expr(Arc::new(expr.clone()))),
+            _ => Ok(MacroValue::expr(expr.clone())),
         },
 
         // For non-literal expressions, wrap as an Expr value
         // The interpreter will evaluate these when needed
-        _ => Ok(MacroValue::Expr(Arc::new(expr.clone()))),
+        _ => Ok(MacroValue::expr(expr.clone())),
     }
 }
 
@@ -208,7 +208,7 @@ pub fn value_to_expr(value: &MacroValue) -> Expr {
                 }
             }
         }
-        MacroValue::Expr(expr) => expr.as_ref().clone(),
+        MacroValue::Expr(expr) => (*expr.read()).clone(),
         MacroValue::Class(name) => {
             let mut parts = name.split('.');
             let mut expr = Expr {
@@ -297,7 +297,7 @@ pub fn unwrap_expr_value(val: &MacroValue) -> MacroValue {
         }
         MacroValue::Expr(expr) => {
             // Try to extract a concrete value from the expression
-            match expr_to_value(expr) {
+            match expr_to_value(&expr.read()) {
                 Ok(MacroValue::Expr(_)) => val.clone(), // Still an Expr, leave as-is
                 Ok(concrete) => concrete,
                 Err(_) => val.clone(),
@@ -543,10 +543,10 @@ fn compare_values(
 /// constructor for stays an opaque `Expr`.
 pub fn expr_kind_to_value(kind: &ExprKind, span: Span) -> MacroValue {
     super::expr_adt::def_of(kind, span).unwrap_or_else(|| {
-        MacroValue::Expr(Arc::new(Expr {
+        MacroValue::expr(Expr {
             kind: kind.clone(),
             span,
-        }))
+        })
     })
 }
 
@@ -554,6 +554,7 @@ pub fn expr_kind_to_value(kind: &ExprKind, span: Span) -> MacroValue {
 pub(crate) fn with_source_positions(value: &MacroValue, file: &str) -> MacroValue {
     match value {
         MacroValue::Expr(expr) => {
+            let expr = expr.read();
             let Some(definition) = super::expr_adt::def_of(&expr.kind, expr.span) else {
                 return value.clone();
             };
