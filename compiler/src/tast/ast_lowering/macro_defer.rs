@@ -1337,6 +1337,73 @@ impl DeferredMacroTyper<'_, '_> {
     /// An `@:overload` signature as a `ClassField`. Its type is a `TFun` over
     /// `{name, opt, t}` args, as haxe builds it; a function TypeId has no
     /// argument names.
+    /// The typer's entries for the static or instance members of a class-like
+    /// symbol, in declaration order.
+    fn class_member_views(
+        &mut self,
+        symbol: crate::tast::SymbolId,
+        is_static: bool,
+    ) -> Vec<crate::macro_system::value::MacroValue> {
+        use crate::macro_system::value::{MacroValue as V, ObjectFields};
+        use std::sync::Arc;
+
+        let members: Vec<_> = self
+            .lowering
+            .class_fields
+            .get(&symbol)
+            .into_iter()
+            .flatten()
+            .filter(|(_, _, member_static)| *member_static == is_static)
+            .cloned()
+            .collect();
+        let mut entries = Vec::with_capacity(members.len());
+        for (name, member, _) in members {
+            let Some(sym) = self.lowering.context.symbol_table.get_symbol(member) else {
+                continue;
+            };
+            let type_id = sym.type_id;
+            let field_name = self
+                .lowering
+                .context
+                .string_interner
+                .get(name)
+                .unwrap_or("")
+                .to_string();
+            let overloads = self
+                .lowering
+                .method_overloads
+                .get(&member)
+                .cloned()
+                .unwrap_or_default();
+            let overloads = overloads
+                .iter()
+                .map(|func| self.overload_field_view(&field_name, func))
+                .collect();
+            entries.push(V::object(ObjectFields::from([
+                (
+                    "name".to_string(),
+                    V::String(Arc::from(field_name.as_str())),
+                ),
+                ("type".to_string(), V::Type(type_id)),
+                (
+                    "meta".to_string(),
+                    V::object(ObjectFields::from([(
+                        "__meta__".to_string(),
+                        V::array(Vec::new()),
+                    )])),
+                ),
+                (
+                    "overloads".to_string(),
+                    V::object(ObjectFields::from([(
+                        "__ref__".to_string(),
+                        V::array(overloads),
+                    )])),
+                ),
+            ])));
+        }
+        entries
+    }
+
     fn overload_field_view(
         &mut self,
         name: &str,
@@ -2829,52 +2896,25 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
         );
         let mut fields = Vec::new();
         let mut statics = Vec::new();
+        // Whether `fields` and `statics` are left for `type_members_view`.
+        let mut pending = [false, false];
         if let Some(symbol) = symbol {
-            let members = self
-                .lowering
-                .class_fields
-                .get(&symbol)
-                .cloned()
-                .unwrap_or_default();
-            for (name, member, is_static) in members {
-                let Some(sym) = self.lowering.context.symbol_table.get_symbol(member) else {
-                    continue;
-                };
-                let type_id = sym.type_id;
-                let field_name = self
+            // An abstract's `impl` is made from its entries, so they are built now.
+            let abstract_symbol = matches!(kind, TypeKind::Abstract { .. })
+                || self
                     .lowering
                     .context
-                    .string_interner
-                    .get(name)
-                    .unwrap_or("")
-                    .to_string();
-                let overloads = self
-                    .lowering
-                    .method_overloads
-                    .get(&member)
-                    .cloned()
-                    .unwrap_or_default();
-                let overloads = overloads
-                    .iter()
-                    .map(|func| self.overload_field_view(&field_name, func))
-                    .collect();
-                let entry = object(ObjectFields::from([
-                    ("name".to_string(), string(&field_name)),
-                    ("type".to_string(), V::Type(type_id)),
-                    (
-                        "meta".to_string(),
-                        object(ObjectFields::from([(
-                            "__meta__".to_string(),
-                            array(Vec::new()),
-                        )])),
-                    ),
-                    ("overloads".to_string(), reference(array(overloads))),
-                ]));
-                if is_static {
-                    statics.push(entry);
-                } else {
-                    fields.push(entry);
-                }
+                    .symbol_table
+                    .get_symbol(symbol)
+                    .is_some_and(|s| s.kind == crate::tast::symbols::SymbolKind::Abstract);
+            let members = self.lowering.class_fields.get(&symbol);
+            let has = |is_static: bool| {
+                members.is_some_and(|m| m.iter().any(|(_, _, member)| *member == is_static))
+            };
+            pending = [has(false), has(true)].map(|has| has && !abstract_symbol);
+            if abstract_symbol {
+                fields = self.class_member_views(symbol, false);
+                statics = self.class_member_views(symbol, true);
             }
         } else if let TypeKind::Anonymous { fields: members } = &kind {
             let en = |owner: &str, name: &str, args: Vec<V>| {
@@ -2949,16 +2989,27 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
                 ]))
             }));
         }
-        let fields = array(fields);
+        let members = |entries: Vec<V>, is_static: bool, pending: bool| {
+            if pending {
+                let marker = V::Enum(
+                    Arc::from("Members"),
+                    Arc::from("Typed"),
+                    Arc::new(vec![V::Type(id), V::Bool(is_static)]),
+                );
+                object(ObjectFields::from([("__members__".to_string(), marker)]))
+            } else {
+                reference(array(entries))
+            }
+        };
         view.insert(
             "fields".to_string(),
             if matches!(kind, TypeKind::Anonymous { .. }) {
-                fields
+                array(fields)
             } else {
-                reference(fields)
+                members(fields, false, pending[0])
             },
         );
-        view.insert("statics".to_string(), reference(array(statics)));
+        view.insert("statics".to_string(), members(statics, true, pending[1]));
         if matches!(
             kind,
             TypeKind::Int
@@ -3021,6 +3072,24 @@ impl MacroTyper for DeferredMacroTyper<'_, '_> {
             view.insert("unops".to_string(), array(unops));
         }
         Some(object(view))
+    }
+
+    fn type_members_view(
+        &mut self,
+        id: TypeId,
+        is_static: bool,
+    ) -> Option<Vec<crate::macro_system::value::MacroValue>> {
+        use crate::tast::core::TypeKind;
+
+        let symbol = match self.lowering.context.type_table.borrow().get(id)?.kind {
+            TypeKind::Class { symbol_id, .. }
+            | TypeKind::Interface { symbol_id, .. }
+            | TypeKind::Enum { symbol_id, .. }
+            | TypeKind::Abstract { symbol_id, .. }
+            | TypeKind::TypeAlias { symbol_id, .. } => symbol_id,
+            _ => return None,
+        };
+        Some(self.class_member_views(symbol, is_static))
     }
 
     fn follow_type(&mut self, id: TypeId, once: bool, abstracts: bool) -> TypeId {

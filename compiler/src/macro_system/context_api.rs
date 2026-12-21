@@ -75,6 +75,10 @@ pub trait MacroTyper {
     /// The definition behind a macro type constructor's `Ref` payload.
     fn type_ref_view(&mut self, id: TypeId) -> Option<MacroValue>;
 
+    /// The `fields` (`is_static` false) or `statics` entries of a class-like
+    /// type's view, which `type_ref_view` leaves for a macro's first read.
+    fn type_members_view(&mut self, id: TypeId, is_static: bool) -> Option<Vec<MacroValue>>;
+
     /// Follow typedefs and monomorphs, optionally following abstract storage.
     fn follow_type(&mut self, id: TypeId, once: bool, abstracts: bool) -> TypeId;
 
@@ -537,6 +541,12 @@ impl MacroContext {
             });
         }
         Some(view)
+    }
+
+    /// The entries of a view's `fields` or `statics`, read from the live typer;
+    /// `None` when none is installed.
+    pub fn type_members_view(&mut self, id: TypeId, is_static: bool) -> Option<Vec<MacroValue>> {
+        self.typer.as_mut()?.get().type_members_view(id, is_static)
     }
 
     pub fn type_children(&mut self, id: TypeId) -> Option<Vec<TypeId>> {

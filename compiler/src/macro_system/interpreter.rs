@@ -11,7 +11,7 @@
 
 use super::ast_bridge::{self, span_to_location};
 use super::bytecode::{BytecodeCompiler, InlineMethod, MacroVm};
-use super::class_registry::{ClassRegistry, MethodInfo};
+use super::class_registry::{ClassRegistry, MethodInfo, typed_members_of};
 use super::environment::Environment;
 use super::errors::MacroError;
 use super::object_fields::FieldCache;
@@ -5595,10 +5595,15 @@ impl MacroInterpreter {
                     .ctx_mut()
                     .and_then(|ctx| ctx.type_ref_view(*id))
                     .ok_or(MacroError::NeedsTyper { location })?;
-                Ok(self
-                    .class_registry
-                    .as_ref()
-                    .map_or_else(|| view.clone(), |r| r.enrich_class_view(view.clone(), *id)))
+                Ok(match self.class_registry.as_ref() {
+                    Some(registry) => {
+                        let context = &mut self.macro_context;
+                        let mut typed =
+                            |id, is_static| context.as_mut()?.type_members_view(id, is_static);
+                        registry.enrich_class_view(view, *id, &mut typed)
+                    }
+                    None => view,
+                })
             }
             // `haxe.macro.Type` is an enum: its value tools read the constructor
             // view the typer gives the type.
@@ -5671,13 +5676,20 @@ impl MacroInterpreter {
                     && args.is_empty()
                     && obj.read().contains_key("__members__")
                 {
-                    self.class_registry
-                        .as_ref()
-                        .and_then(|registry| registry.members_of(obj))
-                        .ok_or_else(|| MacroError::TypeError {
-                            message: "the members of this type are no longer known".into(),
-                            location,
-                        })
+                    // The typer's entries come from the live typer, which a
+                    // speculation does not have.
+                    super::parallel::abort();
+                    let context = &mut self.macro_context;
+                    let mut typed =
+                        |id, is_static| context.as_mut()?.type_members_view(id, is_static);
+                    match self.class_registry.as_ref() {
+                        Some(registry) => registry.members_of(obj, &mut typed),
+                        None => typed_members_of(obj, &mut typed),
+                    }
+                    .ok_or_else(|| MacroError::TypeError {
+                        message: "the members of this type are no longer known".into(),
+                        location,
+                    })
                 } else if method == "get" && args.is_empty() && obj.read().contains_key("__ref__") {
                     Ok(obj
                         .read()

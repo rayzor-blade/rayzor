@@ -1185,17 +1185,19 @@ impl ClassRegistry {
         view: super::value::MacroValue,
         declared_type: Option<crate::tast::TypeId>,
     ) -> super::value::MacroValue {
-        self.enrich(view, declared_type, false)
+        self.enrich(view, declared_type, false, &mut |_, _| None)
     }
 
     /// `enrich_typed_view` for a macro's `Type.get()`: `fields` and `statics`
-    /// are built by the first `get()` on each, in `members_of`.
+    /// are built by the first `get()` on each, in `members_of`. The typer's
+    /// own entries for them come from `typed_members`.
     pub fn enrich_class_view(
         &self,
         view: super::value::MacroValue,
         declared_type: crate::tast::TypeId,
+        typed_members: TypedMembers,
     ) -> super::value::MacroValue {
-        self.enrich(view, Some(declared_type), true)
+        self.enrich(view, Some(declared_type), true, typed_members)
     }
 
     fn enrich(
@@ -1203,6 +1205,7 @@ impl ClassRegistry {
         view: super::value::MacroValue,
         declared_type: Option<crate::tast::TypeId>,
         on_demand: bool,
+        typed_members: TypedMembers,
     ) -> super::value::MacroValue {
         use super::value::MacroValue as V;
         let V::Object(shared) = &view else {
@@ -1331,14 +1334,23 @@ impl ClassRegistry {
         }
         let mut implementation_fields = Vec::new();
         for (key, is_static) in [("fields", false), ("statics", true)] {
-            let typed = match view.get(key) {
-                Some(V::Object(reference)) => match reference.read().get("__ref__") {
-                    Some(V::Array(fields)) => Some(fields.clone()),
-                    _ => None,
-                },
-                _ => None,
+            // The typer's entries: a list, or the type to ask for one.
+            let (typed, deferred) = match view.get(key) {
+                Some(V::Object(reference)) => {
+                    let reference = reference.read();
+                    match (reference.get("__ref__"), reference.get("__members__")) {
+                        (Some(V::Array(fields)), _) => (Some(fields.clone()), None),
+                        (_, Some(V::Enum(_, _, payload))) => match payload.first() {
+                            Some(V::Type(id)) => (None, Some(*id)),
+                            _ => (None, None),
+                        },
+                        _ => (None, None),
+                    }
+                }
+                _ => (None, None),
             };
             let has_members = definition.fields.iter().any(|f| f.is_static == is_static)
+                || deferred.is_some()
                 || typed
                     .as_ref()
                     .is_some_and(|typed| typed.with(|t| !t.is_empty()));
@@ -1353,6 +1365,7 @@ impl ClassRegistry {
                         V::Bool(is_static),
                         typed.map_or(V::Null, V::Array),
                         declared_type.map_or(V::Null, V::Type),
+                        deferred.map_or(V::Null, V::Type),
                     ]),
                 );
                 view.insert(
@@ -1361,7 +1374,12 @@ impl ClassRegistry {
                 );
                 continue;
             }
-            let typed_fields = typed.map_or_else(Vec::new, |typed| typed.read().as_ref().clone());
+            // The typer that made the view is still installed.
+            let typed_fields = match (typed, deferred) {
+                (Some(typed), _) => typed.read().as_ref().clone(),
+                (None, Some(id)) => typed_members(id, is_static).unwrap_or_default(),
+                (None, None) => Vec::new(),
+            };
             let (fields, implementation) =
                 self.member_entries(&definition, is_static, typed_fields, declared_type);
             implementation_fields.extend(implementation);
@@ -1381,29 +1399,36 @@ impl ClassRegistry {
 
     /// The list a view's `fields` or `statics` reference stands for. A view
     /// made by `enrich_class_view` builds it here, on the first call, and the
-    /// reference keeps it. `None` when its type is no longer known.
+    /// reference keeps it. `None` when its type, or the typer's entries for
+    /// it, are no longer known.
     pub fn members_of(
         &self,
         reference: &super::value::Shared<ObjectFields>,
+        typed_members: TypedMembers,
     ) -> Option<super::value::MacroValue> {
         use super::value::MacroValue as V;
         let pending = reference.read().get("__members__").cloned();
-        let Some(V::Enum(_, _, payload)) = pending else {
+        let Some(V::Enum(_, variant, payload)) = pending else {
             return reference.read().get("__ref__").cloned();
         };
+        if &*variant == "Typed" {
+            return typed_members_of(reference, typed_members);
+        }
         let [
             V::String(path),
             V::String(module),
             V::Bool(is_static),
             typed,
             declared,
+            deferred,
         ] = &payload[..]
         else {
             return None;
         };
         let definition = self.reflected_definition(path, module)?;
-        let typed_fields = match typed {
-            V::Array(typed) => typed.read().as_ref().clone(),
+        let typed_fields = match (typed, deferred) {
+            (V::Array(typed), _) => typed.read().as_ref().clone(),
+            (_, V::Type(id)) => typed_members(*id, *is_static)?,
             _ => Vec::new(),
         };
         let declared_type = match declared {
@@ -1411,12 +1436,7 @@ impl ClassRegistry {
             _ => None,
         };
         let (fields, _) = self.member_entries(&definition, *is_static, typed_fields, declared_type);
-        let list = V::array(fields);
-        reference.write(|reference| {
-            reference.remove("__members__");
-            reference.insert("__ref__".to_string(), list.clone());
-        });
-        Some(list)
+        Some(keep_members(reference, V::array(fields)))
     }
 
     /// The `fields` (or `statics`) of `definition` as macro values: each
@@ -1998,6 +2018,43 @@ fn metadata_entry(name: &str) -> super::value::MacroValue {
     ]))
 }
 
+/// The typer's entries for a class view's `fields` (or `statics`) of a type,
+/// given its id and whether the members are static.
+pub type TypedMembers<'a> =
+    &'a mut dyn FnMut(crate::tast::TypeId, bool) -> Option<Vec<super::value::MacroValue>>;
+
+/// Makes `list` what a members reference holds from now on.
+fn keep_members(
+    reference: &super::value::Shared<ObjectFields>,
+    list: super::value::MacroValue,
+) -> super::value::MacroValue {
+    reference.write(|reference| {
+        reference.remove("__members__");
+        reference.insert("__ref__".to_string(), list.clone());
+    });
+    list
+}
+
+/// The list of a members reference the typer left for a macro's first read:
+/// the typer's entries as they are. `None` when the typer is no longer there.
+pub fn typed_members_of(
+    reference: &super::value::Shared<ObjectFields>,
+    typed_members: TypedMembers,
+) -> Option<super::value::MacroValue> {
+    use super::value::MacroValue as V;
+    let pending = reference.read().get("__members__").cloned();
+    let Some(V::Enum(_, _, payload)) = pending else {
+        return reference.read().get("__ref__").cloned();
+    };
+    let [V::Type(id), V::Bool(is_static)] = &payload[..] else {
+        return None;
+    };
+    Some(keep_members(
+        reference,
+        V::array(typed_members(*id, *is_static)?),
+    ))
+}
+
 fn metadata_entries(metadata: &[Metadata]) -> Vec<super::value::MacroValue> {
     use super::value::MacroValue as V;
     metadata
@@ -2124,7 +2181,7 @@ mod lookup_tests {
         let V::Object(eager) = registry.enrich_typed_view(shape_view(), Some(id)) else {
             panic!("an enriched view is an object")
         };
-        let V::Object(lazy) = registry.enrich_class_view(shape_view(), id) else {
+        let V::Object(lazy) = registry.enrich_class_view(shape_view(), id, &mut |_, _| None) else {
             panic!("an enriched view is an object")
         };
         for key in ["fields", "statics"] {
@@ -2137,18 +2194,115 @@ mod lookup_tests {
             let (eager, lazy) = (reference(&eager), reference(&lazy));
             assert!(lazy.read().contains_key("__members__"));
             assert!(!lazy.read().contains_key("__ref__"));
-            let built = registry.members_of(&lazy).expect("the type is known");
+            let built = registry
+                .members_of(&lazy, &mut |_, _| None)
+                .expect("the type is known");
             assert!(!lazy.read().contains_key("__members__"));
             let expected = eager.read().get("__ref__").cloned().unwrap();
             assert_eq!(member_names(&built), member_names(&expected));
             assert!(!member_names(&built).is_empty());
             // The reference keeps what the first call built.
-            let (V::Array(again), V::Array(first)) = (registry.members_of(&lazy).unwrap(), built)
-            else {
+            let again = registry.members_of(&lazy, &mut |_, _| None).unwrap();
+            let (V::Array(again), V::Array(first)) = (again, built) else {
                 panic!("a member list is an array")
             };
             assert!(again.ptr_eq(&first));
         }
+    }
+
+    #[test]
+    fn a_members_reference_the_typer_left_asks_it_on_the_first_get() {
+        use crate::macro_system::value::MacroValue as V;
+        let mut registry = ClassRegistry::new();
+        let file = parser::parse_haxe_file(
+            "alpha/Shape.hx",
+            "package alpha; class Shape { public var width:Int; public function area():Int { return 0; } }",
+            false,
+        )
+        .unwrap();
+        registry.register_file(&file);
+        let id = crate::tast::TypeId::from_raw(7);
+        let entry = |name: &str| {
+            V::object(ObjectFields::from([
+                ("name".to_string(), V::from_str(name)),
+                (
+                    "type".to_string(),
+                    V::Type(crate::tast::TypeId::from_raw(3)),
+                ),
+            ]))
+        };
+        let marker = |is_static: bool| {
+            let pending = V::Enum(
+                Arc::from("Members"),
+                Arc::from("Typed"),
+                Arc::new(vec![V::Type(id), V::Bool(is_static)]),
+            );
+            V::object(ObjectFields::from([("__members__".to_string(), pending)]))
+        };
+        let view = |fields: V, statics: V| {
+            V::object(ObjectFields::from([
+                ("name".to_string(), V::from_str("Shape")),
+                ("pack".to_string(), V::array(vec![V::from_str("alpha")])),
+                ("module".to_string(), V::from_str("alpha.Shape")),
+                ("fields".to_string(), fields),
+                ("statics".to_string(), statics),
+            ]))
+        };
+        let typer_entries = |is_static: bool| {
+            if is_static {
+                Vec::new()
+            } else {
+                vec![entry("area"), entry("extra")]
+            }
+        };
+        let V::Object(eager) = registry.enrich_typed_view(
+            view(
+                reference(V::array(typer_entries(false))),
+                reference(V::array(typer_entries(true))),
+            ),
+            Some(id),
+        ) else {
+            panic!("an enriched view is an object")
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut typer = |t, is_static| {
+            asked.borrow_mut().push((t, is_static));
+            Some(typer_entries(is_static))
+        };
+        let V::Object(lazy) =
+            registry.enrich_class_view(view(marker(false), marker(true)), id, &mut typer)
+        else {
+            panic!("an enriched view is an object")
+        };
+        for (key, is_static) in [("fields", false), ("statics", true)] {
+            let members = |view: &crate::macro_system::value::Shared<ObjectFields>| {
+                let Some(V::Object(reference)) = view.read().get(key).cloned() else {
+                    panic!("a class view has {key}")
+                };
+                reference
+            };
+            let (eager, lazy) = (members(&eager), members(&lazy));
+            assert!(lazy.read().contains_key("__members__"));
+            let built = registry
+                .members_of(&lazy, &mut typer)
+                .expect("the typer answers");
+            let expected = eager.read().get("__ref__").cloned().unwrap();
+            assert_eq!(member_names(&built), member_names(&expected));
+            // The reference keeps what the first call built.
+            registry.members_of(&lazy, &mut typer).unwrap();
+            assert_eq!(asked.borrow().last(), Some(&(id, is_static)));
+        }
+        assert_eq!(*asked.borrow(), [(id, false), (id, true)]);
+
+        // A view the registry does not know keeps the typer's marker.
+        let V::Object(bare) = marker(false) else {
+            panic!("a marker is an object")
+        };
+        assert!(typed_members_of(&bare, &mut |_, _| None).is_none());
+        assert!(bare.read().contains_key("__members__"));
+        let built = typed_members_of(&bare, &mut |_, _| Some(vec![entry("one")])).unwrap();
+        assert_eq!(member_names(&built), ["one"]);
+        assert!(!bare.read().contains_key("__members__"));
     }
 
     #[test]
