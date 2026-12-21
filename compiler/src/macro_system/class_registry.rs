@@ -1185,6 +1185,25 @@ impl ClassRegistry {
         view: super::value::MacroValue,
         declared_type: Option<crate::tast::TypeId>,
     ) -> super::value::MacroValue {
+        self.enrich(view, declared_type, false)
+    }
+
+    /// `enrich_typed_view` for a macro's `Type.get()`: `fields` and `statics`
+    /// are built by the first `get()` on each, in `members_of`.
+    pub fn enrich_class_view(
+        &self,
+        view: super::value::MacroValue,
+        declared_type: crate::tast::TypeId,
+    ) -> super::value::MacroValue {
+        self.enrich(view, Some(declared_type), true)
+    }
+
+    fn enrich(
+        &self,
+        view: super::value::MacroValue,
+        declared_type: Option<crate::tast::TypeId>,
+        on_demand: bool,
+    ) -> super::value::MacroValue {
         use super::value::MacroValue as V;
         let V::Object(shared) = &view else {
             return view;
@@ -1312,89 +1331,40 @@ impl ClassRegistry {
         }
         let mut implementation_fields = Vec::new();
         for (key, is_static) in [("fields", false), ("statics", true)] {
-            let typed_fields = match view.get(key) {
+            let typed = match view.get(key) {
                 Some(V::Object(reference)) => match reference.read().get("__ref__") {
-                    Some(V::Array(fields)) => fields.read().as_ref().clone(),
-                    _ => Vec::new(),
-                },
-                _ => Vec::new(),
-            };
-            let mut fields = Vec::new();
-            for field in definition
-                .fields
-                .iter()
-                .filter(|f| f.is_static == is_static)
-            {
-                let mut entry = typed_fields
-                    .iter()
-                    .find_map(|v| match v {
-                        V::Object(o)
-                            if o.read().get("name").and_then(V::as_string) == Some(&field.name) =>
-                        {
-                            Some(o.read().as_ref().clone())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                entry.insert(
-                    "name".to_string(),
-                    V::String(Arc::from(field.name.as_str())),
-                );
-                entry.insert(
-                    "pos".to_string(),
-                    V::Position(super::context_api::source_position(
-                        &definition.source_file,
-                        field.span,
-                    )),
-                );
-                entry.insert(
-                    "__field_expr__".to_string(),
-                    field
-                        .init_expr
-                        .as_ref()
-                        .map(|expr| V::expr_shared(expr.clone()))
-                        .unwrap_or(V::Null),
-                );
-                if field.is_enum_value {
-                    if let Some(ty) = declared_type {
-                        entry.insert("type".to_string(), V::Type(ty));
-                    }
-                    entry.insert("__enum_value__".to_string(), V::Bool(true));
-                }
-                let mut metadata = metadata_entries(&field.metadata);
-                if definition.is_abstract {
-                    metadata.push(metadata_entry(":impl"));
-                }
-                if field.is_enum_value {
-                    metadata.push(metadata_entry(":enum"));
-                }
-                entry.insert("meta".to_string(), metadata_access(metadata));
-                let entry = V::object(entry);
-                if definition.is_abstract {
-                    implementation_fields.push(entry.clone());
-                }
-                fields.push(entry);
-            }
-            for entry in typed_fields {
-                let name = match &entry {
-                    V::Object(entry) => entry
-                        .read()
-                        .get("name")
-                        .and_then(V::as_string)
-                        .map(str::to_string),
+                    Some(V::Array(fields)) => Some(fields.clone()),
                     _ => None,
-                };
-                if !definition
-                    .fields
-                    .iter()
-                    .any(|f| f.is_static == is_static && Some(f.name.as_str()) == name.as_deref())
-                {
-                    if definition.is_abstract {
-                        implementation_fields.push(entry.clone());
-                    }
-                    fields.push(entry);
-                }
+                },
+                _ => None,
+            };
+            let has_members = definition.fields.iter().any(|f| f.is_static == is_static)
+                || typed
+                    .as_ref()
+                    .is_some_and(|typed| typed.with(|t| !t.is_empty()));
+            // An abstract's `impl` is made from these entries, so they are built now.
+            if on_demand && has_members && !definition.is_abstract {
+                let pending = V::Enum(
+                    Arc::from("Members"),
+                    Arc::from("OnDemand"),
+                    Arc::new(vec![
+                        V::from_str(&path.join(".")),
+                        V::from_str(module),
+                        V::Bool(is_static),
+                        typed.map_or(V::Null, V::Array),
+                        declared_type.map_or(V::Null, V::Type),
+                    ]),
+                );
+                view.insert(
+                    key.to_string(),
+                    V::object(ObjectFields::from([("__members__".to_string(), pending)])),
+                );
+                continue;
             }
+            let typed_fields = typed.map_or_else(Vec::new, |typed| typed.read().as_ref().clone());
+            let (fields, implementation) =
+                self.member_entries(&definition, is_static, typed_fields, declared_type);
+            implementation_fields.extend(implementation);
             view.insert(key.to_string(), reference(V::array(fields)));
         }
         if definition.is_abstract {
@@ -1406,7 +1376,146 @@ impl ClassRegistry {
             implementation.insert("fields".to_string(), reference(V::array(Vec::new())));
             view.insert("impl".to_string(), reference(V::object(implementation)));
         }
-        V::object(view.clone())
+        V::object(view)
+    }
+
+    /// The list a view's `fields` or `statics` reference stands for. A view
+    /// made by `enrich_class_view` builds it here, on the first call, and the
+    /// reference keeps it. `None` when its type is no longer known.
+    pub fn members_of(
+        &self,
+        reference: &super::value::Shared<ObjectFields>,
+    ) -> Option<super::value::MacroValue> {
+        use super::value::MacroValue as V;
+        let pending = reference.read().get("__members__").cloned();
+        let Some(V::Enum(_, _, payload)) = pending else {
+            return reference.read().get("__ref__").cloned();
+        };
+        let [
+            V::String(path),
+            V::String(module),
+            V::Bool(is_static),
+            typed,
+            declared,
+        ] = &payload[..]
+        else {
+            return None;
+        };
+        let definition = self.reflected_definition(path, module)?;
+        let typed_fields = match typed {
+            V::Array(typed) => typed.read().as_ref().clone(),
+            _ => Vec::new(),
+        };
+        let declared_type = match declared {
+            V::Type(id) => Some(*id),
+            _ => None,
+        };
+        let (fields, _) = self.member_entries(&definition, *is_static, typed_fields, declared_type);
+        let list = V::array(fields);
+        reference.write(|reference| {
+            reference.remove("__members__");
+            reference.insert("__ref__".to_string(), list.clone());
+        });
+        Some(list)
+    }
+
+    /// The `fields` (or `statics`) of `definition` as macro values: each
+    /// declared one over the typer's entry of its name, then the typer's other
+    /// entries. The second list is the entries an abstract's `impl` holds.
+    fn member_entries(
+        &self,
+        definition: &TypeDefinition,
+        is_static: bool,
+        typed_fields: Vec<super::value::MacroValue>,
+        declared_type: Option<crate::tast::TypeId>,
+    ) -> (Vec<super::value::MacroValue>, Vec<super::value::MacroValue>) {
+        use super::value::MacroValue as V;
+        use rustc_hash::{FxHashMap, FxHashSet};
+        let typed_names: Vec<Option<String>> = typed_fields
+            .iter()
+            .map(|entry| match entry {
+                V::Object(entry) => entry
+                    .read()
+                    .get("name")
+                    .and_then(V::as_string)
+                    .map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let mut typed_by_name = FxHashMap::default();
+        for (at, name) in typed_names.iter().enumerate() {
+            if let (Some(name), V::Object(_)) = (name, &typed_fields[at]) {
+                typed_by_name.entry(name.as_str()).or_insert(at);
+            }
+        }
+        let mut declared_names = FxHashSet::default();
+        let mut implementation_fields = Vec::new();
+        let mut fields = Vec::new();
+        for field in definition
+            .fields
+            .iter()
+            .filter(|f| f.is_static == is_static)
+        {
+            declared_names.insert(field.name.as_str());
+            let mut entry = typed_by_name
+                .get(field.name.as_str())
+                .and_then(|&at| match &typed_fields[at] {
+                    V::Object(typed) => Some(typed.read().as_ref().clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            entry.insert(
+                "name".to_string(),
+                V::String(Arc::from(field.name.as_str())),
+            );
+            entry.insert(
+                "pos".to_string(),
+                V::Position(super::context_api::source_position(
+                    &definition.source_file,
+                    field.span,
+                )),
+            );
+            entry.insert(
+                "__field_expr__".to_string(),
+                field
+                    .init_expr
+                    .as_ref()
+                    .map(|expr| V::expr_shared(expr.clone()))
+                    .unwrap_or(V::Null),
+            );
+            if field.is_enum_value {
+                if let Some(ty) = declared_type {
+                    entry.insert("type".to_string(), V::Type(ty));
+                }
+                entry.insert("__enum_value__".to_string(), V::Bool(true));
+            }
+            let mut metadata = metadata_entries(&field.metadata);
+            if definition.is_abstract {
+                metadata.push(metadata_entry(":impl"));
+            }
+            if field.is_enum_value {
+                metadata.push(metadata_entry(":enum"));
+            }
+            entry.insert("meta".to_string(), metadata_access(metadata));
+            let entry = V::object(entry);
+            if definition.is_abstract {
+                implementation_fields.push(entry.clone());
+            }
+            fields.push(entry);
+        }
+        for (entry, name) in typed_fields.into_iter().zip(&typed_names) {
+            if name
+                .as_deref()
+                .is_some_and(|name| declared_names.contains(name))
+            {
+                continue;
+            }
+            if definition.is_abstract {
+                implementation_fields.push(entry.clone());
+            }
+            fields.push(entry);
+        }
+        (fields, implementation_fields)
     }
 
     /// Register all classes from multiple HaxeFiles.
@@ -1972,6 +2081,75 @@ fn metadata_access(entries: Vec<super::value::MacroValue>) -> super::value::Macr
 #[cfg(test)]
 mod lookup_tests {
     use super::*;
+
+    fn shape_view() -> crate::macro_system::value::MacroValue {
+        use crate::macro_system::value::MacroValue as V;
+        V::object(ObjectFields::from([
+            ("name".to_string(), V::from_str("Shape")),
+            ("pack".to_string(), V::array(vec![V::from_str("alpha")])),
+            ("module".to_string(), V::from_str("alpha.Shape")),
+        ]))
+    }
+
+    fn member_names(list: &crate::macro_system::value::MacroValue) -> Vec<String> {
+        use crate::macro_system::value::MacroValue as V;
+        let V::Array(list) = list else {
+            panic!("a member list is an array")
+        };
+        list.read()
+            .iter()
+            .map(|entry| match entry {
+                V::Object(entry) => entry
+                    .read()
+                    .get("name")
+                    .map(V::to_display_string)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_class_views_members_are_built_by_their_first_get() {
+        use crate::macro_system::value::MacroValue as V;
+        let mut registry = ClassRegistry::new();
+        let file = parser::parse_haxe_file(
+            "alpha/Shape.hx",
+            "package alpha; class Shape { public var width:Int; public static var count:Int = 0; public function area():Int { return 0; } }",
+            false,
+        )
+        .unwrap();
+        registry.register_file(&file);
+        let id = crate::tast::TypeId::from_raw(7);
+        let V::Object(eager) = registry.enrich_typed_view(shape_view(), Some(id)) else {
+            panic!("an enriched view is an object")
+        };
+        let V::Object(lazy) = registry.enrich_class_view(shape_view(), id) else {
+            panic!("an enriched view is an object")
+        };
+        for key in ["fields", "statics"] {
+            let reference = |view: &crate::macro_system::value::Shared<ObjectFields>| {
+                let Some(V::Object(reference)) = view.read().get(key).cloned() else {
+                    panic!("a class view has {key}")
+                };
+                reference
+            };
+            let (eager, lazy) = (reference(&eager), reference(&lazy));
+            assert!(lazy.read().contains_key("__members__"));
+            assert!(!lazy.read().contains_key("__ref__"));
+            let built = registry.members_of(&lazy).expect("the type is known");
+            assert!(!lazy.read().contains_key("__members__"));
+            let expected = eager.read().get("__ref__").cloned().unwrap();
+            assert_eq!(member_names(&built), member_names(&expected));
+            assert!(!member_names(&built).is_empty());
+            // The reference keeps what the first call built.
+            let (V::Array(again), V::Array(first)) = (registry.members_of(&lazy).unwrap(), built)
+            else {
+                panic!("a member list is an array")
+            };
+            assert!(again.ptr_eq(&first));
+        }
+    }
 
     #[test]
     fn runtime_short_names_keep_module_aliases_and_ambiguity_after_registration() {

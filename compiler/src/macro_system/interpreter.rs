@@ -5595,10 +5595,10 @@ impl MacroInterpreter {
                     .ctx_mut()
                     .and_then(|ctx| ctx.type_ref_view(*id))
                     .ok_or(MacroError::NeedsTyper { location })?;
-                Ok(self.class_registry.as_ref().map_or_else(
-                    || view.clone(),
-                    |r| r.enrich_typed_view(view.clone(), Some(*id)),
-                ))
+                Ok(self
+                    .class_registry
+                    .as_ref()
+                    .map_or_else(|| view.clone(), |r| r.enrich_class_view(view.clone(), *id)))
             }
             // `haxe.macro.Type` is an enum: its value tools read the constructor
             // view the typer gives the type.
@@ -5667,6 +5667,17 @@ impl MacroInterpreter {
                 // Check if the field is a function
                 if let Some(MacroValue::Function(func)) = obj.read().get(method) {
                     self.call_function(func, args, location)
+                } else if method == "get"
+                    && args.is_empty()
+                    && obj.read().contains_key("__members__")
+                {
+                    self.class_registry
+                        .as_ref()
+                        .and_then(|registry| registry.members_of(obj))
+                        .ok_or_else(|| MacroError::TypeError {
+                            message: "the members of this type are no longer known".into(),
+                            location,
+                        })
                 } else if method == "get" && args.is_empty() && obj.read().contains_key("__ref__") {
                     Ok(obj
                         .read()
