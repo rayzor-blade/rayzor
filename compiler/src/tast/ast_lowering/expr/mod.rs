@@ -3488,11 +3488,17 @@ impl<'a> AstLowering<'a> {
                 self.expected_arg_type_stack.pop();
                 self.context.expected_return_type = previous_return;
                 let (mut body, return_type) = lowered?;
-                let return_type = if crate::tast::ast_lowering::has_bare_return(expr) {
-                    self.context.type_table.borrow().void_type()
-                } else {
-                    self.expected_lambda_return(return_type)
-                };
+                // A callback expected to return Void discards its body's value.
+                let expects_void = body_return_hint.is_some_and(|hint| {
+                    let table = self.context.type_table.borrow();
+                    Self::resolve_alias_chain(&table, hint) == table.void_type()
+                });
+                let return_type =
+                    if crate::tast::ast_lowering::has_bare_return(expr) || expects_void {
+                        self.context.type_table.borrow().void_type()
+                    } else {
+                        self.expected_lambda_return(return_type)
+                    };
                 if tail_is_value && return_type != self.context.type_table.borrow().void_type() {
                     if let Some(TypedStatement::Expression {
                         expression,
@@ -5063,8 +5069,19 @@ impl<'a> AstLowering<'a> {
                 element_type,
                 ..
             } => {
+                // The body is an element of the array the context expects, as
+                // a literal's slots are; a type parameter or Dynamic element
+                // leaves the inferred type to decide.
                 if let Some(element) = self.array_element_of(target)
-                    && self.structure_fields(element).is_some()
+                    && !self.context.type_table.borrow().is_type_parameter(element)
+                    && !matches!(
+                        self.context
+                            .type_table
+                            .borrow()
+                            .get(element)
+                            .map(|ty| &ty.kind),
+                        Some(crate::tast::TypeKind::Dynamic)
+                    )
                 {
                     let value = std::mem::replace(expression.as_mut(), expr_placeholder(element));
                     **expression = self.retype_literal_to(value, element);

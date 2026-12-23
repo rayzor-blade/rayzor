@@ -588,6 +588,7 @@ impl<'a> TypeCheckingPhase<'a> {
                     default_case.as_deref(),
                     expr.expr_type,
                     expr.source_location,
+                    value_used,
                 )?;
             }
             TypedExpressionKind::Try {
@@ -1602,6 +1603,7 @@ impl<'a> TypeCheckingPhase<'a> {
         default_case: Option<&TypedExpression>,
         expr_type: TypeId,
         source_location: SourceLocation,
+        value_used: bool,
     ) -> Result<(), String> {
         let discriminant_type = self.check_expression(discriminant)?;
 
@@ -1651,8 +1653,9 @@ impl<'a> TypeCheckingPhase<'a> {
             }
         }
 
-        // For switch expressions, ensure all branches have compatible types
-        if !branch_types.is_empty()
+        // A switch whose value is discarded may end its arms in unrelated types.
+        if value_used
+            && !branch_types.is_empty()
             && expr_type != self.type_checker.type_table.borrow().void_type()
         {
             let expected_type = expr_type;

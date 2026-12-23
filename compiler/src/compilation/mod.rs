@@ -1907,6 +1907,102 @@ class Main {
     }
 
     #[test]
+    fn a_comprehension_takes_the_element_type_the_context_expects() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir().join(format!(
+                "rayzor-comprehension-element-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let accepted = type_errors_of(
+                &root,
+                "class Base { public function new() {} }
+class Kid extends Base { public function new() { super(); } }
+class Main {
+  static function main() {
+    var boxes:Array<Base> = [for (i in 0...3) new Kid()];
+    var floats:Array<Float> = [for (i in 0...3) i];
+  }
+}",
+            );
+            let rejected = type_errors_of(
+                &root,
+                "class Main {
+  static function main() {
+    var names:Array<String> = [for (i in 0...3) i];
+  }
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(accepted.is_empty(), "{accepted:?}");
+            assert_eq!(rejected.len(), 1, "{rejected:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_switch_whose_value_is_discarded_may_end_its_arms_in_unrelated_types() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-discarded-switch-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let errors = type_errors_of(
+                &root,
+                "typedef Opts = { ?before:(Int, String) -> Void }
+class Main {
+  static var log:Array<Int> = [];
+  static function record(o:Opts) { if (o.before != null) o.before(1, \"x\"); }
+  static function main() {
+    record({before: (frame, s) -> switch frame {
+      case 1: log.push(1);
+      case 2: trace(\"two\");
+      case _:
+    }});
+    record({before: (frame, s) -> {
+      var n = frame;
+      switch n {
+        case 1: log.push(1);
+        case _: trace(\"other\");
+      }
+    }});
+  }
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_nullable_receiver_types_its_arguments_by_the_method_it_calls() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-nullable-receiver-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let errors = type_errors_of(
+                &root,
+                "typedef Marker = {
+  var line:Int;
+  var className:String;
+  @:optional var title:String;
+}
+class Ed { public function new() {} public function markers(name:String, list:Array<Marker>):Void {} }
+class Ref<T> { var value:Null<T>; public function new() {} public function get():Null<T> return value; }
+class Main {
+  static function main() {
+    var ed = new Ref<Ed>().get();
+    ed.markers(\"debug\", [{line: 2, className: \"a\", title: \"T\"}, {line: 4, className: \"b\"}]);
+  }
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
     fn a_generic_build_takes_its_own_allowance_once_the_ambient_deadline_has_passed() {
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             use crate::macro_system::budget;

@@ -1301,7 +1301,15 @@ impl<'a> AstLowering<'a> {
                 } else {
                     self.lower_expression(obj).ok()?
                 };
-                let receiver_type_id = receiver_typed.expr_type;
+                // A `Null<T>` receiver answers for T's methods.
+                let receiver_type_id = {
+                    let table = self.context.type_table.borrow();
+                    let ty = Self::resolve_alias_chain(&table, receiver_typed.expr_type);
+                    match table.get(ty).map(|t| &t.kind) {
+                        Some(crate::tast::core::TypeKind::Optional { inner_type }) => *inner_type,
+                        _ => receiver_typed.expr_type,
+                    }
+                };
                 let method_name = self.context.string_interner.intern(field);
                 if let Some(storage) = self.forwarded_method_receiver(receiver_type_id, method_name)
                 {
