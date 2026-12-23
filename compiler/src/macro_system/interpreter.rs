@@ -11479,29 +11479,34 @@ class Probe {
                 }
             }
         }
-        let before = taken();
-        run(4, "pushes", 200).unwrap();
+        // A busy machine can leave the workers behind, and the loop then runs
+        // here; a loop they refuse is refused on every attempt.
+        let on_workers = |name: &str, least: usize| {
+            !walked
+                || (0..50).any(|attempt| {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let before = taken();
+                    run(4, name, 200).unwrap();
+                    taken() > before + least
+                })
+        };
         assert!(
-            !walked || taken() > before,
+            on_workers("pushes", 0),
             "a loop that only pushes runs on the workers"
         );
-        let before = taken();
-        run(4, "dedupe", 200).unwrap();
         assert!(
-            !walked || taken() > before,
+            on_workers("dedupe", 0),
             "a loop that asks a map about each key runs on the workers"
         );
-        let before = taken();
-        run(4, "styles", 200).unwrap();
         assert!(
-            !walked || taken() > before + 100,
+            on_workers("styles", 100),
             "a loop that copies an object and sets fields runs on the workers: {:?}",
             crate::macro_system::parallel::reasons()
         );
-        let before = taken();
-        run(4, "updates", 200).unwrap();
         assert!(
-            !walked || taken() > before + 100,
+            on_workers("updates", 100),
             "a loop that updates each item in place runs on the workers: {:?}",
             crate::macro_system::parallel::reasons()
         );
