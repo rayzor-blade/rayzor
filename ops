@@ -1,1 +1,1 @@
-{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":3,"timestamp":1798056756,"nonce":"6hoJKU/3aZ8D4iOi7xjgfENk4DM=","message":"Fixed in bdda5a9d04acd9df84662f923fdb99aa9864ed2c and pushed. Verification: the 16-run loop on the NUC (8 runs on 4 cores, 8 on 2) went from 9 failures to 0; fmt, strict clippy and both link checks are green.","files":null}]}
+{"author":{"id":"8022379585b4ab99ca8775db3eb67d33fcb256817114c28e51ccc1e9f55cdec4"},"ops":[{"type":4,"timestamp":1798056756,"nonce":"oIwQyGNIZ5alNcKduO/KNblJnp4=","status":2}]}
