@@ -531,7 +531,9 @@ pub fn extract_type_info_from_ast(haxe_file: &parser::HaxeFile) -> BladeTypeInfo
                 for field in &class.fields {
                     let is_static = field.modifiers.contains(&parser::Modifier::Static);
                     let is_inline = field.modifiers.contains(&parser::Modifier::Inline);
-                    let is_public = matches!(field.access, Some(parser::Access::Public));
+                    // Members of an extern class are public unless marked.
+                    let is_public = matches!(field.access, Some(parser::Access::Public))
+                        || (is_extern && field.access.is_none());
 
                     match &field.kind {
                         parser::ClassFieldKind::Var {
@@ -1084,6 +1086,41 @@ mod source_identity_tests {
             method.type_param_constraints[0][0],
             super::BladeType::Anonymous { .. }
         ));
+    }
+
+    #[test]
+    fn extern_members_are_public_unless_marked() {
+        let file = parser::rd::rd_parse(
+            "extern class Probe { static function open():Int; private static function hidden():Int; public static function shown():Int; var count:Int; }
+class Plain { static function open():Int return 1; }",
+            "Probe.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let symbols = super::extract_type_info_from_ast(&file);
+        let public = |class: &str, method: &str| {
+            let class = symbols.classes.iter().find(|c| c.name == class).unwrap();
+            class
+                .static_methods
+                .iter()
+                .find(|m| m.name == method)
+                .unwrap()
+                .is_public
+        };
+        assert!(public("Probe", "open"));
+        assert!(public("Probe", "shown"));
+        assert!(!public("Probe", "hidden"));
+        assert!(!public("Plain", "open"));
+        let probe = symbols.classes.iter().find(|c| c.name == "Probe").unwrap();
+        assert!(
+            probe
+                .fields
+                .iter()
+                .find(|f| f.name == "count")
+                .unwrap()
+                .is_public
+        );
     }
 
     #[test]
