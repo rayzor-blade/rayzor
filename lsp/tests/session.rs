@@ -4117,6 +4117,26 @@ fn rayzor_manifest_uses_native_stdlib_defines_and_declared_sources() {
 }
 
 #[test]
+fn a_library_type_named_by_path_and_by_import_is_one_type() {
+    let mut session = Session::start(&[
+        (
+            "rayzor.toml",
+            "[project]\nname = 'identity'\n[build]\nclass-paths = ['src']\n",
+        ),
+        (
+            "src/q/Q1.hx",
+            "package q;\nimport haxe.io.Bytes;\nimport haxe.io.BytesBuffer;\nimport haxe.ds.StringMap;\nclass Q1 {\n  public static function bytes():Bytes { return Bytes.alloc(1); }\n  public static function buffer():BytesBuffer { return new BytesBuffer(); }\n  public static function map():StringMap<Int> { return new StringMap<Int>(); }\n}",
+        ),
+        (
+            "src/Main.hx",
+            "class Main {\n  static function main() {\n    var bytes:haxe.io.Bytes = q.Q1.bytes();\n    var buffer:haxe.io.BytesBuffer = q.Q1.buffer();\n    var map:haxe.ds.StringMap<Int> = q.Q1.map();\n  }\n}",
+        ),
+    ]);
+    let diagnostics = session.open("src/Main.hx");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
+
+#[test]
 fn rayzor_manifest_source_dependencies_supply_types_and_documentation() {
     let mut session = Session::start(&[
         (

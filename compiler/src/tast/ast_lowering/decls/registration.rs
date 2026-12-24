@@ -486,10 +486,65 @@ impl<'a> AstLowering<'a> {
         }
     }
 
+    /// A packaged type the library manifest restored keeps its symbol when its
+    /// source is lowered, so the restored signatures and the source describe
+    /// one type. The manifest binds a packaged name only under its qualified
+    /// name, which the lookups of pre-registration do not consult.
+    fn adopt_manifest_symbol(&mut self, declaration: &TypeDeclaration) {
+        use crate::tast::SymbolKind;
+        let (name, kind) = match declaration {
+            TypeDeclaration::Class(decl) => (&decl.name, SymbolKind::Class),
+            TypeDeclaration::Interface(decl) => (&decl.name, SymbolKind::Interface),
+            TypeDeclaration::Enum(decl) => (&decl.name, SymbolKind::Enum),
+            TypeDeclaration::Typedef(decl) => (&decl.name, SymbolKind::TypeAlias),
+            TypeDeclaration::Abstract(decl) => (&decl.name, SymbolKind::Abstract),
+            _ => return,
+        };
+        if self.registers_module_private(declaration) {
+            return;
+        }
+        let interned = self.context.intern_string(name);
+        if !self.in_named_package() || self.packaged_symbol(interned).is_some() {
+            return;
+        }
+        let Some(package) = self.context.current_package else {
+            return;
+        };
+        let Some(path) = self
+            .context
+            .namespace_resolver
+            .get_package(package)
+            .map(|p| p.full_path.clone())
+        else {
+            return;
+        };
+        let mut qualified = String::new();
+        for segment in &path {
+            qualified.push_str(self.context.string_interner.get(*segment).unwrap_or(""));
+            qualified.push('.');
+        }
+        qualified.push_str(name);
+        let qualified = self.context.intern_string(&qualified);
+        let Some(existing) = self
+            .context
+            .symbol_table
+            .lookup_symbol(ScopeId::first(), qualified)
+            .filter(|s| s.kind == kind && s.package_id.is_none())
+            .map(|s| s.id)
+        else {
+            return;
+        };
+        self.register_symbol_with_package(existing, name);
+        self.context
+            .symbol_table
+            .add_symbol_alias(existing, ScopeId::first(), interned);
+    }
+
     pub fn pre_register_declaration(
         &mut self,
         declaration: &TypeDeclaration,
     ) -> LoweringResult<()> {
+        self.adopt_manifest_symbol(declaration);
         match declaration {
             TypeDeclaration::Class(class_decl) => {
                 let class_name = self.context.intern_string(&class_decl.name);
