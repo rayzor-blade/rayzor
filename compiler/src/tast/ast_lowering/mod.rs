@@ -1830,6 +1830,11 @@ pub struct AstLowering<'a> {
     class_value_bindings: BTreeMap<SymbolId, SymbolId>,
     /// Keep editor analysis usable after a macro error, retaining its diagnostic.
     pub(crate) recover_macro_errors: bool,
+    /// Keep lowering past a module a macro call needs, so one pass names them all.
+    pub(crate) collect_missing_modules: bool,
+    /// The module errors lowering went on past, so a type taken from the code
+    /// around one is refused.
+    pub(crate) module_recoveries: Vec<LoweringError>,
     pub(crate) partial_typed_file: Option<TypedFile>,
     pub(crate) editor_macro_diagnostics: Vec<crate::macro_system::MacroDiagnostic>,
     failed_editor_macros: std::collections::BTreeSet<(usize, usize)>,

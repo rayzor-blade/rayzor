@@ -109,9 +109,17 @@ impl<'a> AstLowering<'a> {
                         let prev_hint = self.context.expected_new_type_hint;
                         self.context.expected_new_type_hint = hint;
                         let empty_map = self.empty_map_literal(expr, hint);
+                        let recovered = self.module_recoveries.len();
                         let lowered = self.lower_expression(empty_map.as_ref().unwrap_or(expr));
                         self.context.expected_new_type_hint = prev_hint;
-                        Some(lowered?)
+                        let lowered = lowered?;
+                        // The field's type comes from the initializer.
+                        if hint.is_none()
+                            && let Some(error) = self.recovery_since(recovered)
+                        {
+                            return Err(error);
+                        }
+                        Some(lowered)
                     } else {
                         None
                     };
@@ -155,9 +163,17 @@ impl<'a> AstLowering<'a> {
                         let prev_hint = self.context.expected_new_type_hint;
                         self.context.expected_new_type_hint = hint;
                         let empty_map = self.empty_map_literal(expr, hint);
+                        let recovered = self.module_recoveries.len();
                         let lowered = self.lower_expression(empty_map.as_ref().unwrap_or(expr));
                         self.context.expected_new_type_hint = prev_hint;
-                        Some(lowered?)
+                        let lowered = lowered?;
+                        // The field's type comes from the initializer.
+                        if hint.is_none()
+                            && let Some(error) = self.recovery_since(recovered)
+                        {
+                            return Err(error);
+                        }
+                        Some(lowered)
                     } else {
                         None
                     };
@@ -198,6 +214,7 @@ impl<'a> AstLowering<'a> {
                         .transpose()?;
                     let previous_hint = self.context.expected_new_type_hint;
                     self.context.expected_new_type_hint = hint;
+                    let recovered = self.module_recoveries.len();
                     let initializer = expr
                         .as_ref()
                         .map(|expr| {
@@ -207,6 +224,13 @@ impl<'a> AstLowering<'a> {
                         .transpose();
                     self.context.expected_new_type_hint = previous_hint;
                     let initializer = initializer?;
+                    // The property's type comes from the initializer.
+                    if hint.is_none()
+                        && initializer.is_some()
+                        && let Some(error) = self.recovery_since(recovered)
+                    {
+                        return Err(error);
+                    }
                     let field_type = hint
                         .or_else(|| initializer.as_ref().map(|expr| expr.expr_type))
                         .unwrap_or_else(|| self.context.type_table.borrow().dynamic_type());
@@ -733,6 +757,7 @@ impl<'a> AstLowering<'a> {
         self.context.expected_return_type = annotated_return_type;
 
         // Process body first (we need it to infer return type if not specified)
+        let recovered = self.module_recoveries.len();
         let (body, body_statements_for_inference) = if let Some(body_expr) = &func.body {
             let typed_expr = self.lower_expression(body_expr)?;
             // Extract statements for return type inference
@@ -753,6 +778,13 @@ impl<'a> AstLowering<'a> {
         // Restore static method flag
         self.in_static_method = prev_static;
         self.current_method_name = prev_method_name;
+
+        // An inferred return type comes from the body.
+        if annotated_return_type.is_none()
+            && let Some(error) = self.recovery_since(recovered)
+        {
+            return Err(error);
+        }
 
         // Process return type - if not specified, infer from body.
         // Reuse the pre-lowered annotation from above instead of calling

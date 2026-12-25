@@ -423,6 +423,8 @@ pub struct CompilationUnit {
     lazy_builds: BTreeMap<PathBuf, BTreeSet<String>>,
     /// Imports whose builds were asked for, and which compile with them.
     demanded_builds: BTreeSet<PathBuf>,
+    /// The modules the last lowering of a unit file found missing, all of them.
+    missing_modules: Vec<String>,
 
     /// Internal compilation pipeline (delegates to HaxeCompilationPipeline)
     pipeline: HaxeCompilationPipeline,
@@ -825,6 +827,7 @@ impl CompilationUnit {
             declaration_imports: BTreeSet::new(),
             lazy_builds: BTreeMap::new(),
             demanded_builds: BTreeSet::new(),
+            missing_modules: Vec::new(),
             pipeline,
             mir_modules: Vec::new(),
             import_mir_modules: Vec::new(),
@@ -2431,6 +2434,74 @@ class M {
             let eager = runs_with(false);
             assert!(lazy > 0, "the macro ran");
             assert!(lazy < eager, "{lazy} runs against {eager}");
+            std::fs::remove_dir_all(&root).unwrap();
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn the_modules_the_macros_of_a_file_need_are_loaded_together() {
+        // Lowering the library recurses further than a test thread's stack holds.
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root =
+                std::env::temp_dir().join(format!("rayzor-needed-modules-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            let log = root.join("runs.txt");
+            // Each macro builds the path of a class no string in the source names.
+            let macros = format!(
+                r#"
+                package p;
+                import haxe.macro.Context;
+                import haxe.macro.Expr;
+                class M {{
+                    public static macro function first():Expr {{
+                        var log = {:?};
+                        var runs = sys.FileSystem.exists(log) ? sys.io.File.getContent(log) : "";
+                        sys.io.File.saveContent(log, runs + "a");
+                        Context.getType("p.Other");
+                        var path:TypePath = {{pack: ["p"], name: "First"}};
+                        return macro new $path();
+                    }}
+                    public static macro function second():Expr {{
+                        var log = {:?};
+                        var runs = sys.FileSystem.exists(log) ? sys.io.File.getContent(log) : "";
+                        sys.io.File.saveContent(log, runs + "b");
+                        Context.getType("p.Other");
+                        var path:TypePath = {{pack: ["p"], name: "Second"}};
+                        return macro new $path();
+                    }}
+                }}
+                "#,
+                log.to_str().unwrap(),
+                log.to_str().unwrap()
+            );
+            std::fs::write(root.join("p/M.hx"), macros).unwrap();
+            for name in ["First", "Second"] {
+                std::fs::write(
+                    root.join(format!("p/{name}.hx")),
+                    format!("package p; class {name} {{ public function new() {{}} }}"),
+                )
+                .unwrap();
+            }
+            std::fs::write(root.join("p/Other.hx"), "package p; class Other {}").unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig {
+                typecheck_only: true,
+                lazy_import_builds: true,
+                ..Default::default()
+            });
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            unit.add_file(
+                "import p.M; class Main { static function main() { var a = M.first(); var b = M.second(); } }",
+                root.join("Main.hx").to_str().unwrap(),
+            )
+            .expect("source");
+            unit.lower_to_tast().expect("the program compiles");
+            let runs = std::fs::read_to_string(&log).unwrap();
+            // The second macro runs once per pass over the file: one pass finds
+            // both classes missing, the next types the file.
+            let passes = runs.matches('b').count();
+            assert_eq!(passes, 2, "the file was lowered {passes} times: {runs}");
             std::fs::remove_dir_all(&root).unwrap();
         });
         test.expect("test thread").join().expect("test body");

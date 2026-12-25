@@ -3419,21 +3419,15 @@ impl<'a> AstLowering<'a> {
                 let lowered = expanded.map(|result| self.lower_deferred_expansion(&result));
                 self.deferred_macro_calls.insert(key, name.clone());
                 match lowered {
+                    Ok(Err(error @ LoweringError::UnresolvedType { .. }))
+                        if self.collect_missing_modules =>
+                    {
+                        self.recover_deferred_macro_error(error, macro_key)?;
+                    }
                     Ok(lowered) => return lowered,
                     Err(e) => {
                         let error = self.deferred_macro_error(&name, e, expression.span);
-                        if matches!(error, LoweringError::UnresolvedType { .. }) {
-                            return Err(error);
-                        }
-                        if !self.recover_macro_errors {
-                            return Err(error);
-                        }
-                        if let LoweringError::SemanticError { message, location } = error {
-                            self.editor_macro_diagnostics.push(
-                                crate::macro_system::MacroDiagnostic::error(message, location),
-                            );
-                        }
-                        self.failed_editor_macros.insert(macro_key);
+                        self.recover_deferred_macro_error(error, macro_key)?;
                     }
                 }
             }
@@ -3452,21 +3446,17 @@ impl<'a> AstLowering<'a> {
                 typer.expand_deferred_call(&name, expression)
             };
             match expanded {
-                Ok(expanded) => return self.lower_deferred_expansion(&expanded),
+                Ok(expanded) => match self.lower_deferred_expansion(&expanded) {
+                    Err(error @ LoweringError::UnresolvedType { .. })
+                        if self.collect_missing_modules =>
+                    {
+                        self.recover_deferred_macro_error(error, macro_key)?;
+                    }
+                    lowered => return lowered,
+                },
                 Err(error) => {
                     let error = self.deferred_macro_error(&name, error, expression.span);
-                    if matches!(error, LoweringError::UnresolvedType { .. }) {
-                        return Err(error);
-                    }
-                    if !self.recover_macro_errors {
-                        return Err(error);
-                    }
-                    if let LoweringError::SemanticError { message, location } = error {
-                        self.editor_macro_diagnostics.push(
-                            crate::macro_system::MacroDiagnostic::error(message, location),
-                        );
-                    }
-                    self.failed_editor_macros.insert(macro_key);
+                    self.recover_deferred_macro_error(error, macro_key)?;
                 }
             }
         }

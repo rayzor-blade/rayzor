@@ -131,6 +131,8 @@ impl<'a> AstLowering<'a> {
             macro_private_access: false,
             class_value_bindings: BTreeMap::new(),
             recover_macro_errors: false,
+            collect_missing_modules: false,
+            module_recoveries: Vec::new(),
             partial_typed_file: None,
             editor_macro_diagnostics: Vec::new(),
             failed_editor_macros: Default::default(),

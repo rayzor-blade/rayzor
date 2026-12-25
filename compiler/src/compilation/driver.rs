@@ -865,6 +865,7 @@ impl CompilationUnit {
         // cached path, which changes bundle contents and breaks DeltaBlue parity.
         lowering.set_skip_stdlib_loading(true);
         lowering.recover_macro_errors = self.config.typecheck_only;
+        lowering.collect_missing_modules = self.config.typecheck_only && user_file;
 
         // Declared-static-signature index: lets call sites type statics whose
         // declaring file lowers later (no untyped-placeholder decay).
@@ -918,6 +919,11 @@ impl CompilationUnit {
                 location: crate::tast::SourceLocation::unknown(),
             });
         }
+        self.missing_modules = if lowered.is_err() && lowering.collect_missing_modules {
+            lowering.missing_module_names()
+        } else {
+            Vec::new()
+        };
         let partial = lowering.partial_typed_file.take();
         let skipped_builds = std::mem::take(&mut lowering.skipped_builds);
         if !lowering.editor_macro_diagnostics.is_empty() {
@@ -1933,7 +1939,9 @@ impl CompilationUnit {
                 return;
             }
             self.load_named_by_macros(&mut named_by_macros);
-            let errors = match self.compile_pre_parsed_file(ast_file) {
+            let result = self.compile_pre_parsed_file(ast_file);
+            let missing = std::mem::take(&mut self.missing_modules);
+            let errors = match result {
                 Ok(file) => {
                     // Code a macro wrote can name a class whose build waits.
                     let used = self.unbuilt_classes_used_by(&file, &ast_file.filename);
@@ -1973,6 +1981,22 @@ impl CompilationUnit {
                 let Some(name) = self.extract_type_name_from_error(&error.message) else {
                     continue;
                 };
+                named.push(name.clone());
+                if self.failed_type_loads.contains(&name) || !requested.insert(name.clone()) {
+                    continue;
+                }
+                modules.push(name);
+            }
+            // The rest of the modules the file's macros need, found in the same pass.
+            for name in missing {
+                if named.contains(&name)
+                    || self
+                        .namespace_resolver
+                        .resolve_qualified_path_to_file_force(&name)
+                        .is_none()
+                {
+                    continue;
+                }
                 named.push(name.clone());
                 if self.failed_type_loads.contains(&name) || !requested.insert(name.clone()) {
                     continue;

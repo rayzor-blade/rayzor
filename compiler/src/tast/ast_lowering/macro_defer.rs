@@ -40,6 +40,53 @@ impl AstLowering<'_> {
         result
     }
 
+    /// The modules the errors of this lowering say are missing.
+    pub(crate) fn missing_module_names(&self) -> Vec<String> {
+        self.context
+            .errors
+            .iter()
+            .filter_map(|error| match error {
+                super::LoweringError::UnresolvedType { type_name, .. } => Some(type_name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The first module error recovered from since `mark`. A type taken from
+    /// the code in between would be taken from a call that never expanded.
+    pub(crate) fn recovery_since(&self, mark: usize) -> Option<super::LoweringError> {
+        self.module_recoveries.get(mark).cloned()
+    }
+
+    /// The editor keeps lowering past a deferred macro call that failed. A
+    /// module the macro needs is recorded with the file's errors, so one pass
+    /// names every module its macros need.
+    pub(crate) fn recover_deferred_macro_error(
+        &mut self,
+        error: super::LoweringError,
+        key: (usize, usize),
+    ) -> super::LoweringResult<()> {
+        if matches!(error, super::LoweringError::UnresolvedType { .. }) {
+            if !self.collect_missing_modules {
+                return Err(error);
+            }
+            self.module_recoveries.push(error.clone());
+            self.context.errors.push(error);
+        } else {
+            if !self.recover_macro_errors {
+                return Err(error);
+            }
+            if let super::LoweringError::SemanticError { message, location } = error {
+                self.editor_macro_diagnostics
+                    .push(crate::macro_system::MacroDiagnostic::error(
+                        message, location,
+                    ));
+            }
+        }
+        self.failed_editor_macros.insert(key);
+        Ok(())
+    }
+
     pub(crate) fn deferred_macro_error(
         &self,
         name: &str,

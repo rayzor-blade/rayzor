@@ -437,6 +437,7 @@ impl CompilationUnit {
             macro_named: _,
             lazy_builds: _,
             demanded_builds: _,
+            missing_modules: _,
             pipeline: _,
             failed_attempts: _,
             last_import_errors: _,
