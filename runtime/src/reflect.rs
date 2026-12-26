@@ -106,9 +106,11 @@ fn builtin_length(b: &BuiltinBox) -> Option<i64> {
 
 fn builtin_field(b: &BuiltinBox, name: &str) -> *mut u8 {
     if name == "length" {
-        return builtin_length(b)
-            .map(haxe_box_int_ptr)
-            .unwrap_or(std::ptr::null_mut());
+        // Not `.map(haxe_box_int_ptr)`: an extern fn item is not an `FnOnce` on every toolchain.
+        return match builtin_length(b) {
+            Some(length) => haxe_box_int_ptr(length),
+            None => std::ptr::null_mut(),
+        };
     }
     match b {
         BuiltinBox::String(receiver) => strings::field(*receiver as *const HaxeString, name),
