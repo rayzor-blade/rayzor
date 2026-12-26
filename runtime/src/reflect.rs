@@ -107,7 +107,7 @@ fn builtin_length(b: &BuiltinBox) -> Option<i64> {
 fn builtin_field(b: &BuiltinBox, name: &str) -> *mut u8 {
     if name == "length" {
         return builtin_length(b)
-            .map(|length| haxe_box_int_ptr(length))
+            .map(haxe_box_int_ptr)
             .unwrap_or(std::ptr::null_mut());
     }
     match b {
