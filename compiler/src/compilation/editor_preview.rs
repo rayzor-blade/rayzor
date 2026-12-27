@@ -19,6 +19,12 @@ impl CompilationUnit {
     /// How an import that is not one of the unit's own files is reduced before
     /// it is lowered, if it is. The view says whether it dropped anything.
     pub(super) fn import_view(&self, filename: &str) -> Option<fn(&mut parser::HaxeFile) -> bool> {
+        if self
+            .completed_imports
+            .contains(&source_file_identity(filename))
+        {
+            return None;
+        }
         if self.editor_preview {
             return Some(signatures);
         }

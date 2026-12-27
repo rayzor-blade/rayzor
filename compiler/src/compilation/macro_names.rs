@@ -4,7 +4,11 @@ use super::*;
 
 /// Calls `visit` with every expression in `expr` and whether it sits inside a
 /// quoted `macro` expression.
-fn each_expr(expr: &parser::Expr, quoted: bool, visit: &mut dyn FnMut(&parser::Expr, bool)) {
+pub(super) fn each_expr(
+    expr: &parser::Expr,
+    quoted: bool,
+    visit: &mut dyn FnMut(&parser::Expr, bool),
+) {
     use parser::ExprKind::*;
     fn elements(
         items: &[parser::BlockElement],
@@ -200,7 +204,7 @@ fn each_expr(expr: &parser::Expr, quoted: bool, visit: &mut dyn FnMut(&parser::E
 }
 
 /// The path of a name chain: `a.b.C.f` is `[a, b, C, f]`.
-fn path_of(expr: &parser::Expr) -> Option<Vec<&str>> {
+pub(super) fn path_of(expr: &parser::Expr) -> Option<Vec<&str>> {
     match &expr.kind {
         parser::ExprKind::Ident(name) => Some(vec![name]),
         parser::ExprKind::Field { expr, field, .. } => {
@@ -223,6 +227,50 @@ fn class_of(path: &[&str]) -> Option<String> {
             .iter()
             .all(|name| name.starts_with(char::is_lowercase)))
     .then(|| path[..=at].join("."))
+}
+
+/// Calls `visit` with the body of each function and the initializer of each
+/// field in `file`.
+pub(super) fn each_body(file: &parser::HaxeFile, visit: &mut dyn FnMut(&parser::Expr)) {
+    for declaration in &file.declarations {
+        let fields = match declaration {
+            parser::TypeDeclaration::Class(class) => &class.fields,
+            parser::TypeDeclaration::Abstract(class) => &class.fields,
+            _ => continue,
+        };
+        for field in fields {
+            match &field.kind {
+                parser::ClassFieldKind::Function(function) => {
+                    if let Some(body) = &function.body {
+                        visit(body);
+                    }
+                }
+                parser::ClassFieldKind::Var { expr, .. }
+                | parser::ClassFieldKind::Final { expr, .. }
+                | parser::ClassFieldKind::Property { expr, .. } => {
+                    if let Some(expr) = expr {
+                        visit(expr);
+                    }
+                }
+            }
+        }
+    }
+    for field in &file.module_fields {
+        match &field.kind {
+            parser::ModuleFieldKind::Function(function) => {
+                if let Some(body) = &function.body {
+                    visit(body);
+                }
+            }
+            parser::ModuleFieldKind::Var { expr, .. }
+            | parser::ModuleFieldKind::Final { expr, .. }
+            | parser::ModuleFieldKind::Property { expr, .. } => {
+                if let Some(expr) = expr {
+                    visit(expr);
+                }
+            }
+        }
+    }
 }
 
 /// The classes `file`'s macros name, qualified: in code they quote (what they
@@ -261,29 +309,7 @@ pub(super) fn named_by_macros(file: &parser::HaxeFile) -> Vec<String> {
             _ => {}
         });
     };
-    for declaration in &file.declarations {
-        let fields = match declaration {
-            parser::TypeDeclaration::Class(class) => &class.fields,
-            parser::TypeDeclaration::Abstract(class) => &class.fields,
-            _ => continue,
-        };
-        for field in fields {
-            match &field.kind {
-                parser::ClassFieldKind::Function(function) => {
-                    if let Some(body) = &function.body {
-                        scan(body);
-                    }
-                }
-                parser::ClassFieldKind::Var { expr, .. }
-                | parser::ClassFieldKind::Final { expr, .. }
-                | parser::ClassFieldKind::Property { expr, .. } => {
-                    if let Some(expr) = expr {
-                        scan(expr);
-                    }
-                }
-            }
-        }
-    }
+    each_body(file, &mut scan);
     named.into_iter().collect()
 }
 

@@ -370,6 +370,9 @@ pub struct CompilationUnit {
             std::collections::BTreeMap<String, crate::macro_system::MacroValue>,
         ),
     >,
+    /// The hooks each file's first expansion registered.
+    macro_hooks_by_file:
+        std::collections::BTreeMap<String, Vec<(String, crate::macro_system::MacroValue)>>,
 
     /// Shared string interner
     pub string_interner: StringInterner,
@@ -418,6 +421,10 @@ pub struct CompilationUnit {
     settled_editor_imports: BTreeSet<PathBuf>,
     /// Imports lowered from their declarations alone, which bodies are missing from.
     declaration_imports: BTreeSet<PathBuf>,
+    /// Imports that were lowered from their declarations alone and are read whole now.
+    completed_imports: BTreeSet<PathBuf>,
+    /// The imports read without bodies when the last scan for macro calls found none to read whole.
+    scanned_declarations: BTreeSet<PathBuf>,
     /// Imports whose deferred build macros were left unrun, with the classes
     /// those would build.
     lazy_builds: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -737,6 +744,7 @@ mod externs;
 mod imports;
 mod initialization_macros;
 mod library_state;
+mod macro_bodies;
 mod macro_names;
 mod manifest;
 mod ownership;
@@ -806,6 +814,7 @@ impl CompilationUnit {
             macro_modules: Default::default(),
             macro_views: Default::default(),
             macro_state_by_file: std::collections::BTreeMap::new(),
+            macro_hooks_by_file: std::collections::BTreeMap::new(),
             string_interner,
             symbol_table: SymbolTable::new(),
             type_table: Rc::new(RefCell::new(TypeTable::new())),
@@ -825,6 +834,8 @@ impl CompilationUnit {
             editor_entry: None,
             settled_editor_imports: BTreeSet::new(),
             declaration_imports: BTreeSet::new(),
+            completed_imports: BTreeSet::new(),
+            scanned_declarations: BTreeSet::new(),
             lazy_builds: BTreeMap::new(),
             demanded_builds: BTreeSet::new(),
             missing_modules: Vec::new(),
@@ -2077,6 +2088,123 @@ class Main {
             );
             std::fs::remove_dir_all(&root).unwrap();
             assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    /// The editor's configuration, with `source` as the open file; the errors
+    /// the file's macros report, and the compile's own.
+    fn macro_errors_of(root: &std::path::Path, source: &str) -> Vec<String> {
+        let mut unit = CompilationUnit::new(CompilationConfig {
+            typecheck_only: true,
+            import_declarations: true,
+            lazy_import_builds: true,
+            continue_after_macro_errors: true,
+            ..Default::default()
+        });
+        unit.load_stdlib().expect("stdlib");
+        unit.add_source_path(root.to_path_buf());
+        let main = root.join("Main.hx");
+        let main = main.to_str().unwrap();
+        unit.add_file(source, main).expect("source");
+        let mut errors: Vec<String> = unit
+            .lower_to_tast()
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|error| error.message)
+            .collect();
+        errors.extend(
+            unit.macro_diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    matches!(
+                        diagnostic.severity,
+                        crate::macro_system::MacroSeverity::Error
+                    )
+                })
+                .map(|diagnostic| diagnostic.message.clone()),
+        );
+        errors
+    }
+
+    #[test]
+    fn a_macro_a_function_body_calls_runs_when_a_macro_of_the_open_file_needs_it() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root =
+                std::env::temp_dir().join(format!("rayzor-body-macros-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("css")).unwrap();
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            for (name, source) in [
+                (
+                    "css/Declared.hx",
+                    r#"package css;
+                    class Declared {
+                        static var known:Map<String, Bool> = new Map();
+                        public static function include(names:Array<String>):Void {
+                            for (name in names) known.set(name, true);
+                        }
+                        public static function has(name:String):Bool return known.exists(name);
+                    }"#,
+                ),
+                (
+                    "css/Sheet.hx",
+                    r#"package css;
+                    import haxe.macro.Expr;
+                    class Sheet {
+                        public static macro function file(path:String):Expr {
+                            Declared.include(["ui-switch", "ui-card"]);
+                            return macro null;
+                        }
+                    }"#,
+                ),
+                (
+                    "css/Check.hx",
+                    r#"package css;
+                    import haxe.macro.Context;
+                    import haxe.macro.Expr;
+                    class Check {
+                        public static macro function cls(name:String):Expr {
+                            if (!Declared.has(name))
+                                Context.error("unknown class " + name, Context.currentPos());
+                            return macro null;
+                        }
+                    }"#,
+                ),
+                (
+                    "lib/Library.hx",
+                    "package lib; class Library { public static function use():Void { css.Sheet.file(\"x.css\"); } }",
+                ),
+                (
+                    "lib/Widget.hx",
+                    "package lib; class Widget { public static function make():Void { Library.use(); } }",
+                ),
+            ] {
+                std::fs::write(root.join(name), source).unwrap();
+            }
+            // `use` declares its return type, so the editor reads Library without
+            // the body that registers the classes.
+            let known = macro_errors_of(
+                &root,
+                "import lib.Library; class Main { static function main() { css.Check.cls(\"ui-switch\"); } }",
+            );
+            // Library is named only by a body the editor leaves out.
+            let through = macro_errors_of(
+                &root,
+                "import lib.Widget; class Main { static function main() { css.Check.cls(\"ui-card\"); } }",
+            );
+            // A class nothing registers is still an error once the body has run.
+            let unknown = macro_errors_of(
+                &root,
+                "import lib.Library; class Main { static function main() { css.Check.cls(\"ui-nope\"); } }",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(known.is_empty(), "{known:?}");
+            assert!(through.is_empty(), "{through:?}");
+            assert!(
+                unknown.iter().any(|error| error.contains("unknown class ui-nope")),
+                "{unknown:?}"
+            );
         });
         test.expect("test thread").join().expect("test body");
     }
