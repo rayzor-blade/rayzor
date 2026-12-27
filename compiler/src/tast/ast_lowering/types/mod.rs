@@ -732,9 +732,10 @@ impl<'a> AstLowering<'a> {
                 } else {
                     // Symbol not found, this might be a forward reference
                     // Create a placeholder type and defer resolution
+                    let deferred_name = self.module_subtype_path(path).unwrap_or(name);
                     let placeholder_type = self.context.type_table.borrow_mut().create_type(
                         crate::tast::core::TypeKind::Placeholder {
-                            name: interned_name,
+                            name: self.context.intern_string(&deferred_name),
                         },
                     );
 
@@ -742,7 +743,7 @@ impl<'a> AstLowering<'a> {
                     self.resolution_state
                         .deferred_resolutions
                         .push(DeferredTypeResolution {
-                            type_name: name.clone(),
+                            type_name: deferred_name,
                             // An annotation can name a parameter its declaration has
                             // not yet pushed, so its unresolved names stay unreported.
                             location: self.context.create_location(),
@@ -1139,16 +1140,48 @@ impl<'a> AstLowering<'a> {
             .create_type(crate::tast::core::TypeKind::Unknown);
 
         // Add to deferred resolutions for later processing
+        let deferred_name = self
+            .module_subtype_path(type_path)
+            .unwrap_or_else(|| full_path.clone());
         self.resolution_state
             .deferred_resolutions
             .push(DeferredTypeResolution {
-                type_name: full_path.clone(),
+                type_name: deferred_name,
                 target_type_id: placeholder_type,
                 location: self.deferred_type_location(span),
                 type_params: Vec::new(), // For constructor calls, we don't need type params here
             });
 
         Ok(placeholder_type)
+    }
+
+    /// The path of the type `Module.Type` names, which the module declares in
+    /// its own package: the one an import of the module gives, else this file's.
+    fn module_subtype_path(&mut self, type_path: &parser::TypePath) -> Option<String> {
+        let [module] = type_path.package.as_slice() else {
+            return None;
+        };
+        if !module.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let module = self.context.string_interner.intern(module);
+        let package = match self.import_candidates(module).first() {
+            Some(candidate) => candidate.package.clone(),
+            None => {
+                let current = self.context.current_package?;
+                self.context
+                    .namespace_resolver
+                    .get_package(current)?
+                    .full_path
+                    .clone()
+            }
+        };
+        let mut path: Vec<&str> = package
+            .iter()
+            .filter_map(|segment| self.context.string_interner.get(*segment))
+            .collect();
+        path.push(&type_path.name);
+        Some(path.join("."))
     }
 
     /// The symbol a forward-referenced type name names, once it is declared.

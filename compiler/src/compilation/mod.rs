@@ -2006,6 +2006,82 @@ class Main {
     }
 
     #[test]
+    fn a_literal_takes_the_type_an_abstract_conversion_expects() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root = std::env::temp_dir()
+                .join(format!("rayzor-abstract-literal-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let source = |series: &str| {
+                "enum Held<T> { Const(v:T); }
+abstract Into<T>(Held<T>) from Held<T> to Held<T> {
+  @:from public static inline function fromConst<T>(val:T):Into<T> return Const(val);
+}
+typedef Series = {name:String, values:Array<Float>, ?color:String};
+typedef Props = {series:Into<Array<Series>>};
+class Main {
+  static function wants(s:Into<Array<Series>>):Int return 0;
+  static function props(p:Props):Int return 0;
+  static function main() {
+    wants(SERIES);
+    props({series: SERIES});
+  }
+}"
+                .replace("SERIES", series)
+            };
+            let accepted = type_errors_of(&root, &source("[{name: \"a\", values: [1, 2]}]"));
+            let rejected = type_errors_of(
+                &root,
+                &source("[{name: \"a\", values: \"x\", color: \"c\"}]"),
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(accepted.is_empty(), "{accepted:?}");
+            assert!(!rejected.is_empty(), "a wrong element type was accepted");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_type_named_through_its_module_is_the_type_a_parameter_names() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root =
+                std::env::temp_dir().join(format!("rayzor-module-subtype-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            std::fs::write(
+                root.join("p/Brush.hx"),
+                "package p;
+import p.Bitmap;
+enum abstract Fit(Int) from Int to Int { var Cover = 0; var Tile = 1; }
+class Brush {
+  public static function bitmap(b:Bitmap, fit:Fit = Cover):Int return b.slot(fit);
+}",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("p/Bitmap.hx"),
+                "package p;
+class Bitmap {
+  public function new() {}
+  public function slot(fit:Brush.Fit):Int return 0;
+}",
+            )
+            .unwrap();
+            let errors = type_errors_of(
+                &root,
+                "import p.Brush;
+import p.Bitmap;
+class Main {
+  static function main() {
+    new Bitmap().slot(p.Brush.Fit.Tile);
+  }
+}",
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
     fn a_generic_build_takes_its_own_allowance_once_the_ambient_deadline_has_passed() {
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             use crate::macro_system::budget;
@@ -2503,6 +2579,51 @@ class M {
             let passes = runs.matches('b').count();
             assert_eq!(passes, 2, "the file was lowered {passes} times: {runs}");
             std::fs::remove_dir_all(&root).unwrap();
+        });
+        test.expect("test thread").join().expect("test body");
+    }
+
+    #[test]
+    fn a_class_a_macro_expansion_names_is_loaded_for_the_file() {
+        let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let root =
+                std::env::temp_dir().join(format!("rayzor-expansion-name-{}", std::process::id()));
+            std::fs::create_dir_all(root.join("p")).unwrap();
+            // The expansion names `Helper`; nothing in the file's own source does.
+            std::fs::write(
+                root.join("p/M.hx"),
+                r#"
+                package p;
+                import haxe.macro.Context;
+                import haxe.macro.Expr;
+                class M {
+                    public static macro function call():Expr {
+                        return Context.parse("Helper.run()", Context.currentPos());
+                    }
+                }
+                "#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("Helper.hx"),
+                "class Helper { public static function run():Int return 1; }",
+            )
+            .unwrap();
+            let mut unit = CompilationUnit::new(CompilationConfig {
+                typecheck_only: true,
+                lazy_import_builds: true,
+                ..Default::default()
+            });
+            unit.load_stdlib().expect("stdlib");
+            unit.add_source_path(root.clone());
+            unit.add_file(
+                "import p.M; class Main { static function main() { var a = M.call(); } }",
+                root.join("Main.hx").to_str().unwrap(),
+            )
+            .expect("source");
+            let lowered = unit.lower_to_tast();
+            std::fs::remove_dir_all(&root).unwrap();
+            lowered.expect("the program compiles");
         });
         test.expect("test thread").join().expect("test body");
     }

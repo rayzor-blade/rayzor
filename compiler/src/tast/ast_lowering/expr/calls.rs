@@ -2330,6 +2330,20 @@ impl<'a> AstLowering<'a> {
         ) {
             return self.retype_literal_to(arg, formal_ty);
         }
+        // A literal is typed as the conversion's parameter, as Haxe types it,
+        // before the conversion is built from it.
+        let arg = match self.from_literal_target(formal_ty) {
+            Some(parameter)
+                if matches!(
+                    arg.kind,
+                    TypedExpressionKind::ArrayLiteral { .. }
+                        | TypedExpressionKind::ObjectLiteral { .. }
+                ) =>
+            {
+                self.retype_literal_to(arg, parameter)
+            }
+            _ => arg,
+        };
         let mut arg = self.upcast_to_abstract_interface(arg, formal_ty);
         if let Some(abstract_type) = self.enum_abstract_value_type(&arg) {
             arg.expr_type = abstract_type;

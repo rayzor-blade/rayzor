@@ -1972,13 +1972,15 @@ impl CompilationUnit {
             let mut modules = Vec::new();
             let mut named = Vec::new();
             for error in &errors {
-                if !(error.message.contains("Unresolved type")
+                let name = if error.message.contains("Unresolved type")
                     || error.message.contains("UnresolvedType")
-                    || error.message.contains("Cannot find type"))
+                    || error.message.contains("Cannot find type")
                 {
-                    continue;
-                }
-                let Some(name) = self.extract_type_name_from_error(&error.message) else {
+                    self.extract_type_name_from_error(&error.message)
+                } else {
+                    self.module_named_by_unresolved_name(&error.message)
+                };
+                let Some(name) = name else {
                     continue;
                 };
                 named.push(name.clone());

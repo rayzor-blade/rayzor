@@ -119,6 +119,20 @@ impl CompilationUnit {
             .forwards_instance(name, member)
     }
 
+    /// The class a "Cannot find name 'X'" error asks for, when X is the name of
+    /// a source file on the class path: a macro's expansion can name a class
+    /// that nothing in the file's own source does.
+    pub(crate) fn module_named_by_unresolved_name(&self, message: &str) -> Option<String> {
+        let start = message.find("Cannot find name '")? + "Cannot find name '".len();
+        let name = &message[start..start + message[start..].find('\'')?];
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        self.namespace_resolver
+            .resolve_qualified_path_to_file_force(name)?;
+        Some(name.to_string())
+    }
+
     /// Extract the type name from an unresolved type error message
     pub(crate) fn extract_type_name_from_error(&self, message: &str) -> Option<String> {
         // Try to extract type name from error message formats:
