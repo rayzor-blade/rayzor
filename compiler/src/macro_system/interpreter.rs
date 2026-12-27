@@ -11513,6 +11513,61 @@ class Probe {
         assert!(run(1, "throws", 200).is_err());
     }
 
+    /// A pass abandoned for running late unwinds out of the thread that commits
+    /// a parallel loop; the workers have to stop for that thread to leave.
+    #[test]
+    fn a_pass_abandoned_inside_a_parallel_loop_does_not_wait_for_its_workers() {
+        let file = parser::rd::rd_parse(
+            r#"class Late {
+                static function weigh(n:Int):Int {
+                    var total = 0;
+                    for (i in 0...(n % 7) + 3) total += i * n;
+                    return total;
+                }
+                public static macro function pushes(items:Array<Int>) {
+                    var out = [];
+                    for (i in items) out.push(weigh(i));
+                    return out.join(",");
+                }
+            }"#,
+            "Late.hx",
+            false,
+            false,
+        )
+        .unwrap();
+        let mut classes = ClassRegistry::new();
+        classes.register_file(&file);
+        let classes = Arc::new(classes);
+        let mut registry = MacroRegistry::new();
+        registry.scan_and_register(&file, &file.filename).unwrap();
+        let def = registry.get_macro("Late.pushes").unwrap().clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut interp = MacroInterpreter::with_class_registry(
+                registry,
+                Default::default(),
+                Arc::clone(&classes),
+            );
+            interp.parallel = crate::macro_system::parallel::Policy {
+                threads: 4,
+                minimum: 1,
+                worth: std::time::Duration::ZERO,
+            };
+            let _late = crate::macro_system::budget::abandon_after(std::time::Duration::ZERO);
+            let items = MacroValue::array((0..5000).map(MacroValue::Int).collect());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                interp.call_macro_def(&def, vec![items], SourceLocation::unknown())
+            }));
+            let _ = sender.send(
+                matches!(&outcome, Err(payload) if payload.is::<crate::macro_system::budget::Abandoned>()),
+            );
+        });
+        let abandoned = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the abandoned pass left its loop");
+        assert!(abandoned || compiled_on_first_call());
+    }
+
     /// Loop bodies put together at random from statements that read and write
     /// the outer arrays, maps and variables, push, throw, break, continue and
     /// trace, run at one thread and at several. The results, the traces and the

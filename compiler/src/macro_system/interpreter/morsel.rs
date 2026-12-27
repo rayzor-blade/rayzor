@@ -56,6 +56,14 @@ struct Loop {
     signal: (Mutex<()>, Condvar),
 }
 
+struct Finishing<'a>(&'a Loop);
+
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 impl Loop {
     fn new(first: usize, total: usize, window: usize) -> Self {
         Self {
@@ -87,6 +95,11 @@ impl Loop {
     fn finish(&self) {
         self.stop.store(true, Ordering::Release);
         self.signal.1.notify_all();
+    }
+
+    /// Stops the workers when dropped, on an unwind out of the committer too.
+    fn finishing(&self) -> Finishing<'_> {
+        Finishing(self)
     }
 
     /// Waits until a worker may start `index`: the commit point is close
@@ -281,6 +294,8 @@ impl MacroInterpreter {
         let mut invalid = 0usize;
         let mut tally = [0usize; 3];
         std::thread::scope(|scope| {
+            // The scope waits for the workers, which wait for the loop to end.
+            let _finishing = region.finishing();
             for _ in 0..policy.threads {
                 let _ = std::thread::Builder::new()
                     .stack_size(WORKER_STACK)
@@ -379,7 +394,6 @@ impl MacroInterpreter {
                     break Ok(Some(index));
                 }
             };
-            region.finish();
         });
         super::super::parallel::record(total - PROBE, valid);
         if super::super::parallel::tracing() {
