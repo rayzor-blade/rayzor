@@ -588,10 +588,12 @@ impl CompilationUnit {
                         .keys()
                         .filter_map(|key| Some((key.clone(), before.get(key)?.clone())))
                         .collect();
-                    self.macro_hooks_by_file
-                        .insert(file_key.clone(), expansion.hooks.clone());
                     self.macro_state_by_file.insert(file_key, (undo, redo));
                 }
+            }
+            // The state the macros left is all that was wanted of this module.
+            if self.expand_only {
+                return Err(Vec::new());
             }
             deferred_macro_calls = expansion.deferred.clone();
             defined_types = expansion.defined_types.clone();
@@ -822,6 +824,9 @@ impl CompilationUnit {
             ast_file_owned = expansion.file;
             &ast_file_owned
         } else {
+            if self.expand_only {
+                return Err(Vec::new());
+            }
             if self.config.profile_typecheck && self.config.pipeline_config.enable_macro_expansion {
                 self.typecheck_timings.macro_skipped_files += 1;
             }
@@ -1898,38 +1903,7 @@ impl CompilationUnit {
             .collect()
     }
 
-    /// Types the open file. When a macro of its own fails and an import was
-    /// read without a body that calls a macro, those imports are read whole
-    /// and the file is typed again: the body may register what the macro asks
-    /// for, as it does when Haxe types the import first.
     pub(crate) fn compile_user_ast_collecting_errors(
-        &mut self,
-        ast_file: &parser::HaxeFile,
-        all_typed_files: &mut Vec<TypedFile>,
-        all_errors: &mut Vec<CompilationError>,
-    ) {
-        let (typed, errors) = (all_typed_files.len(), all_errors.len());
-        self.compile_user_ast_attempt(ast_file, all_typed_files, all_errors);
-        while self.macro_failed_in(&ast_file.filename) && self.complete_imports_that_call_macros() {
-            all_typed_files.truncate(typed);
-            all_errors.truncate(errors);
-            let identity = source_file_identity(&ast_file.filename);
-            let file_id = self.file_id_by_filename.get(&ast_file.filename).copied();
-            self.deferred_errors.retain(|error| {
-                !(matches!(error.category, ErrorCategory::MacroExpansionError)
-                    && Some(error.location.file_id) == file_id)
-            });
-            self.forget_expansion_of(&ast_file.filename);
-            self.compiled_files.remove(&identity);
-            let retried = self.failed_attempts.insert(ast_file.filename.clone());
-            self.compile_user_ast_attempt(ast_file, all_typed_files, all_errors);
-            if retried {
-                self.failed_attempts.remove(&ast_file.filename);
-            }
-        }
-    }
-
-    fn compile_user_ast_attempt(
         &mut self,
         ast_file: &parser::HaxeFile,
         all_typed_files: &mut Vec<TypedFile>,
@@ -1971,6 +1945,7 @@ impl CompilationUnit {
                 });
                 return;
             }
+            self.expand_dependency_macros();
             self.load_named_by_macros(&mut named_by_macros);
             let result = self.compile_pre_parsed_file(ast_file);
             let missing = std::mem::take(&mut self.missing_modules);

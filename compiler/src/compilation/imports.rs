@@ -1471,7 +1471,7 @@ impl CompilationUnit {
         }
     }
 
-    pub(super) fn build_unbuilt_imports(&mut self, files: &[PathBuf]) {
+    fn build_unbuilt_imports(&mut self, files: &[PathBuf]) {
         for identity in files {
             self.demanded_builds.insert(identity.clone());
             self.lazy_builds.remove(identity);

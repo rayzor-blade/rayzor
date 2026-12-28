@@ -1,31 +1,69 @@
-//! Imports the editor read without their bodies, read whole once a macro of
-//! the open file may have needed what those bodies register.
+//! The macros that the bodies of imports call, run ahead of the open file.
+//! The editor reads imports without their bodies, so what those macros
+//! register would otherwise be missing when a macro of the open file asks.
 
 use super::macro_names::{each_body, each_expr, path_of};
 use super::*;
 use std::collections::VecDeque;
 
 impl CompilationUnit {
-    /// Whether a macro of `file`'s own failed to expand.
-    pub(crate) fn macro_failed_in(&self, filename: &str) -> bool {
-        self.file_macro_diagnostics
-            .get(&source_file_identity(filename))
-            .is_some_and(|found| {
-                found.iter().any(|found| {
-                    matches!(found.severity, crate::macro_system::MacroSeverity::Error)
-                })
-            })
+    /// The `(class, method)` pairs of the macro functions that `module`
+    /// declares, read once.
+    fn declared_macros<'a>(
+        &self,
+        module: &str,
+        cache: &'a mut BTreeMap<String, Vec<(String, String)>>,
+    ) -> &'a [(String, String)] {
+        cache.entry(module.to_string()).or_insert_with(|| {
+            let Some(path) = self
+                .namespace_resolver
+                .resolve_qualified_path_to_file_force(module)
+            else {
+                return Vec::new();
+            };
+            let Ok(source) = self.read_source(&path) else {
+                return Vec::new();
+            };
+            if !source.contains("macro") {
+                return Vec::new();
+            }
+            let name = path.to_string_lossy();
+            let Ok(declared) = parser::haxe_parser::parse_haxe_file_with_config(
+                &name,
+                &source,
+                true,
+                true,
+                &self.preprocessor_config_for(&name),
+            ) else {
+                return Vec::new();
+            };
+            let mut found = Vec::new();
+            for declaration in &declared.declarations {
+                let parser::TypeDeclaration::Class(class) = declaration else {
+                    continue;
+                };
+                for field in &class.fields {
+                    if let parser::ClassFieldKind::Function(function) = &field.kind
+                        && field.modifiers.contains(&parser::Modifier::Macro)
+                    {
+                        found.push((class.name.clone(), function.name.clone()));
+                    }
+                }
+            }
+            found
+        })
     }
 
-    /// Whether the macro function `class.method`, named by a call in `file`,
-    /// is declared in a module `file` can reach by that name.
-    fn declares_macro(&self, file: &parser::HaxeFile, path: &[&str]) -> bool {
-        let Some((method, owner)) = path.split_last() else {
-            return false;
-        };
-        let Some(class) = owner.last() else {
-            return false;
-        };
+    /// The module that declares the macro function `class.method`, named by a
+    /// call in `file`, among those `file` can reach by that name.
+    fn macro_owner(
+        &self,
+        file: &parser::HaxeFile,
+        path: &[&str],
+        cache: &mut BTreeMap<String, Vec<(String, String)>>,
+    ) -> Option<String> {
+        let (method, owner) = path.split_last()?;
+        let class = owner.last()?;
         let mut modules = vec![owner.join(".")];
         if owner.len() == 1 {
             let package = file
@@ -49,45 +87,20 @@ impl CompilationUnit {
                 }
             }
         }
-        modules.iter().any(|module| {
-            let Some(path) = self
-                .namespace_resolver
-                .resolve_qualified_path_to_file_force(module)
-            else {
-                return false;
-            };
-            let Ok(source) = self.read_source(&path) else {
-                return false;
-            };
-            if !source.contains("macro") {
-                return false;
-            }
-            let name = path.to_string_lossy();
-            let Ok(declared) = parser::haxe_parser::parse_haxe_file_with_config(
-                &name,
-                &source,
-                true,
-                true,
-                &self.preprocessor_config_for(&name),
-            ) else {
-                return false;
-            };
-            declared.declarations.iter().any(|declaration| {
-                let parser::TypeDeclaration::Class(declared) = declaration else {
-                    return false;
-                };
-                declared.name == *class
-                    && declared.fields.iter().any(|field| {
-                        field.modifiers.contains(&parser::Modifier::Macro)
-                            && matches!(&field.kind, parser::ClassFieldKind::Function(function)
-                                if function.name == *method)
-                    })
-            })
+        modules.into_iter().find(|module| {
+            self.declared_macros(module, cache)
+                .iter()
+                .any(|(declared, name)| declared == class && name == method)
         })
     }
 
-    /// Whether a function body or an initializer of `file` calls a macro.
-    fn calls_a_macro(&self, file: &parser::HaxeFile) -> bool {
+    /// The modules that declare the macros which a function body or an
+    /// initializer of `file` calls.
+    fn macro_owners(
+        &self,
+        file: &parser::HaxeFile,
+        cache: &mut BTreeMap<String, Vec<(String, String)>>,
+    ) -> BTreeSet<String> {
         let mut calls = BTreeSet::new();
         each_body(file, &mut |body| {
             each_expr(body, false, &mut |expr, quoted| {
@@ -100,10 +113,13 @@ impl CompilationUnit {
                 }
             })
         });
-        calls.iter().any(|call| {
-            let call: Vec<&str> = call.iter().map(String::as_str).collect();
-            self.declares_macro(file, &call)
-        })
+        calls
+            .iter()
+            .filter_map(|call| {
+                let call: Vec<&str> = call.iter().map(String::as_str).collect();
+                self.macro_owner(file, &call, cache)
+            })
+            .collect()
     }
 
     /// The module a name stands for, when it is one of the project's: not the
@@ -121,24 +137,29 @@ impl CompilationUnit {
         .then_some(identity)
     }
 
-    /// Reads whole the modules that call a macro and that the editor left
-    /// out: imports it read without their bodies, and the modules those
-    /// bodies name that nothing loaded. Whether there were any.
-    pub(crate) fn complete_imports_that_call_macros(&mut self) -> bool {
+    /// Runs the macros that the bodies of imports call: the imports the editor
+    /// read without bodies, and the modules those bodies name that nothing
+    /// loaded. A module is expanded and no further, so the types stay as the
+    /// editor read them and only what its macros register is added.
+    pub(crate) fn expand_dependency_macros(&mut self) {
         if self.scanned_declarations == self.declaration_imports {
-            return false;
+            return;
         }
-        let mut queue: VecDeque<(PathBuf, Option<String>)> = self
+        let mut queue: VecDeque<PathBuf> = self
             .declaration_imports
             .iter()
-            .map(|identity| (identity.clone(), None))
+            .filter(|identity| !self.scanned_modules.contains(*identity))
+            .cloned()
             .collect();
-        let mut seen: BTreeSet<PathBuf> = self.declaration_imports.clone();
-        // Imports to read again, and modules to load whole.
-        let mut reread = Vec::new();
-        let mut fetch: Vec<(PathBuf, String)> = Vec::new();
-        let mut named = BTreeSet::new();
-        while let Some((identity, unloaded)) = queue.pop_front() {
+        let mut calling = Vec::new();
+        let mut owners = BTreeSet::new();
+        let mut declared = BTreeMap::new();
+        let mut named: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
+        let scope = crate::macro_system::profile::enter("driver: scan for body macros");
+        while let Some(identity) = queue.pop_front() {
+            if !self.scanned_modules.insert(identity.clone()) {
+                continue;
+            }
             let filename = identity.to_string_lossy().to_string();
             let Ok(source) = self.read_source(&identity) else {
                 continue;
@@ -152,92 +173,51 @@ impl CompilationUnit {
             ) else {
                 continue;
             };
-            let calls = self.calls_a_macro(&file);
-            if calls {
-                match unloaded {
-                    Some(name) => fetch.push((identity.clone(), name)),
-                    None => reread.push(identity.clone()),
-                }
-            }
             for name in Self::extract_all_dependencies(&file) {
                 let name = name
                     .strip_prefix("new:")
                     .or_else(|| name.strip_prefix("ext:"))
                     .map(str::to_string)
                     .unwrap_or(name);
-                let Some(module) = self.project_module(&name) else {
-                    continue;
-                };
-                // What is loaded whole has loaded what its bodies name.
-                let loaded = self.compiled_files.contains_key(&module)
-                    || self.namespace_resolver.is_file_loaded(&module);
-                if !loaded {
-                    // A module that calls a macro needs what its bodies name loaded first.
-                    if calls {
-                        named.insert(name.clone());
-                    }
-                    if seen.insert(module.clone()) {
-                        queue.push_back((module, Some(name)));
-                    }
+                // The unloaded project module a name stands for, if it is one.
+                let unloaded = named
+                    .entry(name.clone())
+                    .or_insert_with(|| {
+                        let module = self.project_module(&name)?;
+                        // What is loaded whole has loaded what its bodies name.
+                        let loaded = self.compiled_files.contains_key(&module)
+                            || self.namespace_resolver.is_file_loaded(&module);
+                        (!loaded).then_some(module)
+                    })
+                    .clone();
+                if let Some(module) = unloaded {
+                    queue.push_back(module);
                 }
             }
-        }
-        if reread.is_empty() && fetch.is_empty() {
-            self.scanned_declarations = self.declaration_imports.clone();
-            return false;
-        }
-        for identity in reread
-            .iter()
-            .chain(fetch.iter().map(|(identity, _)| identity))
-        {
-            self.declaration_imports.remove(identity);
-            self.completed_imports.insert(identity.clone());
-        }
-        named.extend(fetch.into_iter().map(|(_, name)| name));
-        let fetched: Vec<String> = named.into_iter().collect();
-        if !fetched.is_empty()
-            && let Err(error) = self.load_imports_efficiently(&fetched)
-        {
-            debug!("Loading the modules that call macros failed: {error}");
-        }
-        self.build_unbuilt_imports(&reread);
-        true
-    }
-
-    /// Puts back what the first expansion of `filename` left in the macros'
-    /// state, so that expanding it again is the first time.
-    pub(crate) fn forget_expansion_of(&mut self, filename: &str) {
-        let key = std::fs::canonicalize(filename)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| filename.to_string());
-        if let Some((undo, redo)) = self.macro_state_by_file.remove(&key)
-            && let Ok(mut statics) = self.macro_statics.lock()
-        {
-            for name in redo.keys() {
-                match undo.get(name) {
-                    Some(value) => {
-                        statics.insert(name.clone(), value.clone());
-                    }
-                    // A container the expansion created is shared: the macros of
-                    // other modules have filled it since.
-                    None if statics.get(name).is_some_and(|value| {
-                        matches!(
-                            value,
-                            crate::macro_system::MacroValue::Array(_)
-                                | crate::macro_system::MacroValue::Map(_)
-                                | crate::macro_system::MacroValue::Object(_)
-                        )
-                    }) => {}
-                    None => {
-                        statics.remove(name);
-                    }
-                }
+            let called = self.macro_owners(&file, &mut declared);
+            if !called.is_empty() {
+                owners.extend(called);
+                calling.push((filename, source, file));
             }
         }
-        for hook in self.macro_hooks_by_file.remove(&key).unwrap_or_default() {
-            if let Some(at) = self.macro_hooks.iter().position(|held| *held == hook) {
-                self.macro_hooks.remove(at);
-            }
+        drop(scope);
+        self.scanned_declarations = self.declaration_imports.clone();
+        if calling.is_empty() {
+            return;
         }
+        // The macros run only if what declares them is loaded.
+        let owners: Vec<String> = owners.into_iter().collect();
+        let scope = crate::macro_system::profile::enter("driver: load modules that declare macros");
+        if let Err(error) = self.load_imports_efficiently(&owners) {
+            debug!("Loading the modules that declare macros failed: {error}");
+        }
+        drop(scope);
+        let scope = crate::macro_system::profile::enter("driver: expand body macros");
+        self.expand_only = true;
+        for (filename, source, file) in &calling {
+            let _ = self.compile_ast_with_shared_state(filename, source, file, false, true, false);
+        }
+        self.expand_only = false;
+        drop(scope);
     }
 }

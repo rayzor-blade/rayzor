@@ -370,9 +370,6 @@ pub struct CompilationUnit {
             std::collections::BTreeMap<String, crate::macro_system::MacroValue>,
         ),
     >,
-    /// The hooks each file's first expansion registered.
-    macro_hooks_by_file:
-        std::collections::BTreeMap<String, Vec<(String, crate::macro_system::MacroValue)>>,
 
     /// Shared string interner
     pub string_interner: StringInterner,
@@ -421,10 +418,12 @@ pub struct CompilationUnit {
     settled_editor_imports: BTreeSet<PathBuf>,
     /// Imports lowered from their declarations alone, which bodies are missing from.
     declaration_imports: BTreeSet<PathBuf>,
-    /// Imports that were lowered from their declarations alone and are read whole now.
-    completed_imports: BTreeSet<PathBuf>,
-    /// The imports read without bodies when the last scan for macro calls found none to read whole.
+    /// The modules read so far for the macros their bodies call.
+    scanned_modules: BTreeSet<PathBuf>,
+    /// The imports read without bodies that `scanned_modules` was last made from.
     scanned_declarations: BTreeSet<PathBuf>,
+    /// Set while a module is expanded for what its macros register, and no further.
+    expand_only: bool,
     /// Imports whose deferred build macros were left unrun, with the classes
     /// those would build.
     lazy_builds: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -814,7 +813,6 @@ impl CompilationUnit {
             macro_modules: Default::default(),
             macro_views: Default::default(),
             macro_state_by_file: std::collections::BTreeMap::new(),
-            macro_hooks_by_file: std::collections::BTreeMap::new(),
             string_interner,
             symbol_table: SymbolTable::new(),
             type_table: Rc::new(RefCell::new(TypeTable::new())),
@@ -834,8 +832,9 @@ impl CompilationUnit {
             editor_entry: None,
             settled_editor_imports: BTreeSet::new(),
             declaration_imports: BTreeSet::new(),
-            completed_imports: BTreeSet::new(),
+            scanned_modules: BTreeSet::new(),
             scanned_declarations: BTreeSet::new(),
+            expand_only: false,
             lazy_builds: BTreeMap::new(),
             demanded_builds: BTreeSet::new(),
             missing_modules: Vec::new(),
@@ -2129,7 +2128,7 @@ class Main {
     }
 
     #[test]
-    fn a_macro_a_function_body_calls_runs_when_a_macro_of_the_open_file_needs_it() {
+    fn a_macro_a_function_body_calls_runs_ahead_of_the_macros_of_the_open_file() {
         let test = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             let root =
                 std::env::temp_dir().join(format!("rayzor-body-macros-{}", std::process::id()));
