@@ -42,6 +42,7 @@ fn main() {
     generate_stdlib_manifest();
     generate_stdlib_defines();
     stage_stdlib_snapshot();
+    stage_stdlib_sources();
 
     // Emit a cache ABI build id. BLADE cache entries are tagged with this
     // value, so MIR cached by one compiler binary is only reused by another
@@ -132,6 +133,61 @@ fn stage_stdlib_snapshot() {
         );
     }
     std::fs::write(&dest, bytes).expect("failed to stage the snapshot");
+}
+
+/// The standard library's source files, staged so the crate embeds them: the
+/// lowered library the binary carries is checked against these sources and is
+/// read through paths into them, so a binary installed on its own needs them.
+/// The format is read by `compilation::embedded_stdlib`:
+/// `RZSS | u32 count | [u32 path_len | path | u32 data_len | data]*`.
+fn stage_stdlib_sources() {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let root =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"))
+            .join("haxe-std");
+    let mut files = Vec::new();
+    collect_sources(&root, &root, &mut files);
+    files.sort();
+    let mut bytes = b"RZSS".to_vec();
+    bytes.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (path, data) in &files {
+        bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(path.as_bytes());
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(data);
+    }
+    std::fs::write(out_dir.join("stdlib_sources.bin"), bytes)
+        .expect("failed to stage the standard library sources");
+}
+
+/// Every regular file under `dir`, as `(path relative to root, bytes)`. Hidden
+/// entries and links are left out.
+fn collect_sources(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_sources(root, &path, out);
+        } else if kind.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .expect("a file under the root")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let data = std::fs::read(&path).expect("a standard library source is readable");
+            out.push((relative, data));
+        }
+    }
 }
 
 /// Where the archive lives, resolved from the manifest directory because a

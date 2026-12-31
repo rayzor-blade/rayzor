@@ -738,6 +738,7 @@ mod config;
 mod crossmodule;
 mod driver;
 mod editor_preview;
+mod embedded_stdlib;
 mod errors;
 mod externs;
 mod imports;

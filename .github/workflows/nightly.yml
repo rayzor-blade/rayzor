@@ -194,6 +194,13 @@ jobs:
           [ -n "${TARGET:-}" ] && FEATURES="$FEATURES --target $TARGET"
           cargo build -p rayzor --release $FEATURES
 
+      # The binary a user downloads has no haxe-std beside it. It must still
+      # run a program that builds a Map, from the sources it carries.
+      - name: Check the binary runs on its own
+        if: matrix.target == '' && runner.os != 'Windows'
+        shell: bash
+        run: ci/stock-install/check.sh target/release/rayzor
+
       # LLVM pulls zlib, zstd and libxml2 in through IMPORT libraries, so those
       # DLLs have to sit beside the exe: Windows searches the executable's own
       # directory first, and without them the process cannot start at all --

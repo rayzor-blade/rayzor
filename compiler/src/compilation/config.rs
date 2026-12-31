@@ -131,6 +131,15 @@ impl CompilationConfig {
         }
 
         if paths.is_empty() {
+            // A binary installed on its own carries the library's sources.
+            if let Some(embedded) = super::embedded_stdlib::extract() {
+                info!(
+                    "Using the standard library carried in the binary: {}",
+                    embedded.display()
+                );
+                paths.push(embedded);
+                return paths;
+            }
             warn!("No rayzor stdlib found. Set RAYZOR_STD_PATH environment variable.");
             // Fallback for development
             paths.push(PathBuf::from("compiler/haxe-std"));
