@@ -1134,14 +1134,24 @@ impl CompilationUnit {
                     // `new LlamaModel()`) lands before its caller — otherwise the
                     // caller can't resolve the callee's constructor and leaves the
                     // object unconstructed.
-                    // A stuck file nothing else stuck depends on is not part of
-                    // the cycle: emitting it early frees nothing and lowers it
-                    // before its own dependencies (a `using StringTools` module
-                    // typed before StringTools loses every extension call).
+                    // Only a file that depends on itself through stuck files is
+                    // part of a cycle. Any other stuck file waits for one, and
+                    // emitting it early lowers it before its own dependencies (a
+                    // `using StringTools` module typed before StringTools loses
+                    // every extension call).
                     let in_cycle = |name: &String| {
-                        graph
-                            .get(name)
-                            .is_some_and(|ds| ds.iter().any(|d| stuck.contains_key(d)))
+                        let mut seen: BTreeSet<&String> = BTreeSet::new();
+                        let mut open: Vec<&String> =
+                            stuck.get(name).into_iter().flatten().collect();
+                        while let Some(dep) = open.pop() {
+                            if dep == name {
+                                return true;
+                            }
+                            if seen.insert(dep) {
+                                open.extend(stuck.get(dep).into_iter().flatten());
+                            }
+                        }
+                        false
                     };
                     let any_in_cycle = stuck.keys().any(in_cycle);
                     let victim = stuck

@@ -1,0 +1,6 @@
+[project]
+name = "import-order-outside-cycle"
+entry = "Main.hx"
+
+[build]
+class-paths = ["."]
