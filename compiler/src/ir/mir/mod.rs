@@ -636,8 +636,9 @@ pub struct HirToMirContext<'a> {
     /// Classes that derive Drop — user-defined destructor called before Free
     derive_drop_classes: BTreeSet<SymbolId>,
 
-    /// Maps IrId (allocation register) → class SymbolId for Drop dispatch
-    ir_to_drop_class: BTreeMap<IrId, SymbolId>,
+    /// Maps (function, allocation register) → class SymbolId for Drop dispatch.
+    /// Register ids restart in every function, so the function is part of the key.
+    ir_to_drop_class: BTreeMap<(IrFunctionId, IrId), SymbolId>,
 
     /// @:manualDrop classes — compiler does NOT auto-free
     manual_drop_classes: BTreeSet<SymbolId>,

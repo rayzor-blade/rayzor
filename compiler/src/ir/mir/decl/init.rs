@@ -505,7 +505,9 @@ impl<'a> HirToMirContext<'a> {
                 for &class_sym in &self.derive_drop_classes {
                     if let Some(symbol_info) = self.symbol_table.get_symbol(class_sym) {
                         if self.string_interner.get(symbol_info.name) == Some(class_name.as_str()) {
-                            self.ir_to_drop_class.insert(ir_id, class_sym);
+                            if let Some(function) = self.builder.current_function {
+                                self.ir_to_drop_class.insert((function, ir_id), class_sym);
+                            }
                             break;
                         }
                     }

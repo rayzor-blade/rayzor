@@ -270,7 +270,10 @@ impl<'a> HirToMirContext<'a> {
         if self.derive_drop_classes.is_empty() {
             return None;
         }
-        if let Some(&class_sym) = self.ir_to_drop_class.get(&ir_id) {
+        if let Some(&class_sym) = self
+            .ir_to_drop_class
+            .get(&(self.builder.current_function?, ir_id))
+        {
             return Some(class_sym);
         }
         let class_name = self.class_hint(ir_id)?;
