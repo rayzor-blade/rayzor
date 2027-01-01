@@ -63,12 +63,27 @@ impl<'a> AstLowering<'a> {
             .is_some()
     }
 
+    /// Whether an abstract forwards `iterator` to the class instance it holds.
+    /// Arrays and maps keep their builtin loops.
+    fn forwards_class_iterator(&mut self, iterable_ty: TypeId, iterator: InternedString) -> bool {
+        self.forwarded_method_receiver(iterable_ty, iterator)
+            .is_some_and(|storage| {
+                let table = self.context.type_table.borrow();
+                let storage = Self::resolve_alias_chain(&table, storage);
+                matches!(
+                    table.get(storage).map(|t| &t.kind),
+                    Some(TypeKind::Class { .. } | TypeKind::GenericInstance { .. })
+                )
+            })
+    }
+
     /// An explicit iterator on an abstract, or a compatible `using` extension.
     fn iterable_iterator_call(&mut self, iterable_ty: TypeId, iter: &Expr) -> Option<Expr> {
         let iterator = self.context.string_interner.intern("iterator");
         let abstract_iterator = self
             .iterable_abstract(iterable_ty)
-            .is_some_and(|symbol| self.abstract_has_method(symbol, "iterator"));
+            .is_some_and(|symbol| self.abstract_has_method(symbol, "iterator"))
+            || self.forwards_class_iterator(iterable_ty, iterator);
         if !abstract_iterator {
             let has_method = |name: &str| {
                 let name = self.context.string_interner.intern(name);
