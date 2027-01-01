@@ -1,0 +1,6 @@
+[project]
+name = "struct-init-imported-fields"
+entry = "Main.hx"
+
+[build]
+class-paths = ["."]

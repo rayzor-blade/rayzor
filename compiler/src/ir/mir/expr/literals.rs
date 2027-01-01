@@ -948,29 +948,58 @@ impl<'a> HirToMirContext<'a> {
             }
             current = parent;
         }
+        // The ancestors of a class another module declares are known by name.
+        let mut named: Vec<String> = self
+            .class_owner_name(current)
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        while let Some(parent) = named.last().and_then(|owner| {
+            self.static_sig_index
+                .as_ref()?
+                .borrow_mut()
+                .parent_of(owner)
+        }) {
+            if named.contains(&parent) {
+                break;
+            }
+            fields.extend(self.imported_slots(&parent));
+            named.push(parent);
+        }
         Some(fields)
     }
 
     /// A class's own instance slots: from its declaration when this module
-    /// lowers it, else from the field layout imported under its name.
+    /// lowers it, else from the field layout imported under its name. That
+    /// layout holds each field's class, so the type is its symbol's.
     fn class_slots(&self, class_symbol: SymbolId) -> Option<Vec<(SymbolId, TypeId, u32)>> {
         if let Some(fields) = self.class_instance_fields.get(&class_symbol) {
             return Some(fields.clone());
         }
-        let owner = self
-            .symbol_table
+        let fields = self.imported_slots(self.class_owner_name(class_symbol)?);
+        (!fields.is_empty()).then_some(fields)
+    }
+
+    /// The name a class's fields are imported under.
+    fn class_owner_name(&self, class_symbol: SymbolId) -> Option<&str> {
+        self.symbol_table
             .get_symbol(class_symbol)?
             .qualified_name
-            .and_then(|name| self.string_interner.get(name))?;
-        let fields: Vec<_> = self
-            .field_index_map
+            .and_then(|name| self.string_interner.get(name))
+    }
+
+    /// The instance slots imported under the class name `owner`.
+    fn imported_slots(&self, owner: &str) -> Vec<(SymbolId, TypeId, u32)> {
+        self.field_index_map
             .iter()
             .filter(|(field, _)| {
                 self.field_class_names.get(field).map(String::as_str) == Some(owner)
             })
-            .map(|(field, (ty, index))| (*field, *ty, *index))
-            .collect();
-        (!fields.is_empty()).then_some(fields)
+            .filter_map(|(field, (_, index))| {
+                let ty = self.symbol_table.get_symbol(*field)?.type_id;
+                Some((*field, ty, *index))
+            })
+            .collect()
     }
 
     /// A value stored into a struct-init field: an Int for a Float (or
@@ -1006,6 +1035,54 @@ impl<'a> HirToMirContext<'a> {
             value
         };
         self.coerce_null_int(value, &field_ir_type).unwrap_or(value)
+    }
+
+    /// A literal of a declaration's syntax as an expression to lower.
+    fn declared_literal(
+        &self,
+        literal: Option<parser::ExprKind>,
+        lifetime: crate::tast::LifetimeId,
+        location: SourceLocation,
+    ) -> HirExpr {
+        let (kind, ty) = match literal {
+            Some(parser::ExprKind::Int(v)) => (
+                HirExprKind::Literal(HirLiteral::Int(v)),
+                self.type_table.int_type(),
+            ),
+            Some(parser::ExprKind::Float(v)) => (
+                HirExprKind::Literal(HirLiteral::Float(v)),
+                self.type_table.float_type(),
+            ),
+            Some(parser::ExprKind::Bool(v)) => (
+                HirExprKind::Literal(HirLiteral::Bool(v)),
+                self.type_table.bool_type(),
+            ),
+            Some(parser::ExprKind::String(v)) => (
+                HirExprKind::Literal(HirLiteral::String(self.string_interner.intern(&v))),
+                self.type_table.string_type(),
+            ),
+            _ => (HirExprKind::Null, self.type_table.dynamic_type()),
+        };
+        HirExpr::new(kind, ty, lifetime, location)
+    }
+
+    /// The literal initializer of a field this module does not lower, from the
+    /// declaration of the class that owns it.
+    fn imported_field_literal(&self, field: SymbolId) -> Option<HirExpr> {
+        let owner = self.field_class_names.get(&field)?;
+        let name = self
+            .string_interner
+            .get(self.symbol_table.get_symbol(field)?.name)?;
+        let literal = self
+            .static_sig_index
+            .as_ref()?
+            .borrow_mut()
+            .field_literal(owner, name)?;
+        Some(self.declared_literal(
+            Some(literal),
+            crate::tast::LifetimeId::from_raw(0),
+            SourceLocation::unknown(),
+        ))
     }
 
     /// `new C(..)` for a struct-init literal of a class another module
@@ -1050,26 +1127,8 @@ impl<'a> HirToMirContext<'a> {
                 args.push(arg);
                 continue;
             }
-            let (kind, ty) = match defaults.get(index).cloned().flatten() {
-                Some(parser::ExprKind::Int(v)) => (
-                    HirExprKind::Literal(HirLiteral::Int(v)),
-                    self.type_table.int_type(),
-                ),
-                Some(parser::ExprKind::Float(v)) => (
-                    HirExprKind::Literal(HirLiteral::Float(v)),
-                    self.type_table.float_type(),
-                ),
-                Some(parser::ExprKind::Bool(v)) => (
-                    HirExprKind::Literal(HirLiteral::Bool(v)),
-                    self.type_table.bool_type(),
-                ),
-                Some(parser::ExprKind::String(v)) => (
-                    HirExprKind::Literal(HirLiteral::String(self.string_interner.intern(&v))),
-                    self.type_table.string_type(),
-                ),
-                _ => (HirExprKind::Null, self.type_table.dynamic_type()),
-            };
-            args.push(HirExpr::new(kind, ty, lifetime, location));
+            let default = defaults.get(index).cloned().flatten();
+            args.push(self.declared_literal(default, lifetime, location));
         }
         Some(HirExpr::new(
             HirExprKind::New {
@@ -1190,7 +1249,8 @@ impl<'a> HirToMirContext<'a> {
                 .as_ref()
                 .and_then(|c| c.fields.iter().find(|f| f.symbol_id == field_symbol))
                 .and_then(|f| f.init.clone())
-                .filter(|init| matches!(init.kind, HirExprKind::Literal(_)));
+                .filter(|init| matches!(init.kind, HirExprKind::Literal(_) | HirExprKind::Null))
+                .or_else(|| self.imported_field_literal(field_symbol));
             let field_ir_type = self.convert_type(field_type);
             let value = match literal_init {
                 Some(init) => {

@@ -96,6 +96,8 @@ struct ClassSigs {
     /// Has an instance field initialiser: without a `new` of its own, the
     /// class still gets one, taking its inherited constructor's parameters.
     instance_inits: bool,
+    /// Each instance field whose initialiser is a literal, null included.
+    field_literals: BTreeMap<String, parser::ExprKind>,
     /// Declared `@:structInit`: a structure literal builds an instance.
     struct_init: bool,
     /// That constructor's parameter names and literal defaults.
@@ -277,6 +279,17 @@ impl StaticSigIndex {
     ) -> Option<(Vec<String>, Vec<Option<parser::ExprKind>>)> {
         self.declared_constructor_arity(class_name)?;
         self.classes.get(class_name)?.ctor_signature.clone()
+    }
+
+    /// The initialiser of an instance field `class_name` declares itself, when
+    /// it is a literal.
+    pub fn field_literal(&mut self, class_name: &str, field: &str) -> Option<parser::ExprKind> {
+        self.ensure_indexed_from_known_files(class_name);
+        self.classes
+            .get(class_name)?
+            .field_literals
+            .get(field)
+            .cloned()
     }
 
     /// The class `class_name` extends, under the name this index records it.
@@ -702,10 +715,14 @@ impl StaticSigIndex {
             .collect()
     }
 
-    /// A parameter's default value when it is a literal, a negation folded in.
+    /// A parameter's default value when it is a literal.
     fn default_literal(p: &parser::FunctionParam) -> Option<parser::ExprKind> {
-        let default = p.default_value.as_deref()?;
-        match &default.kind {
+        Self::literal(p.default_value.as_deref()?)
+    }
+
+    /// An expression that is a literal, a negation folded in.
+    fn literal(expr: &parser::Expr) -> Option<parser::ExprKind> {
+        match &expr.kind {
             kind @ (parser::ExprKind::Int(_)
             | parser::ExprKind::Float(_)
             | parser::ExprKind::Bool(_)
@@ -1164,14 +1181,23 @@ impl StaticSigIndex {
                 if !is_static && fresh && stored {
                     entry.instance_field_count += 1;
                 }
-                let initialised = matches!(
-                    &field.kind,
-                    parser::ClassFieldKind::Var { expr: Some(_), .. }
-                        | parser::ClassFieldKind::Final { expr: Some(_), .. }
-                        | parser::ClassFieldKind::Property { expr: Some(_), .. }
-                );
-                if record_ctor && !is_static && initialised {
-                    entry.instance_inits = true;
+                let initialiser = match &field.kind {
+                    parser::ClassFieldKind::Var { name, expr, .. }
+                    | parser::ClassFieldKind::Final { name, expr, .. }
+                    | parser::ClassFieldKind::Property { name, expr, .. } => {
+                        expr.as_ref().map(|expr| (name, expr))
+                    }
+                    _ => None,
+                };
+                if let Some((name, expr)) = initialiser
+                    && !is_static
+                {
+                    if record_ctor {
+                        entry.instance_inits = true;
+                    }
+                    if let Some(literal) = Self::literal(expr) {
+                        entry.field_literals.entry(name.clone()).or_insert(literal);
+                    }
                 }
                 continue;
             };
