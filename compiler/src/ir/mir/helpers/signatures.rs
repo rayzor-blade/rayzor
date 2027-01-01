@@ -1178,6 +1178,76 @@ impl<'a> HirToMirContext<'a> {
         }
     }
 
+    /// A `Dynamic` argument for a class or heap-enum formal opens its reference
+    /// box, which a raw object or enum cell is not. A `null` literal holds none,
+    /// and a call on it would hide the null from the optimizer. None when the
+    /// argument or the formal is not of that kind.
+    pub(crate) fn open_reference_box_for_formal(
+        &mut self,
+        arg_expr: &HirExpr,
+        arg_reg: IrId,
+        formal: TypeId,
+    ) -> Option<IrId> {
+        let resolved_arg = self.resolve_through_aliases(arg_expr.ty);
+        let resolved_param = self.resolve_through_aliases(formal);
+        let opens = !matches!(arg_expr.kind, HirExprKind::Null)
+            && matches!(
+                self.type_table.get(resolved_arg).map(|t| &t.kind),
+                Some(TypeKind::Dynamic)
+            )
+            && {
+                let storage = self.resolve_storage_type(resolved_param);
+                match self.type_table.get(storage).map(|t| t.kind.clone()) {
+                    Some(TypeKind::Class { .. }) => {
+                        matches!(self.convert_type(storage), IrType::Ptr(_))
+                            && self.get_interface_symbol(storage).is_none()
+                    }
+                    Some(TypeKind::Enum { symbol_id, .. }) => self.enum_is_boxed(symbol_id),
+                    _ => false,
+                }
+            };
+        if !opens {
+            return None;
+        }
+        let ptr_u8 = IrType::Ptr(Box::new(IrType::U8));
+        let open = self.get_or_register_extern_function(
+            "haxe_open_reference_box",
+            vec![ptr_u8.clone()],
+            ptr_u8.clone(),
+        );
+        let reg_ty = self
+            .builder
+            .get_register_type(arg_reg)
+            .unwrap_or(ptr_u8.clone());
+        let as_ptr = if reg_ty == ptr_u8 {
+            Some(arg_reg)
+        } else {
+            self.builder.build_bitcast(arg_reg, ptr_u8.clone())
+        };
+        let opened = as_ptr.and_then(|p| {
+            self.builder
+                .build_call_direct(open, vec![p], ptr_u8.clone())
+        })?;
+        let formal_ir = self.convert_type(formal);
+        if formal_ir == ptr_u8 {
+            return Some(opened);
+        }
+        self.builder.build_bitcast(opened, formal_ir)
+    }
+
+    /// An argument of a call to a function this context has only a stub for,
+    /// converted to the formal its symbol declares.
+    pub(crate) fn convert_arg_to_declared_formal(
+        &mut self,
+        arg_expr: &HirExpr,
+        arg_reg: IrId,
+        formal: Option<TypeId>,
+    ) -> IrId {
+        formal
+            .and_then(|formal| self.open_reference_box_for_formal(arg_expr, arg_reg, formal))
+            .unwrap_or(arg_reg)
+    }
+
     pub(crate) fn maybe_materialize_for_call(
         &mut self,
         arg_expr: &HirExpr,
@@ -1397,56 +1467,10 @@ impl<'a> HirToMirContext<'a> {
                             }
                         }
                     }
-                    // A class or heap-enum formal opens only a marked reference
-                    // box, which a raw object or enum cell is not. A `null`
-                    // literal holds none, and a call on it would hide the null
-                    // from the optimizer.
-                    let opens_reference_box = !matches!(arg_expr.kind, HirExprKind::Null)
-                        && matches!(
-                            self.type_table.get(resolved_arg).map(|t| &t.kind),
-                            Some(TypeKind::Dynamic)
-                        )
-                        && {
-                            let storage = self.resolve_storage_type(resolved_param);
-                            match self.type_table.get(storage).map(|t| t.kind.clone()) {
-                                Some(TypeKind::Class { .. }) => {
-                                    matches!(self.convert_type(storage), IrType::Ptr(_))
-                                        && self.get_interface_symbol(storage).is_none()
-                                }
-                                Some(TypeKind::Enum { symbol_id, .. }) => {
-                                    self.enum_is_boxed(symbol_id)
-                                }
-                                _ => false,
-                            }
-                        };
-                    if opens_reference_box {
-                        let ptr_u8 = IrType::Ptr(Box::new(IrType::U8));
-                        let open = self.get_or_register_extern_function(
-                            "haxe_open_reference_box",
-                            vec![ptr_u8.clone()],
-                            ptr_u8.clone(),
-                        );
-                        let reg_ty = self
-                            .builder
-                            .get_register_type(arg_reg)
-                            .unwrap_or(ptr_u8.clone());
-                        let as_ptr = if reg_ty == ptr_u8 {
-                            Some(arg_reg)
-                        } else {
-                            self.builder.build_bitcast(arg_reg, ptr_u8.clone())
-                        };
-                        if let Some(opened) = as_ptr.and_then(|p| {
-                            self.builder
-                                .build_call_direct(open, vec![p], ptr_u8.clone())
-                        }) {
-                            let formal_ir = self.convert_type(param_type_id);
-                            if formal_ir == ptr_u8 {
-                                return opened;
-                            }
-                            if let Some(cast) = self.builder.build_bitcast(opened, formal_ir) {
-                                return cast;
-                            }
-                        }
+                    if let Some(opened) =
+                        self.open_reference_box_for_formal(arg_expr, arg_reg, param_type_id)
+                    {
+                        return opened;
                     }
 
                     let param_is_anon = {

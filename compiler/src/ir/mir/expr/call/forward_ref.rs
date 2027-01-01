@@ -23,6 +23,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 impl<'a> HirToMirContext<'a> {
+    /// The formal types a function symbol declares, receiver excluded.
+    fn declared_call_formals(&self, function: SymbolId) -> Vec<TypeId> {
+        self.symbol_table
+            .get_symbol(function)
+            .and_then(|symbol| self.resolve_function_type_signature(symbol.type_id))
+            .map(|(params, _)| params)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn try_forward_declared_call(
         &mut self,
         expr: &HirExpr,
@@ -76,10 +85,19 @@ impl<'a> HirToMirContext<'a> {
                                 qual_name_str, existing_func_id
                             );
 
-                            let mut arg_regs: Vec<_> = unresolved_call_args
-                                .iter()
-                                .filter_map(|a| self.lower_expression(a))
-                                .collect();
+                            // The callee is not lowered here, so the formals its symbol
+                            // declares say what each argument must be.
+                            let formals = self.declared_call_formals(*symbol);
+                            let offset = usize::from(*is_method);
+                            let mut arg_regs: Vec<_> = Vec::new();
+                            for (i, a) in unresolved_call_args.iter().enumerate() {
+                                if let Some(reg) = self.lower_expression(a) {
+                                    let formal =
+                                        i.checked_sub(offset).and_then(|p| formals.get(p).copied());
+                                    arg_regs
+                                        .push(self.convert_arg_to_declared_formal(a, reg, formal));
+                                }
+                            }
                             if arg_regs.len() == unresolved_call_args.len() {
                                 let types: Vec<TypeId> =
                                     unresolved_call_args.iter().map(|a| a.ty).collect();
@@ -118,11 +136,16 @@ impl<'a> HirToMirContext<'a> {
                             qual_name_str
                         );
 
+                        let formals = self.declared_call_formals(*symbol);
+                        let offset = usize::from(*is_method);
                         let mut arg_regs = Vec::new();
                         let mut param_types = Vec::new();
-                        for arg in unresolved_call_args {
+                        for (i, arg) in unresolved_call_args.iter().enumerate() {
                             if let Some(reg) = self.lower_expression(arg) {
-                                arg_regs.push(reg);
+                                let formal =
+                                    i.checked_sub(offset).and_then(|p| formals.get(p).copied());
+                                arg_regs
+                                    .push(self.convert_arg_to_declared_formal(arg, reg, formal));
                                 param_types.push(self.convert_type(arg.ty));
                             }
                         }
