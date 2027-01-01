@@ -4994,6 +4994,7 @@ impl BackgroundTierUp {
             type_param_tag_fixups: _,
             type_param_metadata_fixups: _,
             erased_params,
+            native_reference_regs: _,
             wasm_export,
             js_import,
         } = function;
@@ -5021,6 +5022,7 @@ impl BackgroundTierUp {
             type_param_tag_fixups: Vec::new(),
             type_param_metadata_fixups: Vec::new(),
             erased_params: erased_params.clone(),
+            native_reference_regs: Default::default(),
             wasm_export: *wasm_export,
             js_import: js_import.clone(),
         }

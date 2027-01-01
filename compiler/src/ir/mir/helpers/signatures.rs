@@ -1248,6 +1248,40 @@ impl<'a> HirToMirContext<'a> {
             .unwrap_or(arg_reg)
     }
 
+    /// Record `arg_reg` as a native handle when it fills a bare type
+    /// parameter's slot with an instance of a runtime-managed class: the
+    /// generic call then passes it as itself instead of opening it as a box.
+    fn note_native_reference_argument(
+        &mut self,
+        arg_expr: &HirExpr,
+        arg_reg: IrId,
+        callee_func_id: Option<IrFunctionId>,
+        param_index: usize,
+    ) {
+        let Some(formal) = callee_func_id.and_then(|f| self.declared_formal_type(f, param_index))
+        else {
+            return;
+        };
+        if !matches!(
+            self.type_table.get(formal).map(|t| &t.kind),
+            Some(TypeKind::TypeParameter { .. })
+        ) {
+            return;
+        }
+        let arg_ty = self.resolve_through_aliases(arg_expr.ty);
+        if self.get_drop_behavior(arg_ty) != DropBehavior::RuntimeManaged
+            || !matches!(
+                self.type_table.get(arg_ty).map(|t| &t.kind),
+                Some(TypeKind::Class { .. } | TypeKind::GenericInstance { .. })
+            )
+        {
+            return;
+        }
+        if let Some(function) = self.builder.current_function_mut() {
+            function.native_reference_regs.insert(arg_reg);
+        }
+    }
+
     pub(crate) fn maybe_materialize_for_call(
         &mut self,
         arg_expr: &HirExpr,
@@ -1265,6 +1299,8 @@ impl<'a> HirToMirContext<'a> {
                 }
             }
         }
+
+        self.note_native_reference_argument(arg_expr, arg_reg, callee_func_id, param_index);
 
         // Imported parameter names retain protocol identity even when a
         // restored method symbol supplied an erased local signature.

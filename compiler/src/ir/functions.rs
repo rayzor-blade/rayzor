@@ -8,7 +8,7 @@ use super::{
 };
 use crate::tast::SymbolId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// HIR function representation
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +65,12 @@ pub struct IrFunction {
     /// erased slots a caller fills with a word under `RAYZOR_ERASED_WORDS`.
     #[serde(default)]
     pub erased_params: Vec<usize>,
+
+    /// Registers holding an instance of a runtime-managed class passed at a
+    /// bare type parameter: a native handle, never a scalar box, so a generic
+    /// call crosses it as itself.
+    #[serde(default)]
+    pub native_reference_regs: BTreeSet<IrId>,
 
     /// Whether this function should be exported from WASM (@:export metadata).
     /// When true, the WASM backend exports it with its qualified_name.
@@ -303,6 +309,7 @@ impl IrFunction {
             type_param_tag_fixups: Vec::new(),
             type_param_metadata_fixups: Vec::new(),
             erased_params: Vec::new(),
+            native_reference_regs: Default::default(),
             wasm_export: false,
             js_import: None,
         };

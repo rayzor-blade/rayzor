@@ -1996,6 +1996,7 @@ impl Monomorphizer {
                     // view: a scalar box opens, a reference is itself.
                     if declared
                         && matches!(func.register_types.get(arg), Some(IrType::Ptr(_)))
+                        && !func.native_reference_regs.contains(arg)
                         && let Some(decoders) = self.word_decoders.as_ref()
                     {
                         func.next_reg_id = func.next_reg_id.max(next);
