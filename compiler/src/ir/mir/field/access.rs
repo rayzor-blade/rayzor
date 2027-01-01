@@ -59,6 +59,32 @@ impl<'a> HirToMirContext<'a> {
         })
     }
 
+    /// The accessors of `field` as a property the receiver's abstract declares,
+    /// in this module or an imported one.
+    fn abstract_property(
+        &self,
+        receiver_ty: TypeId,
+        field: SymbolId,
+    ) -> Option<crate::tast::PropertyAccessInfo> {
+        let Some(TypeKind::Abstract { symbol_id, .. }) =
+            self.type_table.get(receiver_ty).map(|t| &t.kind)
+        else {
+            return None;
+        };
+        if let Some(info) = self.abstract_property_accessors.get(&field) {
+            return Some(info.clone());
+        }
+        // The symbol can be shared with a same-named field of the underlying
+        // class, so the property's recorded owner decides.
+        let owner = self
+            .symbol_table
+            .get_symbol(*symbol_id)
+            .and_then(|s| self.string_interner.get(s.qualified_name.unwrap_or(s.name)))?;
+        (self.field_class_names.get(&field).map(String::as_str) == Some(owner))
+            .then(|| self.property_access_map.get(&field).cloned())
+            .flatten()
+    }
+
     /// `x.p` for a property `p` of an abstract whose getter is a method:
     /// a call to it. None when the field is no such property or the getter
     /// cannot be found.
@@ -380,9 +406,18 @@ impl<'a> HirToMirContext<'a> {
             .get_symbol(field)
             .and_then(|s| self.string_interner.get(s.name))
             .unwrap_or("<unknown>");
+        // Abstract properties belong to the abstract, even when it wraps a
+        // structure or a built-in with a property of the same name.
+        let abstract_property = self.abstract_property(receiver_ty, field);
+        let has_abstract_getter = abstract_property
+            .as_ref()
+            .is_some_and(|info| matches!(info.getter, crate::tast::PropertyAccessor::Method(_)));
         if !is_known_user_field {
-            if let Some((_class_match, _method, runtime_call)) =
-                self.get_stdlib_runtime_info(field, receiver_ty, Some(0), None)
+            if let Some((_class_match, _method, runtime_call)) = self
+                .get_stdlib_runtime_info(field, receiver_ty, Some(0), None)
+                .filter(|(class, ..)| {
+                    !(has_abstract_getter && matches!(&**class, "Array" | "String"))
+                })
             {
                 let runtime_func = runtime_call.runtime_name;
                 debug!(
@@ -466,13 +501,6 @@ impl<'a> HirToMirContext<'a> {
             }
         }
 
-        // Abstract properties belong to the abstract, even when it wraps a structure.
-        let abstract_property = match self.type_table.get(receiver_ty).map(|t| &t.kind) {
-            Some(TypeKind::Abstract { .. }) => {
-                self.abstract_property_accessors.get(&field).cloned()
-            }
-            _ => None,
-        };
         // Property with a custom getter: SymbolId lookup first, then by name.
         let mut property_info_owned = if receiver_is_interface {
             self.interface_property_access(receiver_ty, field)
