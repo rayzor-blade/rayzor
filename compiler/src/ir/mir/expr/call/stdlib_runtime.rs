@@ -1114,7 +1114,8 @@ impl<'a> HirToMirContext<'a> {
                             // `Usize.toInt`). Only an owner-less symbol goes on
                             // to the return-type inference and the class scan. A
                             // structure's method names its typedef, which no
-                            // value implements, so it is owner-less too.
+                            // value implements, so it is owner-less too. Its
+                            // constructor is the abstract's over it.
                             let structural_receiver = matches!(
                                 self.type_table.get(receiver_type).map(|t| &t.kind),
                                 Some(TypeKind::Anonymous { .. })
@@ -1125,7 +1126,9 @@ impl<'a> HirToMirContext<'a> {
                                 *fell_through = true;
                                 return None;
                             }
-                            if method_sym.qualified_name.is_some() && !structural_receiver {
+                            if method_sym.qualified_name.is_some()
+                                && (!structural_receiver || method_name == "new")
+                            {
                                 *fell_through = true;
                                 return None;
                             }
