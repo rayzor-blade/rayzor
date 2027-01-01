@@ -9,8 +9,8 @@
 //!   word has top bits 0x0000 or 0xFFFE. A Single is stored as its exact f64.
 
 use crate::type_system::{
-    TYPE_BOOL, TYPE_FLOAT, TYPE_INT, TypeId, dynamic_box_at, haxe_box_bool_ptr, haxe_box_float_ptr,
-    haxe_box_int_ptr,
+    TYPE_BOOL, TYPE_FLOAT, TYPE_INT, TypeId, dynamic_box_at, has_box_word, haxe_box_bool_ptr,
+    haxe_box_float_ptr, haxe_box_int_ptr,
 };
 
 pub const INT_TAG: u64 = 0xFFFE_0000_0000_0000;
@@ -128,8 +128,13 @@ fn boxed_scalar(p: *mut u8) -> Option<(TypeId, *mut u8)> {
         return None;
     }
     let dynamic = dynamic_box_at(p)?;
-    [TYPE_INT, TYPE_FLOAT, TYPE_BOOL]
-        .contains(&dynamic.type_id)
+    if ![TYPE_INT, TYPE_FLOAT, TYPE_BOOL].contains(&dynamic.type_id) {
+        return None;
+    }
+    // A scalar box writes its second word and points at a malloc'd payload. A
+    // native object whose leftover first bytes read as a scalar tag has neither.
+    let payload = dynamic.value_ptr as usize;
+    (has_box_word(p) && payload >= 0x1000 && payload & 7 == 0 && payload >> 47 == 0)
         .then_some((dynamic.type_id, dynamic.value_ptr))
 }
 
@@ -337,6 +342,27 @@ pub fn word_from_native(value: i64, tag: i32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_object_that_starts_like_a_box_is_its_own_word() {
+        // A native handle's leftover first bytes can read as a scalar tag, a zero
+        // second word and an odd value where a payload pointer would be.
+        for tag in [TYPE_INT, TYPE_FLOAT, TYPE_BOOL] {
+            let mut handle = [0u64; 3];
+            handle[0] = tag.0 as u64;
+            handle[1] = 0x0000_791e_ffff_ffff;
+            let object = handle.as_mut_ptr() as *mut u8;
+            assert_eq!(haxe_word_from_dynamic(object), object as u64);
+        }
+    }
+
+    #[test]
+    fn a_scalar_box_still_opens() {
+        let boxed = crate::type_system::haxe_box_bool_ptr(true);
+        assert_eq!(haxe_word_from_dynamic(boxed), encode_bool(true));
+        let boxed = crate::type_system::haxe_box_float_ptr(2.5);
+        assert_eq!(haxe_word_from_dynamic(boxed), encode_float(2.5));
+    }
 
     #[test]
     fn word_compare_mixes_numbers_and_keeps_null_apart() {
