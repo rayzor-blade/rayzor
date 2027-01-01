@@ -912,17 +912,9 @@ impl<'a> HirToMirContext<'a> {
                         };
                     }
                 }
-                let converted: Vec<IrType> =
-                    ta_ids.iter().map(|&t| self.convert_type_arg(t)).collect();
-                // Only request specialization when every arg is concrete; an
-                // unresolved TypeVar means we're still inside a generic
-                // context and the enclosing instantiation handles it.
-                if converted.is_empty() || converted.iter().any(|t| matches!(t, IrType::TypeVar(_)))
-                {
-                    Vec::new()
-                } else {
-                    converted
-                }
+                // A variable of the enclosing generic stays on the call, which
+                // binds it when the enclosing function is specialized.
+                ta_ids.iter().map(|&t| self.convert_type_arg(t)).collect()
             };
 
             if ctor_type_args.is_empty() {

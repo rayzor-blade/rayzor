@@ -8283,11 +8283,12 @@ impl<'a> TastToHirContext<'a> {
         };
 
         // `this` has no value yet inside a constructor -- it is what the body is
-        // computing -- so a body that READS it is not something to expand.
+        // computing -- so a body that READS it is not something to expand. Its
+        // type is the instance, whose arguments bind the body's type parameters.
         let placeholder = HirExpr {
             bypass_accessors: false,
             kind: HirExprKind::Literal(HirLiteral::Int(0)),
-            ty: underlying,
+            ty: class_type,
             lifetime: crate::tast::LifetimeId::invalid(),
             source_location: SourceLocation::unknown(),
         };
@@ -9539,8 +9540,12 @@ impl<'a> TastToHirContext<'a> {
                     // debug!(": Fixing New expression type from UNKNOWN to {:?}", expected_type);
                     expected_type
                 } else {
-                    *class_type
+                    self.abstract_inline_type(*class_type, this_replacement.ty)
                 };
+                let type_args: Vec<TypeId> = type_arguments
+                    .iter()
+                    .map(|&ty| self.abstract_inline_type(ty, this_replacement.ty))
+                    .collect();
 
                 if let Some(value) = self.expand_abstract_constructor_with_args(
                     fixed_class_type,
@@ -9580,11 +9585,11 @@ impl<'a> TastToHirContext<'a> {
                 HirExpr::new(
                     HirExprKind::New {
                         class_type: fixed_class_type,
-                        type_args: type_arguments.clone(),
+                        type_args,
                         args: lowered_args,
                         class_name,
                     },
-                    expected_type, // Use expected_type instead of expression_type
+                    self.abstract_inline_type(expected_type, this_replacement.ty),
                     self.current_lifetime,
                     expr.source_location,
                 )
