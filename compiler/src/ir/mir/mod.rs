@@ -640,6 +640,10 @@ pub struct HirToMirContext<'a> {
     /// Register ids restart in every function, so the function is part of the key.
     ir_to_drop_class: BTreeMap<(IrFunctionId, IrId), SymbolId>,
 
+    /// Drop classes lowered in another context, by canonical name, as class
+    /// symbols of this one. `None` when no class symbol has that name.
+    imported_drop_classes: BTreeMap<String, Option<SymbolId>>,
+
     /// @:manualDrop classes — compiler does NOT auto-free
     manual_drop_classes: BTreeSet<SymbolId>,
 
@@ -873,6 +877,55 @@ fn record_move_class(qualified: Option<&str>, bare: &str, is_move: bool) {
             _ => {}
         }
     }
+}
+
+/// Canonical names of `@:derive(Drop)` classes. `derive_drop_classes` is filled
+/// from the classes THIS context lowers, so a Drop class reached through an
+/// import is invisible to it and its values are never dropped.
+static DROP_CLASS_NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn drop_class_names() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    DROP_CLASS_NAMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Publish whether a class derives Drop under its canonical name. A class that
+/// stopped deriving it is removed, so an edited class does not keep its old status.
+fn record_drop_class(qualified: Option<&str>, bare: &str, derives_drop: bool) {
+    let canonical = qualified.unwrap_or(bare);
+    if let Ok(mut names) = drop_class_names().lock() {
+        if derives_drop {
+            names.insert(canonical.to_string());
+        } else {
+            names.remove(canonical);
+        }
+    }
+}
+
+/// Whether the class with this canonical name derives Drop.
+fn is_drop_class_name(canonical: &str) -> bool {
+    drop_class_names()
+        .lock()
+        .map(|names| names.contains(canonical))
+        .unwrap_or(false)
+}
+
+/// The canonical Drop class names a class hint can denote: the hint itself, or a
+/// qualified name ending in the hint when the hint is bare.
+fn drop_class_candidates(hint: &str) -> Vec<String> {
+    let Ok(names) = drop_class_names().lock() else {
+        return Vec::new();
+    };
+    if names.contains(hint) {
+        return vec![hint.to_string()];
+    }
+    let mut found: Vec<String> = names
+        .iter()
+        .filter(|name| name.rsplit('.').next() == Some(hint))
+        .cloned()
+        .collect();
+    found.sort();
+    found
 }
 
 /// Parameter ownership by the callee's qualified name. A callee lowered in
@@ -1154,6 +1207,7 @@ pub(crate) struct LoweringTables {
     class_field_layouts: BTreeMap<String, Vec<(String, u32)>>,
     class_name_alias: BTreeMap<String, Option<String>>,
     move_class_names: BTreeMap<String, bool>,
+    drop_class_names: BTreeSet<String>,
     param_ownership: BTreeMap<String, Vec<crate::tast::ParamOwnership>>,
     consume_method_names: BTreeSet<String>,
 }
@@ -1169,6 +1223,7 @@ pub(crate) fn lowering_tables() -> LoweringTables {
         class_field_layouts: sorted(class_field_layouts()),
         class_name_alias: sorted(class_name_alias()),
         move_class_names: sorted(move_class_names()),
+        drop_class_names: drop_class_names().lock().unwrap().iter().cloned().collect(),
         param_ownership: sorted(param_ownership_registry()),
         consume_method_names: consume_method_names()
             .lock()
@@ -1193,6 +1248,10 @@ pub(crate) fn restore_lowering_tables(tables: LoweringTables) {
         .lock()
         .unwrap()
         .extend(tables.move_class_names);
+    drop_class_names()
+        .lock()
+        .unwrap()
+        .extend(tables.drop_class_names);
     param_ownership_registry()
         .lock()
         .unwrap()
@@ -1588,6 +1647,7 @@ impl<'a> HirToMirContext<'a> {
             derive_copy_classes: BTreeSet::new(),
             derive_drop_classes: BTreeSet::new(),
             ir_to_drop_class: BTreeMap::new(),
+            imported_drop_classes: BTreeMap::new(),
             manual_drop_classes: BTreeSet::new(),
             derive_debug_classes: BTreeSet::new(),
             derive_default_classes: BTreeSet::new(),

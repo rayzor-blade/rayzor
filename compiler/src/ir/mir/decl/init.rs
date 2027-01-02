@@ -500,18 +500,18 @@ impl<'a> HirToMirContext<'a> {
         self.owned_heap_values.insert(symbol, ir_id);
 
         // Track Drop class association for @:derive(Drop)
-        if !self.derive_drop_classes.is_empty() {
-            if let Some(class_name) = self.class_hint(ir_id).cloned() {
-                for &class_sym in &self.derive_drop_classes {
-                    if let Some(symbol_info) = self.symbol_table.get_symbol(class_sym) {
-                        if self.string_interner.get(symbol_info.name) == Some(class_name.as_str()) {
-                            if let Some(function) = self.builder.current_function {
-                                self.ir_to_drop_class.insert((function, ir_id), class_sym);
-                            }
-                            break;
-                        }
-                    }
-                }
+        if let (Some(class_name), Some(function)) = (
+            self.class_hint(ir_id).cloned(),
+            self.builder.current_function,
+        ) {
+            let local = self.derive_drop_classes.iter().copied().find(|&class_sym| {
+                self.symbol_table.get_symbol(class_sym).is_some_and(|info| {
+                    self.string_interner.get(info.name) == Some(class_name.as_str())
+                })
+            });
+            // A class declared in another module is known by its published name.
+            if let Some(class_sym) = local.or_else(|| self.imported_drop_class(&class_name)) {
+                self.ir_to_drop_class.insert((function, ir_id), class_sym);
             }
         }
     }

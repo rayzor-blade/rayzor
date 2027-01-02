@@ -1,0 +1,5 @@
+[project]
+name = "drop-imported-class"
+entry = "./DropImportedClass.hx"
+[build]
+class-paths = ["."]

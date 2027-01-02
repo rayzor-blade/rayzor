@@ -667,21 +667,22 @@ impl<'a> HirToMirContext<'a> {
             }
             // Publish under the class's name too, so an importer — which lowers
             // its own classes only and never sees this one's metadata — still
-            // enforces the annotation.
-            if has_move_attr || has_shared_attr {
-                let (qn, cn) = self
-                    .symbol_table
-                    .get_symbol(class.symbol_id)
-                    .map(|sym| {
-                        (
-                            sym.qualified_name.and_then(|q| self.string_interner.get(q)),
-                            self.string_interner.get(sym.name),
-                        )
-                    })
-                    .unwrap_or((None, None));
-                if let Some(cn) = cn {
+            // enforces the annotation, and still drops the class's values.
+            let (qn, cn) = self
+                .symbol_table
+                .get_symbol(class.symbol_id)
+                .map(|sym| {
+                    (
+                        sym.qualified_name.and_then(|q| self.string_interner.get(q)),
+                        self.string_interner.get(sym.name),
+                    )
+                })
+                .unwrap_or((None, None));
+            if let Some(cn) = cn {
+                if has_move_attr || has_shared_attr {
                     record_move_class(qn, cn, has_move_attr && !has_shared_attr);
                 }
+                record_drop_class(qn, cn, self.derive_drop_classes.contains(&class.symbol_id));
             }
 
             // Check for @:manualDrop metadata

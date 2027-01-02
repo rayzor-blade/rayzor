@@ -244,7 +244,7 @@ impl<'a> HirToMirContext<'a> {
                         }
                     }
                     // @:derive(Drop) — user-defined destructor
-                    if self.derive_drop_classes.contains(symbol_id) {
+                    if self.class_derives_drop(*symbol_id) {
                         return DropBehavior::AutoDropWithDtor;
                     }
                     // @:manualDrop — user manages lifetime
@@ -264,17 +264,60 @@ impl<'a> HirToMirContext<'a> {
         }
     }
 
+    /// Whether a class derives Drop: declared in this context, or published under
+    /// its canonical name by the context that lowered it.
+    pub(crate) fn class_derives_drop(&self, class_sym: SymbolId) -> bool {
+        if self.derive_drop_classes.contains(&class_sym) {
+            return true;
+        }
+        self.symbol_table
+            .get_symbol(class_sym)
+            .and_then(|s| {
+                s.qualified_name
+                    .and_then(|q| self.string_interner.get(q))
+                    .or_else(|| self.string_interner.get(s.name))
+            })
+            .is_some_and(is_drop_class_name)
+    }
+
+    /// The Drop class a class hint denotes when the class was lowered in another
+    /// context: the one published name the hint matches, as its class symbol. A
+    /// hint that matches several published classes denotes none.
+    pub(crate) fn imported_drop_class(&mut self, hint: &str) -> Option<SymbolId> {
+        let candidates = drop_class_candidates(hint);
+        let [canonical] = candidates.as_slice() else {
+            return None;
+        };
+        if let Some(&known) = self.imported_drop_classes.get(canonical) {
+            return known;
+        }
+        let found = (0..self.symbol_table.len()).find_map(|i| {
+            let sid = SymbolId::from_raw(i as u32);
+            let sym = self.symbol_table.get_symbol(sid)?;
+            if !matches!(sym.kind, crate::tast::SymbolKind::Class) {
+                return None;
+            }
+            let name = sym
+                .qualified_name
+                .and_then(|q| self.string_interner.get(q))
+                .or_else(|| self.string_interner.get(sym.name))?;
+            (name == canonical.as_str()).then_some(sid)
+        });
+        self.imported_drop_classes.insert(canonical.clone(), found);
+        found
+    }
+
     /// @:derive(Drop) — get the class SymbolId for an IrId if it's a Drop class.
     /// Uses register_class_hints to map IrId → class name, then resolves to SymbolId.
     pub(crate) fn get_drop_class_for_ir(&self, ir_id: IrId) -> Option<SymbolId> {
-        if self.derive_drop_classes.is_empty() {
-            return None;
-        }
         if let Some(&class_sym) = self
             .ir_to_drop_class
             .get(&(self.builder.current_function?, ir_id))
         {
             return Some(class_sym);
+        }
+        if self.derive_drop_classes.is_empty() {
+            return None;
         }
         let class_name = self.class_hint(ir_id)?;
         for &class_sym in &self.derive_drop_classes {

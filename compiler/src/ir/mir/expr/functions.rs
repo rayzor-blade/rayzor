@@ -451,7 +451,9 @@ impl<'a> HirToMirContext<'a> {
             // Non-Drop allocations are freed by InsertFreePass, so a full
             // cleanup_all_scopes() here would double-free. Explicit returns are
             // handled in the Return statement handler.
-            if !self.is_terminated() && !self.derive_drop_classes.is_empty() {
+            if !self.is_terminated()
+                && (!self.derive_drop_classes.is_empty() || !self.ir_to_drop_class.is_empty())
+            {
                 self.cleanup_drop_classes_only();
             }
             // The typer requires every path of a non-void function to return,
