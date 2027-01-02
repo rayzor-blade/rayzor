@@ -690,7 +690,23 @@ impl<'a> HirToMirContext<'a> {
                             let method = self
                                 .resolve_class_method_symbol(abstract_sym, *getter_method_name)?;
                             self.resolve_function_id_with_qualified_fallback(method)
-                        })
+                        });
+                    // An extern class's accessor is a runtime function of its
+                    // own (`sys.thread.Tls.get_value`), so it has no function
+                    // id here, and the scans below would find another class's
+                    // accessor of that name.
+                    if getter_func_id.is_none() {
+                        let result_type = self.convert_type(field_ty);
+                        if let Some(result) = self.try_property_call_via_stdlib(
+                            receiver_ty,
+                            *getter_method_name,
+                            vec![obj],
+                            result_type,
+                        ) {
+                            return Some(result);
+                        }
+                    }
+                    let getter_func_id = getter_func_id
                         .or_else(|| {
                             self.function_map
                                 .iter()
@@ -784,18 +800,6 @@ impl<'a> HirToMirContext<'a> {
                         );
                     }
 
-                    // Fallback: extern-class accessor — try the stdlib mapping
-                    // (e.g. sys.thread.Tls.get_value → sys_tls_get_value).
-                    let getter_name = *getter_method_name;
-                    let result_type = self.convert_type(field_ty);
-                    if let Some(result) = self.try_property_call_via_stdlib(
-                        receiver_ty,
-                        getter_name,
-                        vec![obj],
-                        result_type,
-                    ) {
-                        return Some(result);
-                    }
                     // Getter not found — fall through to other paths (stdlib dispatch, GEP, etc.)
                 }
                 crate::tast::PropertyAccessor::Null | crate::tast::PropertyAccessor::Never => {

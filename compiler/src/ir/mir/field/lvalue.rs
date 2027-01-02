@@ -350,19 +350,34 @@ impl<'a> HirToMirContext<'a> {
                             let method =
                                 self.resolve_class_method_symbol(*symbol_id, *setter_method_name)?;
                             self.resolve_function_id_with_qualified_fallback(method)
-                        })
-                        .or_else(|| {
-                            self.function_map
-                                .iter()
-                                .find(|(sym_id, _)| {
-                                    if let Some(symbol) = self.symbol_table.get_symbol(**sym_id) {
-                                        symbol.name == *setter_method_name
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .map(|(_, func_id)| *func_id)
                         });
+                    let receiver_ty = object.ty;
+                    // An extern class's accessor is a runtime function of its
+                    // own (`sys.thread.Tls.set_value`), so it has no function
+                    // id here, and the scan below would find another class's
+                    // accessor of that name.
+                    if setter_func_id.is_none()
+                        && self
+                            .try_property_call_via_stdlib(
+                                receiver_ty,
+                                *setter_method_name,
+                                vec![obj_reg, value],
+                                IrType::Void,
+                            )
+                            .is_some()
+                    {
+                        return Some(value);
+                    }
+                    let setter_func_id = setter_func_id.or_else(|| {
+                        self.function_map
+                            .iter()
+                            .find(|(sym_id, _)| {
+                                self.symbol_table
+                                    .get_symbol(**sym_id)
+                                    .is_some_and(|symbol| symbol.name == *setter_method_name)
+                            })
+                            .map(|(_, func_id)| *func_id)
+                    });
 
                     if let Some(func_id) = setter_func_id {
                         // Setters take (this, value) and return the value set.
@@ -397,22 +412,6 @@ impl<'a> HirToMirContext<'a> {
                             return_type,
                             matches!(object.kind, HirExprKind::Super),
                         );
-                    }
-
-                    // Fallback: extern-class accessor — try the stdlib mapping
-                    // (e.g. sys.thread.Tls.set_value → sys_tls_set_value).
-                    let setter_name = *setter_method_name;
-                    let receiver_ty = object.ty;
-                    if self
-                        .try_property_call_via_stdlib(
-                            receiver_ty,
-                            setter_name,
-                            vec![obj_reg, value],
-                            IrType::Void,
-                        )
-                        .is_some()
-                    {
-                        return Some(value);
                     }
 
                     let method_name_str = self

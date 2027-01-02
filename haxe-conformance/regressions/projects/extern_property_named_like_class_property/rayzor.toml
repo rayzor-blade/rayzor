@@ -1,0 +1,6 @@
+[project]
+name = "extern-property-named-like-class-property"
+entry = "Main.hx"
+
+[build]
+class-paths = ["."]
